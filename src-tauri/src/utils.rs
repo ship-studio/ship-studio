@@ -689,22 +689,26 @@ pub fn git_environment_gap(stderr: &str) -> Option<crate::errors::CommandError> 
 }
 
 /// Classify a git process that died with an empty stderr from its exit code
-/// alone. On Windows, a process that fails to start or crashes exits with an
-/// NTSTATUS code and prints nothing; the ones seen in the wild are a Git
-/// component failing to load (`STATUS_DLL_INIT_FAILED`, issue #850), git
-/// segfaulting (`STATUS_ACCESS_VIOLATION`, issue #853), and git being denied
-/// a memory commit (`STATUS_COMMITMENT_LIMIT`, issue #888) — the same
-/// pagefile-exhaustion condition `git_environment_gap`'s "paging file is too
-/// small" branch handles, just arriving here because this occurrence had no
-/// stderr at all — and git overflowing its stack (`STATUS_STACK_OVERFLOW`,
-/// issue #1034). All four are the Git installation, something interfering
-/// with it (antivirus, a broken update), or a Windows-level resource limit —
-/// not an app malfunction. Returns `None` for any other code.
+/// alone. On Windows, a process that fails to start, crashes, or is forcibly
+/// terminated exits with an NTSTATUS code and prints nothing; the ones seen in
+/// the wild are a Git component failing to load (`STATUS_DLL_INIT_FAILED`,
+/// issue #850), git segfaulting (`STATUS_ACCESS_VIOLATION`, issue #853), git
+/// being denied a memory commit (`STATUS_COMMITMENT_LIMIT`, issue #888) — the
+/// same pagefile-exhaustion condition `git_environment_gap`'s "paging file is
+/// too small" branch handles, just arriving here because this occurrence had
+/// no stderr at all — git overflowing its stack (`STATUS_STACK_OVERFLOW`,
+/// issue #1034), and git being killed outright via `TerminateProcess`
+/// (`DBG_TERMINATE_PROCESS`, issue #1178, e.g. during a Windows shutdown or
+/// logoff). All five are the Git installation, something interfering with or
+/// terminating it (OS shutdown, antivirus, Task Manager, a broken update), or
+/// a Windows-level resource limit — not an app malfunction. Returns `None` for
+/// any other code.
 pub fn git_exit_code_gap(exit_code: Option<i32>) -> Option<crate::errors::CommandError> {
     const STATUS_DLL_INIT_FAILED: i32 = 0xC0000142_u32 as i32; // -1073741502
     const STATUS_ACCESS_VIOLATION: i32 = 0xC0000005_u32 as i32; // -1073741819
     const STATUS_COMMITMENT_LIMIT: i32 = 0xC000012D_u32 as i32; // -1073741523
     const STATUS_STACK_OVERFLOW: i32 = 0xC00000FD_u32 as i32; // -1073741571
+    const DBG_TERMINATE_PROCESS: i32 = 0x40010004_u32 as i32; // 1073807364
     match exit_code {
         Some(STATUS_DLL_INIT_FAILED) => Some(crate::errors::CommandError::expected(
             "Git failed to start correctly on Windows — a component of the Git installation \
@@ -725,6 +729,11 @@ pub fn git_exit_code_gap(exit_code: Option<i32>) -> Option<crate::errors::Comman
             "Git crashed on Windows (a stack overflow). This is usually antivirus \
              interference or a corrupted Git install: add Git to your antivirus exclusions or \
              reinstall Git for Windows, then try again.",
+        )),
+        Some(DBG_TERMINATE_PROCESS) => Some(crate::errors::CommandError::expected(
+            "Git was forcibly terminated while running on Windows — this usually happens when the \
+             system was shutting down, restarting, or logging off mid-command, or when another \
+             program (e.g. antivirus/EDR, or Task Manager) killed it. Try the action again.",
         )),
         _ => None,
     }
@@ -1843,6 +1852,34 @@ mod tests {
             let err = git_exit_code_gap(Some(-1073741571)).expect("classified");
             assert!(matches!(err, CommandError::Expected { .. }));
             assert!(err.to_string().contains("stack overflow"), "got: {err}");
+        }
+
+        #[test]
+        fn windows_dbg_terminate_process_exit_code_is_an_environment_gap() {
+            // DBG_TERMINATE_PROCESS (0x40010004 = 1073807364, issue #1178):
+            // "Failed to get git status (exit 1073807364)" — git.exe was
+            // forcibly killed via TerminateProcess (e.g. Windows shutdown or
+            // logoff, antivirus/EDR, or Task Manager) with empty stderr.
+            // Unlike 0xC0... crash codes, the high bit is clear so Rust's i32
+            // exit code is positive.
+            assert_eq!(0x40010004_u32 as i32, 1073807364);
+            let Some(err) = git_exit_code_gap(Some(1073807364)) else {
+                panic!("expected DBG_TERMINATE_PROCESS (1073807364) to be classified");
+            };
+            assert!(matches!(err, CommandError::Expected { .. }));
+            let msg = err.to_string();
+            assert!(msg.contains("forcibly terminated"), "got: {msg}");
+            assert!(msg.contains("Try the action again"), "got: {msg}");
+            // Hex-cast form hits the exact same branch.
+            assert!(matches!(
+                git_exit_code_gap(Some(0x40010004_u32 as i32)),
+                Some(CommandError::Expected { .. })
+            ));
+            // Nearby / negated values and zero are not DBG_TERMINATE_PROCESS.
+            assert!(git_exit_code_gap(Some(-1073807364)).is_none());
+            assert!(git_exit_code_gap(Some(1073807363)).is_none());
+            assert!(git_exit_code_gap(Some(1073807365)).is_none());
+            assert!(git_exit_code_gap(Some(0)).is_none());
         }
 
         #[test]
