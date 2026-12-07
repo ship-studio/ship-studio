@@ -1,7 +1,6 @@
 /**
- * Element Settings controller — backs the "Settings" tab of the cascade editor
- * (Stacki's Style/Settings split). Edits the selected element's MARKUP rather than
- * its CSS:
+ * Element Settings controller — backs the "Settings" tab of the cascade editor.
+ * Edits the selected element's markup:
  *   - CLASSES: add/remove via the className resolver/editor (`lib/edit`), with a
  *     live `ss:mutate` so the page updates immediately. Fully editable.
  *   - TEXT: resolves a direct static source text run, displays decoded text, and

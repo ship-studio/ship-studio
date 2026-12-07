@@ -79,6 +79,9 @@ pub struct ElementSignature {
     pub class_name: String,
     /// Lowercased DOM tag name (e.g. "div", "section", "a").
     pub tag_name: String,
+    /// Lowercased immediate DOM parent tag, used only for contextual authoring templates.
+    #[serde(default)]
+    pub parent_tag_name: Option<String>,
     /// Trimmed text content, if any (used to disambiguate repeated class strings).
     #[serde(default)]
     pub text: Option<String>,
@@ -3981,6 +3984,7 @@ mod tests {
         let sig = ElementSignature {
             class_name: String::new(),
             tag_name: "section".into(),
+            parent_tag_name: None,
             text: Some("Welcome aboard".into()),
             ancestor_classes: vec![],
             source_file: None,
@@ -4023,6 +4027,7 @@ mod tests {
         let sig = ElementSignature {
             class_name: String::new(),
             tag_name: "div".into(),
+            parent_tag_name: None,
             text: None,
             ancestor_classes: vec![],
             source_file: None,
@@ -4146,6 +4151,7 @@ mod tests {
         ElementSignature {
             class_name: class.into(),
             tag_name: tag.into(),
+            parent_tag_name: None,
             text: None,
             ancestor_classes: ancestors.iter().map(|s| s.to_string()).collect(),
             source_file: None,
@@ -4928,6 +4934,7 @@ const items = [];
         let sig = ElementSignature {
             class_name: String::new(),
             tag_name: "p".into(),
+            parent_tag_name: None,
             text: Some("Health systems.".into()),
             ancestor_classes: vec![],
             source_file: None,
@@ -4955,6 +4962,7 @@ const items = [];
         let sig = ElementSignature {
             class_name: "tag".into(),
             tag_name: "span".into(),
+            parent_tag_name: None,
             text: Some("KEY INDUSTRIES".into()), // CSS-uppercased innerText
             ancestor_classes: vec![],
             source_file: None,
@@ -4981,6 +4989,7 @@ const items = [];
         let sig = ElementSignature {
             class_name: String::new(),
             tag_name: "a".into(),
+            parent_tag_name: None,
             text: Some("Read more".into()),
             ancestor_classes: vec![],
             source_file: None,
@@ -5294,6 +5303,7 @@ const items = [];
         ElementSignature {
             class_name: class.into(),
             tag_name: tag.into(),
+            parent_tag_name: None,
             text: None,
             ancestor_classes: vec![],
             source_file: None,
@@ -5435,6 +5445,7 @@ const items = [];
         ElementSignature {
             class_name: String::new(),
             tag_name: tag.into(),
+            parent_tag_name: None,
             text: text.map(str::to_string),
             ancestor_classes: ancestors.iter().map(|s| s.to_string()).collect(),
             source_file: None,

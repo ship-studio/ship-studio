@@ -41,6 +41,8 @@ export interface ElementPathItem {
 export interface ElementSignature {
   className: string;
   tagName: string;
+  /** Immediate rendered parent tag for authoring context-sensitive element templates. */
+  parentTagName?: string;
   text?: string;
   ancestorClasses: string[];
   /** Root-to-selected path for the preview's element breadcrumb. */

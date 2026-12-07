@@ -268,6 +268,7 @@ function WorkspaceDockColumn({
     agent: useDefaultWidth('agent'),
     navigator: useDefaultWidth('navigator'),
     variables: useDefaultWidth('variables'),
+    add: useDefaultWidth('add'),
     editor: useDefaultWidth('editor'),
     team: useDefaultWidth('team'),
   };

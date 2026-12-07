@@ -13,6 +13,9 @@ import {
   ElementHeading1Icon,
   ElementHeading2Icon,
   ElementHeading3Icon,
+  ElementHeading4Icon,
+  ElementHeading5Icon,
+  ElementHeading6Icon,
   ElementHeadIcon,
   ElementKbdIcon,
   ElementLinkIcon,
@@ -36,24 +39,27 @@ import {
 import type { ElementKind } from '../../lib/edit-structure';
 
 /** The canonical icons for the kinds offered by the Insert Element menu. */
-export const ELEMENT_ICONS: Record<ElementKind, ReactNode> = {
+export const ELEMENT_ICONS: Partial<Record<ElementKind, ReactNode>> = {
   div: <ElementDivIcon />,
   section: <ElementSectionIcon />,
+  article: <ElementSectionIcon />,
+  figure: <ImageIcon />,
+  blockquote: <ElementParagraphIcon />,
+  hr: <ElementSectionIcon />,
   h1: <ElementHeading1Icon />,
   h2: <ElementHeading2Icon />,
   h3: <ElementHeading3Icon />,
+  h4: <ElementHeading4Icon />,
+  h5: <ElementHeading5Icon />,
+  h6: <ElementHeading6Icon />,
   p: <ElementParagraphIcon />,
   a: <ElementLinkIcon />,
   button: <ElementButtonIcon />,
   img: <ImageIcon />,
   ul: <ElementListIcon />,
+  ol: <ElementListIcon />,
   span: <DecorationNoneIcon />,
-};
-
-const ELEMENT_TAG_ICONS: Record<string, ReactNode> = {
-  ...ELEMENT_ICONS,
   aside: <ElementAsideIcon />,
-  body: <ElementBodyIcon />,
   circle: <ElementCircleIcon />,
   code: <ElementCodeBlockIcon />,
   details: <ElementDetailsIcon />,
@@ -61,18 +67,29 @@ const ELEMENT_TAG_ICONS: Record<string, ReactNode> = {
   header: <ElementHeadIcon />,
   i: <ItalicsOnIcon />,
   input: <EditFieldIcon />,
+  textarea: <EditFieldIcon />,
+  select: <ElementDetailsIcon />,
   kbd: <ElementKbdIcon />,
   li: <ElementListItemIcon />,
   main: <ElementMainIcon />,
   nav: <ElementNavIcon />,
-  'next-route-announcer': <ElementToolbarIcon />,
   path: <ElementPathIcon />,
   pre: <ElementPreIcon />,
   source: <ElementSourceIcon />,
   summary: <ElementSummaryIcon />,
   svg: <ElementSvgIcon />,
-  unknown: <ElementUnknownIcon />,
   video: <ElementVideoIcon />,
+  'astro-conditional': <ElementDetailsIcon />,
+  'astro-loop': <ElementListIcon />,
+  'astro-expression': <ElementCodeBlockIcon />,
+  'astro-fragment': <ElementDivIcon />,
+};
+
+const ELEMENT_TAG_ICONS: Record<string, ReactNode> = {
+  ...ELEMENT_ICONS,
+  body: <ElementBodyIcon />,
+  'next-route-announcer': <ElementToolbarIcon />,
+  unknown: <ElementUnknownIcon />,
 };
 
 /** Return the icon for a rendered tag when it has a specific mapping. */

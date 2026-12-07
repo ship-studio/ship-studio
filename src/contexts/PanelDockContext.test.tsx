@@ -155,13 +155,16 @@ describe('persistence and presets', () => {
       </PanelDockProvider>
     );
     const previous = seen.length;
+    const nextProjectLayout = readProjectLayout(B);
     rerender(
       <PanelDockProvider projectPath={B}>
         <Probe />
       </PanelDockProvider>
     );
-    expect(seen[seen.length - 1].columns[0].kind).toBe('preview');
-    expect(seen.slice(previous).every((layout) => layout.columns[0].kind === 'preview')).toBe(true);
+    expect(layoutsEqual(seen[seen.length - 1], nextProjectLayout)).toBe(true);
+    expect(seen.slice(previous).every((layout) => layoutsEqual(layout, nextProjectLayout))).toBe(
+      true
+    );
   });
 
   it('promotes the visible project layout when entering global scope and restores it', () => {

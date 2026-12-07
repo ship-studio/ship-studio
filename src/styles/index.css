@@ -88,6 +88,7 @@
 @import './features/css-predict.css';
 @import './features/element-tree.css';
 @import './features/element-structure.css';
+@import './features/add-panel.css';
 @import './features/device-mirror.css';
 @import './features/browser-tools.css';
 @import './features/github.css';

@@ -16,6 +16,7 @@ import { InsertMenu } from './InsertMenu';
 import { getElementIcon } from './element-icons';
 import {
   STRUCTURAL_ELEMENTS,
+  SVG_SHAPE_ELEMENTS,
   VOID_ELEMENTS,
   type ElementKind,
   type InsertPosition,
@@ -93,7 +94,9 @@ export function ElementToolbar({
   );
   const left = Math.max(4, Math.min(rect.left, maxLeft));
 
-  const insideDisabled = VOID_ELEMENTS.has(selection.signature.tagName);
+  const insideDisabled =
+    VOID_ELEMENTS.has(selection.signature.tagName) ||
+    SVG_SHAPE_ELEMENTS.has(selection.signature.tagName);
   // <html>/<head>/<body> ARE the page — the backend refuses to duplicate,
   // delete, or insert beside them, so don't offer it (issues #723/#740).
   const structural = STRUCTURAL_ELEMENTS.has(selection.signature.tagName);
