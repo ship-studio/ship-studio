@@ -1,0 +1,203 @@
+/* Shared element catalog for the workspace Add panel. */
+
+.ss-add-panel--dockable {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  max-height: none;
+}
+
+.ss-add-panel__search-wrap {
+  position: relative;
+  z-index: var(--z-preview-toolbar);
+  flex: 0 0 auto;
+  padding: var(--spacing-sm) var(--spacing-md) var(--spacing-md);
+  background: var(--surface-panel);
+}
+
+.ss-add-panel__search {
+  width: 100%;
+}
+
+.ss-add-panel__catalog-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: var(--editor-panel-section-h);
+  padding-inline: calc(var(--spacing-md) - var(--spacing-sm));
+}
+
+.ss-add-panel__catalog-title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: var(--font-size-body-lg);
+  font-weight: var(--font-weight-heading);
+  line-height: var(--line-height-body);
+}
+
+.ss-add-panel__framework-heading {
+  margin-top: var(--spacing-md);
+}
+
+.ss-add-panel__body {
+  container-type: inline-size;
+  container-name: add-panel-body;
+  gap: 0;
+  padding: var(--spacing-sm);
+}
+
+.ss-add-panel__status {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--font-size-body-sm);
+  line-height: var(--line-height-body);
+  text-wrap: pretty;
+}
+
+.ss-add-panel .ss-edit-panel__section-title {
+  color: var(--text-secondary);
+  font-weight: var(--font-weight-medium);
+}
+
+.ss-add-panel .ss-edit-panel__section {
+  margin-inline: 0;
+}
+
+.ss-add-panel .ss-edit-panel__section[open] {
+  margin-block-end: var(--spacing-md);
+}
+
+.ss-add-panel .ss-edit-panel__section-head {
+  height: var(--editor-panel-section-h);
+  padding-inline: calc(var(--spacing-md) - var(--spacing-sm));
+  border-top: 0;
+}
+
+.ss-add-panel .ss-edit-panel__section-chevron {
+  /* Match the compact header button's trailing slot. The SVG stays centered in it. */
+  width: var(--button-height-compact);
+}
+
+.ss-add-panel .ss-edit-panel__section-body {
+  padding: 0 calc(var(--spacing-md) - var(--spacing-sm));
+}
+
+.ss-add-panel__grid {
+  display: grid;
+  width: 100%;
+  max-width: calc(
+    var(--size-add-card-max) + var(--size-add-card-max) + var(--size-add-card-max) +
+      var(--size-add-card-max) + var(--spacing-xs) + var(--spacing-xs) + var(--spacing-xs)
+  );
+  margin-inline: auto;
+  grid-template-columns: repeat(3, minmax(var(--size-add-card-min), 1fr));
+  gap: var(--spacing-xs);
+}
+
+@container add-panel-body (max-width: 208px) {
+  .ss-add-panel__grid {
+    grid-template-columns: repeat(2, minmax(var(--size-add-card-min), 1fr));
+  }
+}
+
+@container add-panel-body (min-width: 356px) {
+  .ss-add-panel__grid {
+    grid-template-columns: repeat(4, minmax(var(--size-add-card-min), 1fr));
+  }
+}
+
+.ss-add-panel__card.button {
+  display: flex;
+  height: auto;
+  aspect-ratio: 1 / 1;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--spacing-sm);
+  padding: var(--spacing-xs) var(--spacing-2xs);
+  border: 0;
+  border-radius: var(--radius-control);
+  background: var(--surface-control);
+  box-shadow: var(--shadow-sm);
+  color: var(--text-secondary);
+  cursor: grab;
+  text-align: center;
+  white-space: normal;
+  transition:
+    background var(--transition-interaction-fast),
+    box-shadow var(--transition-interaction-fast),
+    transform var(--transition-interaction-fast);
+}
+
+.ss-add-panel__card.button:hover:not(:disabled) {
+  background: var(--surface-control-hover);
+  box-shadow: var(--shadow-md);
+  color: var(--text-primary);
+}
+
+.ss-add-panel__card.button:focus-visible {
+  outline: var(--focus-ring-width) solid var(--accent-active);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.ss-add-panel__card.button:active:not(:disabled) {
+  transform: scale(0.96);
+  cursor: grabbing;
+}
+
+.ss-add-panel__card.button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.ss-add-pointer-capture {
+  position: fixed;
+  z-index: var(--z-preview-toolbar);
+  background: transparent;
+  cursor: grabbing;
+  touch-action: none;
+}
+
+.ss-add-drag-overlay {
+  position: fixed;
+  z-index: var(--z-drag-sort-overlay);
+  align-items: center;
+  gap: var(--spacing-sm);
+  min-width: var(--size-add-card-min);
+  max-width: var(--size-add-card-max);
+  padding: var(--spacing-sm) var(--spacing-md);
+  border: var(--border-width-default) solid var(--border-subtle);
+  border-radius: var(--radius-control);
+  background: var(--surface-panel);
+  box-shadow: var(--shadow-md);
+  color: var(--text-primary);
+  opacity: var(--drag-sort-overlay-opacity);
+  pointer-events: none;
+}
+
+.ss-add-panel__icon {
+  display: inline-flex;
+  width: var(--size-icon-button);
+  height: var(--size-icon-button);
+  align-items: center;
+  justify-content: center;
+  color: var(--text-primary);
+}
+
+.ss-add-panel__icon > svg {
+  width: 100%;
+  height: 100%;
+}
+
+.ss-add-panel__label {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  color: inherit;
+  font-size: var(--font-size-body-sm);
+  line-height: var(--line-height-body);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
