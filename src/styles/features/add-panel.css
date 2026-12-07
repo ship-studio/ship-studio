@@ -56,7 +56,7 @@
 
 .ss-add-panel .ss-edit-panel__section-title {
   color: var(--text-secondary);
-  font-weight: var(--font-weight-medium);
+  font-weight: var(--font-weight-label);
 }
 
 .ss-add-panel .ss-edit-panel__section {
