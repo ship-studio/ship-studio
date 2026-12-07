@@ -12,7 +12,12 @@ import {
   usePanelDockBinding,
   usePanelDock,
 } from '../../contexts/PanelDockContext';
-import { LAYOUT_PRESETS, type LinkedPanelId, type PanelId } from '../../lib/workspaceLayout';
+import {
+  findPanelPlacement,
+  LAYOUT_PRESETS,
+  type LinkedPanelId,
+  type PanelId,
+} from '../../lib/workspaceLayout';
 import { readProjectLayout } from '../../lib/workspaceLayoutStore';
 
 const dockStyles = readFileSync(resolve('src/styles/features/workspace/dock.css'), 'utf8');
@@ -226,6 +231,7 @@ function LinkedPanelWorkspace({
     agent: true,
     navigator: true,
     variables: true,
+    add: false,
     editor: false,
     team: true,
     assets: false,
@@ -528,7 +534,7 @@ describe('linked panel projection', () => {
     expect(screen.getByTestId('agent-open-state')).toHaveTextContent('open');
     expect(editorSurface).not.toHaveAttribute('aria-hidden', 'true');
     expect(editorSurface).toHaveClass('dockable-panel__surface--docked');
-    expect(editorColumn()).toHaveStyle({ order: '2', width: '360px' });
+    expect(editorColumn()).toHaveStyle({ order: '3', width: '360px' });
     expect(editorColumn()?.querySelector('.workspace-dock__resize--right')).toBeInTheDocument();
     expect(document.querySelector('.workspace-dock__center')).toHaveAttribute(
       'data-preview-adjacent',
@@ -540,7 +546,7 @@ describe('linked panel projection', () => {
     expect(screen.getByTestId('variables-open-state')).toHaveTextContent('open');
     expect(screen.getByTestId('agent-open-state')).toHaveTextContent('closed');
     expect(editorSurface).not.toHaveAttribute('aria-hidden', 'true');
-    expect(editorColumn()).toHaveStyle({ order: '2', width: '360px' });
+    expect(editorColumn()).toHaveStyle({ order: '3', width: '360px' });
 
     fireEvent.keyDown(screen.getByRole('separator', { name: 'Resize Edit column' }), {
       key: 'ArrowRight',
@@ -550,7 +556,9 @@ describe('linked panel projection', () => {
       JSON.parse(localStorage.getItem(`shipstudio.panels.linked-width:${PROJECT}`) ?? 'null')
     ).toBe(430);
     expect(readProjectLayout(PROJECT).floating).toContain('editor');
-    expect(readProjectLayout(PROJECT).columns[0]).toMatchObject({ width: 370 });
+    expect(findPanelPlacement(readProjectLayout(PROJECT), 'editor')?.column).toMatchObject({
+      width: 370,
+    });
 
     fireEvent.click(screen.getByRole('button', { name: 'Toggle Focus' }));
     await act(async () => Promise.resolve());
@@ -559,7 +567,7 @@ describe('linked panel projection', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Toggle Focus' }));
     await act(async () => Promise.resolve());
     expect(editorSurface).not.toHaveAttribute('aria-hidden', 'true');
-    expect(editorColumn()).toHaveStyle({ order: '2', width: '370px' });
+    expect(editorColumn()).toHaveStyle({ order: '3', width: '370px' });
 
     fireEvent.click(screen.getByRole('button', { name: 'Close variables' }));
     await act(async () => Promise.resolve());
@@ -573,7 +581,9 @@ describe('linked panel projection', () => {
     expect(editorSurface).toHaveStyle({ left: '120px', top: '80px', width: '330px' });
     expect(localStorage.getItem('editor.size')).toBe('{"width":330,"height":500}');
     expect(readProjectLayout(PROJECT).floating).toContain('editor');
-    expect(readProjectLayout(PROJECT).columns[0]).toMatchObject({ width: 370 });
+    expect(findPanelPlacement(readProjectLayout(PROJECT), 'editor')?.column).toMatchObject({
+      width: 370,
+    });
   });
 
   it('unlinks with no open panels when the selected panel was closed', async () => {
@@ -863,7 +873,7 @@ describe('linked panel projection', () => {
     expect(
       document.querySelector('[data-rail-panel="editor"]')?.closest('.workspace-dock__column')
     ).toHaveStyle({
-      order: '2',
+      order: '3',
       width: '560px',
     });
 

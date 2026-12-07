@@ -39,6 +39,7 @@ import {
   HomeIcon,
   ImageIcon,
   PanelLeftIcon,
+  PlusIcon,
   VariablesIcon,
   ActivityIcon,
   WorkspacePanelUnlinkIcon,
@@ -82,6 +83,9 @@ export interface WorkspaceHeaderProps {
   elementTreeVisible: boolean;
   elementTreeAvailable: boolean;
   onToggleElementTree: () => void;
+  addPanelVisible?: boolean;
+  addPanelAvailable?: boolean;
+  onToggleAddPanel?: () => void;
   /** Pending notes in the backlog; badges the toggle when non-zero. */
   agentPanelVisible: boolean;
   onToggleAgentPanel: () => void;
@@ -304,6 +308,9 @@ export function WorkspaceHeader({
   elementTreeVisible,
   elementTreeAvailable,
   onToggleElementTree,
+  addPanelVisible = false,
+  addPanelAvailable = false,
+  onToggleAddPanel = () => undefined,
   agentPanelVisible,
   onToggleAgentPanel,
   variablesPanelVisible,
@@ -492,6 +499,17 @@ export function WorkspaceHeader({
         leftIcon={<AgentsIcon size={16} />}
         aria-label="Agent"
         data-workspace-panel="agent"
+      />
+      <ToggleButton
+        variant={addPanelVisible ? 'secondary' : 'default'}
+        className="workspace-panel-toggle"
+        pressed={addPanelVisible}
+        onClick={onToggleAddPanel}
+        disabled={!addPanelAvailable}
+        title="Add"
+        leftIcon={<PlusIcon size={16} />}
+        aria-label="Add"
+        data-workspace-panel="add"
       />
       <ToggleButton
         variant={elementTreeVisible ? 'secondary' : 'default'}

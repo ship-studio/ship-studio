@@ -606,6 +606,7 @@ pub fn run() {
             commands::edit::is_tailwind_active,
             commands::edit::project_uses_react,
             commands::edit_structure::insert_element,
+            commands::edit_structure::validate_insert_element,
             commands::edit_structure::duplicate_element,
             commands::edit_structure::paste_element,
             commands::edit_structure::delete_element,

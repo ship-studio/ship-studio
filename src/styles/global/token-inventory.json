@@ -785,7 +785,7 @@
       "owner": "IconGallery",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 57
+      "consumerCount": 59
     },
     {
       "name": "--size-icon-md",
@@ -804,6 +804,24 @@
       "status": "canonical",
       "pluginStable": false,
       "consumerCount": 6
+    },
+    {
+      "name": "--size-add-card-min",
+      "definitionFile": "src/styles/global/tokens-components.css",
+      "layer": "components",
+      "owner": "global/component",
+      "status": "canonical",
+      "pluginStable": false,
+      "consumerCount": 4
+    },
+    {
+      "name": "--size-add-card-max",
+      "definitionFile": "src/styles/global/tokens-components.css",
+      "layer": "components",
+      "owner": "global/component",
+      "status": "canonical",
+      "pluginStable": false,
+      "consumerCount": 5
     },
     {
       "name": "--context-menu-min-width",
@@ -1865,7 +1883,7 @@
       "owner": "Button",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 25
+      "consumerCount": 26
     },
     {
       "name": "--button-padding",
@@ -2747,7 +2765,7 @@
       "owner": "GlobalOverlay",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 1
+      "consumerCount": 3
     },
     {
       "name": "--z-workspace-header",
@@ -2801,7 +2819,7 @@
       "owner": "GlobalOverlay",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 1
+      "consumerCount": 2
     },
     {
       "name": "--z-drag-sort-placeholder",
@@ -2828,7 +2846,7 @@
       "owner": "global/component",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 2
+      "consumerCount": 3
     },
     {
       "name": "--drag-sort-placeholder-opacity",
@@ -2864,7 +2882,7 @@
       "owner": "global/component",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 4
+      "consumerCount": 5
     },
     {
       "name": "--drag-sort-target-indicator-width",
@@ -2873,7 +2891,7 @@
       "owner": "global/component",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 3
+      "consumerCount": 4
     },
     {
       "name": "--drag-sort-reorder-transition",
@@ -2936,7 +2954,7 @@
       "owner": "VisualEditor",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 1
+      "consumerCount": 3
     },
     {
       "name": "--editor-panel-label-w",
@@ -4439,7 +4457,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 249
+      "consumerCount": 251
     },
     {
       "name": "--surface-control",
@@ -4448,7 +4466,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 342
+      "consumerCount": 343
     },
     {
       "name": "--surface-control-hover",
@@ -4457,7 +4475,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 43
+      "consumerCount": 44
     },
     {
       "name": "--surface-selected",
@@ -4520,7 +4538,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": true,
-      "consumerCount": 477
+      "consumerCount": 481
     },
     {
       "name": "--text-secondary",
@@ -4529,7 +4547,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": true,
-      "consumerCount": 418
+      "consumerCount": 420
     },
     {
       "name": "--text-muted",
@@ -4538,7 +4556,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": true,
-      "consumerCount": 714
+      "consumerCount": 715
     },
     {
       "name": "--text-faint",
@@ -4592,7 +4610,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 107
+      "consumerCount": 108
     },
     {
       "name": "--border-strong",
@@ -4637,7 +4655,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 230
+      "consumerCount": 231
     },
     {
       "name": "--accent-active-hover",
@@ -4664,7 +4682,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 49
+      "consumerCount": 48
     },
     {
       "name": "--focus-ring-width",
@@ -4673,7 +4691,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 33
+      "consumerCount": 34
     },
     {
       "name": "--focus-ring-offset",
@@ -4682,7 +4700,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 22
+      "consumerCount": 23
     },
     {
       "name": "--accent-success",
@@ -4880,7 +4898,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 170
+      "consumerCount": 171
     },
     {
       "name": "--font-size-body-md",
@@ -4898,7 +4916,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 333
+      "consumerCount": 335
     },
     {
       "name": "--font-size-control",
@@ -4997,7 +5015,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 57
+      "consumerCount": 58
     },
     {
       "name": "--font-weight-heading",
@@ -5006,7 +5024,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 16
+      "consumerCount": 17
     },
     {
       "name": "--font-weight-title",
@@ -5024,7 +5042,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 14
+      "consumerCount": 17
     },
     {
       "name": "--line-height-heading",
@@ -5078,7 +5096,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 38
+      "consumerCount": 41
     },
     {
       "name": "--transition-interaction",
@@ -5213,7 +5231,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 203
+      "consumerCount": 204
     },
     {
       "name": "--spacing-xs",
@@ -5222,7 +5240,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 512
+      "consumerCount": 517
     },
     {
       "name": "--spacing-sm",
@@ -5231,7 +5249,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 564
+      "consumerCount": 572
     },
     {
       "name": "--spacing-md",
@@ -5240,7 +5258,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 421
+      "consumerCount": 429
     },
     {
       "name": "--spacing-lg",
@@ -5285,7 +5303,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 156
+      "consumerCount": 158
     },
     {
       "name": "--radius-card",
@@ -5546,7 +5564,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 14
+      "consumerCount": 15
     },
     {
       "name": "--shadow-md",
@@ -5555,7 +5573,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 25
+      "consumerCount": 27
     },
     {
       "name": "--shadow-lg",

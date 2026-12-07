@@ -628,7 +628,7 @@ function ssContrastSnapshot(el,cs){var layers=[],node=el,truncated=false,reaches
   if(seen.indexOf(el)<0){inspectPseudo(el,'::before',false);inspectPseudo(el,'::after',false);}
   return{layers:layers,truncated:truncated,fontSizePx:isFinite(baseSize)&&baseSize>0?baseSize:NaN,fontWeight:isFinite(baseWeight)&&baseWeight>0?baseWeight:NaN,hasText:hasText,groupCount:Math.min(Math.max(selectedSet.length,1),10000),hasMixedTextStyle:mixed,strictestTextCategory:strictest};
 }
-function sig(el,includeContrastSnapshot){var anc=[],p=el.parentElement,n=0;while(p&&p!==document.body&&n<8){var c=p.getAttribute('class');if(c&&c.trim()){anc.push(c);n++;}p=p.parentElement;}var r=el.getBoundingClientRect();var cs=getComputedStyle(el),src=ssSource(el),spacing=cs.getPropertyValue('--spacing').trim();if(!spacing){for(var si=0;si<cs.length;si++){var sn=cs[si];if(/^--[\w-]+-spacing$/.test(sn)){spacing=cs.getPropertyValue(sn).trim();if(spacing)break;}}}return{className:el.getAttribute('class')||'',tagName:(el.tagName||'').toLowerCase(),text:(el.innerText||el.textContent||'').trim().slice(0,SS_TEXT_CAP),domPath:ssDomPath(el),elementPath:ssElementPath(el),ancestorClasses:anc,sourceFile:src&&src.file,sourceLine:src&&src.line,sourceColumn:src&&src.column,rect:{top:r.top,left:r.left,width:r.width,height:r.height},computedColor:cs.color,computedBackgroundColor:cs.backgroundColor,computedBackgroundImage:cs.backgroundImage,computedBackgroundSize:cs.backgroundSize,computedBackgroundPosition:cs.backgroundPosition,computedBackgroundRepeat:cs.backgroundRepeat,computedBackgroundAttachment:cs.backgroundAttachment,contrastSnapshot:includeContrastSnapshot===false?undefined:ssContrastSnapshot(el,cs),direction:cs.direction,writingMode:cs.writingMode,spacingUnit:spacing||undefined,unlayeredProps:cascadeMode?undefined:uLayered(el),inheritedProps:ssInherited(el),attrSrc:el.getAttribute('src'),attrAlt:el.getAttribute('alt'),attrWidth:el.getAttribute('width'),attrHeight:el.getAttribute('height'),attrLoading:el.getAttribute('loading'),currentSrc:(el.tagName==='IMG'&&el.currentSrc)||null,naturalWidth:(el.tagName==='IMG'&&el.naturalWidth>0)?el.naturalWidth:null,naturalHeight:(el.tagName==='IMG'&&el.naturalHeight>0)?el.naturalHeight:null};}
+function sig(el,includeContrastSnapshot){var anc=[],p=el.parentElement,n=0;while(p&&p!==document.body&&n<8){var c=p.getAttribute('class');if(c&&c.trim()){anc.push(c);n++;}p=p.parentElement;}var r=el.getBoundingClientRect();var cs=getComputedStyle(el),src=ssSource(el),spacing=cs.getPropertyValue('--spacing').trim();if(!spacing){for(var si=0;si<cs.length;si++){var sn=cs[si];if(/^--[\w-]+-spacing$/.test(sn)){spacing=cs.getPropertyValue(sn).trim();if(spacing)break;}}}return{className:el.getAttribute('class')||'',tagName:(el.tagName||'').toLowerCase(),parentTagName:(el.parentElement&&(el.parentElement.tagName||'').toLowerCase())||'',text:(el.innerText||el.textContent||'').trim().slice(0,SS_TEXT_CAP),domPath:ssDomPath(el),elementPath:ssElementPath(el),ancestorClasses:anc,sourceFile:src&&src.file,sourceLine:src&&src.line,sourceColumn:src&&src.column,rect:{top:r.top,left:r.left,width:r.width,height:r.height},computedColor:cs.color,computedBackgroundColor:cs.backgroundColor,computedBackgroundImage:cs.backgroundImage,computedBackgroundSize:cs.backgroundSize,computedBackgroundPosition:cs.backgroundPosition,computedBackgroundRepeat:cs.backgroundRepeat,computedBackgroundAttachment:cs.backgroundAttachment,contrastSnapshot:includeContrastSnapshot===false?undefined:ssContrastSnapshot(el,cs),direction:cs.direction,writingMode:cs.writingMode,spacingUnit:spacing||undefined,unlayeredProps:cascadeMode?undefined:uLayered(el),inheritedProps:ssInherited(el),attrSrc:el.getAttribute('src'),attrAlt:el.getAttribute('alt'),attrWidth:el.getAttribute('width'),attrHeight:el.getAttribute('height'),attrLoading:el.getAttribute('loading'),currentSrc:(el.tagName==='IMG'&&el.currentSrc)||null,naturalWidth:(el.tagName==='IMG'&&el.naturalWidth>0)?el.naturalWidth:null,naturalHeight:(el.tagName==='IMG'&&el.naturalHeight>0)?el.naturalHeight:null};}
 
 function ssCancelContrastRefresh(){if(contrastRaf)cancelAnimationFrame(contrastRaf);contrastRaf=0;}
 function ssRebindContrastSelection(){if(selPrimary&&selPrimary.isConnected)return true;if(!lastContrastSignature)return false;var replacement=findBySignature(lastContrastSignature);if(!replacement)return false;selPrimary=replacement;selectedSet=matching(replacement);for(var i=0;i<selectedSet.length;i++)selectedSet[i].setAttribute('data-ss-sel',curMark);snapshotOrig();ssObserveContrast(replacement);placeSet();return true;}
@@ -1018,6 +1018,7 @@ function onClick(e){if(canvasSuppressClick){canvasSuppressClick=false;e.preventD
    from the wrong parent. The rendered source remains exactly where it started
    and a green insertion line previews the guarded source move committed at drop. */
 var canvasDragPending=null,canvasDrag=null,canvasSuppressClick=false,canvasMoveSeq=0;
+var canvasInsertDrag=null,canvasInsertPending=null,canvasInsertSeq=0,canvasInsertRequestSeq=0,treeInsertPreview=null;
 var CANVAS_DRAG_THRESHOLD=4,CANVAS_INSIDE_START=.35,CANVAS_INSIDE_END=.65;
 var CANVAS_INSIDE_HOLD_MS=500,CANVAS_INSIDE_FLASH_MS=150;
 var CANVAS_VOID={AREA:1,BASE:1,BR:1,COL:1,EMBED:1,HR:1,IMG:1,INPUT:1,LINK:1,META:1,PARAM:1,SOURCE:1,TRACK:1,WBR:1};
@@ -1031,7 +1032,9 @@ function canvasCancel(){var d=canvasDrag;if(!d){canvasDragPending=null;return;}c
 
 function canvasFinish(ok,moveId){var d=canvasDrag;if(!d||d.moveId!==moveId)return;canvasResetInside(d);canvasRemoveChrome(d);canvasDrag=null;document.documentElement.style.cursor=active?'crosshair':'';placeSet();postSelRect();}
 
-function canvasBegin(e,p){var source=p.source;var line=document.createElement('div');line.setAttribute('data-ss-overlay','1');line.style.cssText='position:fixed;pointer-events:none;z-index:2147483647;display:none;background:'+CANVAS_DROP_COLOR+';box-shadow:0 0 0 '+(1/(ssBoxScale>0?ssBoxScale:1))+'px rgba(255,255,255,.9),0 0 '+(8/(ssBoxScale>0?ssBoxScale:1))+'px rgba(70,231,111,.45);transition-property:opacity;transition-duration:150ms;transition-timing-function:cubic-bezier(.2,0,0,1);';document.body.appendChild(line);canvasDrag={source:source,sourceSig:sig(source),parent:source.parentNode,next:source.nextSibling,line:line,target:null,targetSig:null,position:null,insideTarget:null,insideReady:false,insideTimer:0,insideFlashTimer:0,moveId:null};place(hoverBox,null);reportHover(null);document.documentElement.style.cursor='grabbing';}
+function canvasCreateDropLine(){var line=document.createElement('div');line.setAttribute('data-ss-overlay','1');line.style.cssText='position:fixed;pointer-events:none;z-index:2147483647;display:none;background:'+CANVAS_DROP_COLOR+';box-shadow:0 0 0 '+(1/(ssBoxScale>0?ssBoxScale:1))+'px rgba(255,255,255,.9),0 0 '+(8/(ssBoxScale>0?ssBoxScale:1))+'px rgba(70,231,111,.45);transition-property:opacity;transition-duration:150ms;transition-timing-function:cubic-bezier(.2,0,0,1);';document.body.appendChild(line);return line;}
+
+function canvasBegin(e,p){var source=p.source;var line=canvasCreateDropLine();canvasDrag={source:source,sourceSig:sig(source),parent:source.parentNode,next:source.nextSibling,line:line,target:null,targetSig:null,position:null,insideTarget:null,insideReady:false,insideTimer:0,insideFlashTimer:0,moveId:null};place(hoverBox,null);reportHover(null);document.documentElement.style.cursor='grabbing';}
 
 function canvasAxis(target){var parent=target&&target.parentElement;if(!parent)return'vertical';var cs=window.getComputedStyle(parent);if(cs.display.indexOf('flex')!==-1&&cs.flexDirection.indexOf('row')===0)return'horizontal';if(cs.display.indexOf('grid')!==-1){var prev=target.previousElementSibling,next=target.nextElementSibling,other=prev||next;if(other){var a=target.getBoundingClientRect(),b=other.getBoundingClientRect();if(Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top)>0)return'horizontal';}}return'vertical';}
 
@@ -1044,6 +1047,314 @@ function canvasDestination(target,position,source){var parent,next;if(position==
 function canvasIsOriginal(d,dest){var next=d.next&&d.next.parentNode===d.parent?d.next:null;return dest.parent===d.parent&&dest.next===next;}
 
 function canvasShowLine(d,target,position,dimmed){var r=target.getBoundingClientRect(),axis=position==='inside'?'vertical':canvasAxis(target),scale=ssBoxScale>0?ssBoxScale:1,thick=2/scale,inset=position==='inside'?8/scale:0;d.line.style.display='block';d.line.style.opacity=dimmed?'.35':'1';if(axis==='horizontal'){var x=position==='before'?r.left:r.right;d.line.style.left=(x-thick/2)+'px';d.line.style.top=(r.top+inset)+'px';d.line.style.width=thick+'px';d.line.style.height=Math.max(r.height-inset*2,12/scale)+'px';}else{var y=position==='before'?r.top:position==='after'?r.bottom:r.bottom-inset;d.line.style.left=(r.left+inset)+'px';d.line.style.top=(y-thick/2)+'px';d.line.style.width=Math.max(r.width-inset*2,12/scale)+'px';d.line.style.height=thick+'px';}}
+
+/* Adding uses the same source-backed insert command as the Elements palette,
+   but resolves the exact element under the host pointer in this frame. Keep its
+   gesture token and insertion kind with the cue so a stale or unrelated page
+   gesture can never turn into a source write. */
+var CANVAS_INSERT_STRUCTURAL = { HTML: 1, HEAD: 1, BODY: 1 };
+var CANVAS_INSERT_VECTOR_LEAVES = { CIRCLE: 1, PATH: 1 };
+var canvasInsertAuthorization = null;
+var canvasInsertPendingTimer = 0;
+var canvasInsertCandidateTimer = 0;
+
+function canvasInsertTargetAt(x, y) {
+  var at = document.elementFromPoint ? document.elementFromPoint(x, y) : null;
+  if (!at) return null;
+  var target = at.nodeType === 1 ? at : at.parentElement;
+  if (target === document.documentElement && document.body) target = document.body;
+  if (!target || (target.closest && target.closest('[data-ss-overlay],[id^="ss-"]')))
+    return null;
+  while (target && target !== document.body) {
+    if (
+      !ssInternalNode(target) &&
+      !/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|META|LINK)$/.test(target.tagName || '')
+    )
+      return target;
+    target = target.parentElement;
+  }
+  return target === document.body ? target : null;
+}
+
+function canvasInsertPlacement(target, x, y, kind) {
+  var tag = String(target.localName || target.tagName || '').toUpperCase();
+  if (CANVAS_INSERT_STRUCTURAL[tag]) return 'inside';
+  if (
+    kind === 'source' &&
+    tag === 'IMG' &&
+    target.parentElement &&
+    String(target.parentElement.localName || target.parentElement.tagName || '').toLowerCase() === 'picture'
+  )
+    return 'before';
+  var position = canvasPlacement(target, x, y);
+  if (CANVAS_INSERT_VECTOR_LEAVES[tag] && position === 'inside') return 'after';
+  return position;
+}
+
+function canvasInsertInvalidTarget(target, kind) {
+  if (kind !== 'source') return false;
+  var tag = String(target.localName || target.tagName || '').toLowerCase();
+  var parent = target.parentElement;
+  var parentTag = parent ? String(parent.localName || parent.tagName || '').toLowerCase() : '';
+  return tag === 'audio' || tag === 'video' || parentTag === 'audio' || parentTag === 'video';
+}
+
+function canvasInsertRemoveLine(d) {
+  canvasRemoveChrome(d);
+}
+
+function canvasInsertClearHover() {
+  var drag = canvasInsertDrag;
+  canvasInsertDrag = null;
+  if (!drag) return;
+  canvasInsertRemoveLine(drag);
+  document.documentElement.style.cursor = active ? 'crosshair' : '';
+}
+
+/* Host-side source validation owns whether a canvas insertion is a legal drop.
+   Keep the page cue hidden while that round trip is pending, and ignore replies
+   for an older pointer destination. */
+function canvasInsertCandidateClear() {
+  if (canvasInsertDrag) {
+    if (canvasInsertDrag.line) canvasInsertDrag.line.style.display = 'none';
+    canvasInsertDrag.target = null;
+    canvasInsertDrag.position = null;
+    canvasInsertDrag.signature = null;
+    canvasInsertDrag.requestId = null;
+    canvasInsertDrag.refusal = null;
+    document.documentElement.style.cursor = 'crosshair';
+  }
+}
+
+function canvasInsertValidation(data) {
+  var drag = canvasInsertDrag;
+  if (!drag || !data || data.gestureId !== drag.gestureId || data.requestId !== drag.requestId) return;
+  if (data.reason != null || !drag.target || !drag.target.isConnected) {
+    drag.validatedRequestId = null;
+    drag.refusal = data.reason || 'The insertion target is no longer available.';
+    drag.line.style.display = 'none';
+    if (drag.pendingDrop) reportCanvasInsertRefusal(drag, drag.refusal);
+    else document.documentElement.style.cursor = 'not-allowed';
+    return;
+  }
+  if (canvasInsertCandidateTimer) { clearTimeout(canvasInsertCandidateTimer); canvasInsertCandidateTimer = 0; }
+  drag.validatedRequestId = data.requestId;
+  canvasShowLine(drag, drag.target, drag.position, false);
+  if (drag.pendingDrop) {
+    var pendingDrop = drag.pendingDrop;
+    drag.pendingDrop = null;
+    canvasInsertSubmit(drag.target, canvasInsertAuthorization, pendingDrop.x, pendingDrop.y);
+  }
+}
+
+function canvasInsertCancel() {
+  var owned = !!canvasInsertDrag || !!canvasInsertPending;
+  canvasInsertClearHover();
+  var pending = canvasInsertPending;
+  canvasInsertPending = null;
+  if (canvasInsertPendingTimer) {
+    clearTimeout(canvasInsertPendingTimer);
+    canvasInsertPendingTimer = 0;
+  }
+  if (canvasInsertCandidateTimer) { clearTimeout(canvasInsertCandidateTimer); canvasInsertCandidateTimer = 0; }
+  if (pending) canvasInsertRemoveLine(pending);
+  canvasInsertAuthorization = null;
+  if (owned) document.documentElement.style.cursor = active ? 'crosshair' : '';
+}
+
+function canvasInsertUpdate(e, authorization) {
+  var target = canvasInsertTargetAt(e.clientX, e.clientY);
+  if (!target || canvasInsertInvalidTarget(target, authorization.kind)) {
+    canvasInsertClearHover();
+    return;
+  }
+  var position = canvasInsertPlacement(target, e.clientX, e.clientY, authorization.kind);
+  var drag = canvasInsertDrag;
+  if (!drag || drag.gestureId !== authorization.gestureId || drag.kind !== authorization.kind) {
+    canvasInsertClearHover();
+    drag = canvasInsertDrag = {
+      gestureId: authorization.gestureId,
+      kind: authorization.kind,
+      line: canvasCreateDropLine(),
+      target: null,
+      position: null,
+      signature: null,
+      requestId: null,
+    };
+  }
+  if (drag.target === target && drag.position === position) return;
+  canvasInsertCandidateClear();
+  var signature = sig(target);
+  drag.target = target;
+  drag.position = position;
+  drag.signature = signature;
+  drag.requestId = 'insert-candidate-' + (++canvasInsertRequestSeq);
+  drag.validatedRequestId = null;
+  window.parent.postMessage({
+    type: 'ss:canvasInsertCandidate',
+    gestureId: drag.gestureId,
+    kind: drag.kind,
+    requestId: drag.requestId,
+    signature: signature,
+    position: position,
+  }, '*');
+}
+
+function reportCanvasInsertRefusal(authorization, reason) {
+  window.parent.postMessage(
+    {
+      type: 'ss:canvasInsertInvalid',
+      gestureId: authorization.gestureId,
+      kind: authorization.kind,
+      reason: reason,
+    },
+    '*'
+  );
+  canvasInsertCancel();
+}
+
+function canvasInsertSubmit(target, authorization, x, y) {
+  if (canvasInsertInvalidTarget(target, authorization.kind)) {
+    reportCanvasInsertRefusal(authorization, 'Source elements can only be added to a picture element.');
+    return;
+  }
+  var drag = canvasInsertDrag;
+  if (!drag || drag.gestureId !== authorization.gestureId || drag.kind !== authorization.kind) {
+    drag = canvasInsertDrag = {
+      gestureId: authorization.gestureId,
+      kind: authorization.kind,
+      line: canvasCreateDropLine(),
+    };
+  }
+  var position = canvasInsertPlacement(target, x, y, authorization.kind);
+  if (drag.target === target && drag.position === position && drag.refusal) {
+    reportCanvasInsertRefusal(drag, drag.refusal);
+    return;
+  }
+  if (!drag || drag.target !== target || drag.position !== position || drag.validatedRequestId !== drag.requestId) {
+    canvasInsertUpdate({clientX:x,clientY:y},authorization);
+    if (canvasInsertDrag) {
+      canvasInsertDrag.pendingDrop = {x:x,y:y};
+      if (canvasInsertCandidateTimer) clearTimeout(canvasInsertCandidateTimer);
+      canvasInsertCandidateTimer = setTimeout(function(){canvasInsertCandidateTimer=0;canvasInsertCancel();},5000);
+    }
+    return;
+  }
+  var signature = sig(target);
+  canvasInsertDrag = null;
+  canvasInsertAuthorization = null;
+  drag.dropId = 'insert-' + ++canvasInsertSeq;
+  canvasInsertPending = drag;
+  document.documentElement.style.cursor = 'progress';
+  canvasShowLine(drag, target, position, false);
+  window.parent.postMessage(
+    {
+      type: 'ss:canvasInsert',
+      gestureId: drag.gestureId,
+      dropId: drag.dropId,
+      kind: drag.kind,
+      signature: signature,
+      position: position,
+    },
+    '*'
+  );
+  canvasInsertPendingTimer = setTimeout(function () {
+    canvasInsertFinish(drag.gestureId, drag.dropId);
+  }, 8000);
+}
+
+function canvasInsertPointer(data) {
+  var authorization = canvasInsertAuthorization;
+  if (
+    !active ||
+    !authorization ||
+    !data ||
+    data.gestureId !== authorization.gestureId ||
+    data.kind !== authorization.kind
+  )
+    return;
+  if (data.phase === 'cancel') {
+    canvasInsertCancel();
+    return;
+  }
+  if (data.phase === 'leave') {
+    if (canvasInsertDrag && canvasInsertDrag.pendingDrop) {
+      canvasInsertDrag.line.style.display = 'none';
+    } else {
+      canvasInsertClearHover();
+    }
+    return;
+  }
+  if (!Number.isFinite(data.x) || !Number.isFinite(data.y)) return;
+  treeInsertPreviewClear();
+  var target = canvasInsertTargetAt(data.x, data.y);
+  if (data.phase === 'drop') {
+    if (!target) {
+      canvasInsertCancel();
+      return;
+    }
+    canvasInsertSubmit(target, authorization, data.x, data.y);
+    return;
+  }
+  if (data.phase === 'move') {
+    canvasInsertUpdate({ clientX: data.x, clientY: data.y }, authorization);
+  }
+}
+
+function canvasInsertFinish(gestureId, dropId) {
+  var pending = canvasInsertPending;
+  if (!pending || pending.gestureId !== gestureId || pending.dropId !== dropId) return;
+  canvasInsertPending = null;
+  canvasInsertRemoveLine(pending);
+  if (canvasInsertPendingTimer) {
+    clearTimeout(canvasInsertPendingTimer);
+    canvasInsertPendingTimer = 0;
+  }
+  document.documentElement.style.cursor = active ? 'crosshair' : '';
+}
+
+function canvasInsertEnd(gestureId, kind) {
+  if (
+    !canvasInsertAuthorization ||
+    canvasInsertAuthorization.gestureId !== gestureId ||
+    canvasInsertAuthorization.kind !== kind
+  )
+    return;
+  if (canvasInsertDrag && canvasInsertDrag.pendingDrop) {
+    canvasInsertAuthorization.ending = true;
+    return;
+  }
+  canvasInsertAuthorization = null;
+  canvasInsertClearHover();
+}
+
+function treeInsertPreviewClear() {
+  if (treeInsertPreview && treeInsertPreview.chrome && treeInsertPreview.chrome.parentNode)
+    treeInsertPreview.chrome.parentNode.removeChild(treeInsertPreview.chrome);
+  treeInsertPreview = null;
+}
+
+function treeInsertPreviewSet(data) {
+  if (!data || data.nodeId == null) { treeInsertPreviewClear(); return; }
+  var target = treeById[data.nodeId];
+  if (!active || !treeOn || !target || !target.isConnected || ssInternalNode(target)) { treeInsertPreviewClear(); return; }
+  var position = data.position;
+  if (position !== 'inside' && position !== 'before' && position !== 'after') { treeInsertPreviewClear(); return; }
+  if (treeInsertPreview && treeInsertPreview.gestureId === data.gestureId && treeInsertPreview.nodeId === data.nodeId && treeInsertPreview.position === position) return;
+  treeInsertPreviewClear();
+  var chrome;
+  if (position === 'inside') {
+    chrome = mk(CANVAS_DROP_COLOR);
+    chrome.style.borderColor = CANVAS_DROP_COLOR;
+    chrome.style.borderStyle = 'solid';
+    chrome.style.boxShadow = 'inset 0 0 0 1px rgba(255,255,255,.85),0 0 8px rgba(70,231,111,.45)';
+    place(chrome, target);
+  } else {
+    chrome = canvasCreateDropLine();
+    canvasShowLine({line:chrome}, target, position, false);
+  }
+  treeInsertPreview = {gestureId:data.gestureId,nodeId:data.nodeId,position:position,chrome:chrome};
+}
 
 function canvasApply(target,position,targetSig){var d=canvasDrag;if(!d)return;var dest=canvasDestination(target,position,d.source);if(!dest.parent||canvasIsOriginal(d,dest)){d.target=null;d.targetSig=null;d.position=null;d.line.style.display='none';return;}d.target=target;d.targetSig=targetSig;d.position=position;canvasShowLine(d,target,position,false);}
 
@@ -1679,7 +1990,7 @@ else if(d.type==='ss:deselect'){
   for(var di=0;di<selBoxes.length;di++)place(selBoxes[di],null);
   try{window.parent.postMessage({type:'ss:deselect'},'*');}catch(err){}
 }
-else if(d.type==='ss:deactivate'){canvasCancel();reportHover(null);txtPendingDbl=null;endText(false);finalizePending();hideFmtBar();active=false;cascadeMode=false;clearRulePreview(null);restoreSel();for(var ck in pvDecls){if(String(ck).indexOf('cls:')===0)delete pvDecls[ck];}rebuildSheet();place(hoverBox,null);for(var i=0;i<selBoxes.length;i++)place(selBoxes[i],null);var de=document.documentElement;de.style.cursor='';de.style.userSelect='';de.style.webkitUserSelect='';}
+else if(d.type==='ss:deactivate'){canvasCancel();canvasInsertCancel();treeInsertPreviewClear();reportHover(null);txtPendingDbl=null;endText(false);finalizePending();hideFmtBar();active=false;cascadeMode=false;clearRulePreview(null);restoreSel();for(var ck in pvDecls){if(String(ck).indexOf('cls:')===0)delete pvDecls[ck];}rebuildSheet();place(hoverBox,null);for(var i=0;i<selBoxes.length;i++)place(selBoxes[i],null);var de=document.documentElement;de.style.cursor='';de.style.userSelect='';de.style.webkitUserSelect='';}
 /* Parent's verdict on whether the current selection's text is editable in source. A
    verdict for an older selection (it carries that selection's id) is ignored — it must
    never unlock editing of the element selected since. An editable verdict starts a
@@ -1801,6 +2112,12 @@ else if(d.type==='ss:commit'){pendingMark=null;txtRevertEl=null;snapshotOrig();w
 else if(d.type==='ss:requestTree'){treeOn=true;treeEnsureObserver();treeSend();}
 else if(d.type==='ss:resolveDragNodes'){var sr=treeResolveNode(d.sourceId),tr=treeResolveNode(d.targetId);window.parent.postMessage({type:'ss:resolvedDragNodes',requestId:d.requestId,source:sr,target:tr},'*');}
 else if(d.type==='ss:canvasMoveResult'){canvasFinish(!!d.ok,d.moveId);}
+else if(d.type==='ss:canvasInsertStart'&&typeof d.gestureId==='string'&&d.gestureId.length<=120&&typeof d.kind==='string'&&d.kind.length<=40){canvasInsertCancel();canvasInsertAuthorization={gestureId:d.gestureId,kind:d.kind};}
+else if(d.type==='ss:canvasInsertPointer'){canvasInsertPointer(d);}
+else if(d.type==='ss:canvasInsertValidation'){canvasInsertValidation(d);}
+else if(d.type==='ss:canvasInsertEnd'){canvasInsertEnd(d.gestureId,d.kind);}
+else if(d.type==='ss:canvasInsertResult'){canvasInsertFinish(d.gestureId,d.dropId);}
+else if(d.type==='ss:treeInsertPreview'){treeInsertPreviewSet(d);}
 else if(d.type==='ss:treeOff'){treeOn=false;}
 else if(d.type==='ss:selectNode'){var tn=treeById[d.id];if(tn&&tn.isConnected&&!ssInternalNode(tn)&&active&&!txtEditing){try{tn.scrollIntoView({block:'nearest'});}catch(err){}selectEl(tn);}}
 else if(d.type==='ss:hoverNode'){if(!active)return;var th=d.id!=null?treeById[d.id]:null;ensureHover();place(hoverBox,th&&th.isConnected?th:null);}

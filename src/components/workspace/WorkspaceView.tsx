@@ -495,6 +495,19 @@ const WorkspaceViewInner = memo(function WorkspaceViewInner({
     'elementTreeVisible',
     true
   );
+  const [addPanelOpen, setAddPanelOpen, toggleAddPanel] = useLocalStorageFlag(
+    'addPanelVisible',
+    false
+  );
+  const addPanelAvailable =
+    isWebProject && hasPreview && workspaceTab === 'preview' && !isPreviewHidden;
+  const addPanelPanelVisible = addPanelAvailable && addPanelOpen;
+  const addPanelDocked = isDocked(dock.layout, 'add');
+  const toggleAddPanelDocked = useCallback(
+    () => dock.setDocked('add', !addPanelDocked),
+    [dock, addPanelDocked]
+  );
+  const closeAddPanel = useCallback(() => setAddPanelOpen(false), [setAddPanelOpen]);
   const elementTreeDocked = isDocked(dock.layout, 'navigator');
   const toggleElementTreeDocked = useCallback(
     () => dock.setDocked('navigator', !elementTreeDocked),
@@ -579,6 +592,9 @@ const WorkspaceViewInner = memo(function WorkspaceViewInner({
     toggleAgentPanelDocked,
     elementTreeDocked,
     toggleElementTreeDocked,
+    addPanelOpen,
+    addPanelAvailable,
+    toggleAddPanel,
     variablesPanelDocked,
     toggleVariablesPanelDocked,
     isWebProject,
@@ -788,6 +804,9 @@ const WorkspaceViewInner = memo(function WorkspaceViewInner({
       elementTreePanelVisible && (!dock.singlePanelModeEnabled || dock.activePanel === 'navigator'),
     elementTreeAvailable,
     onToggleElementTree: toggleElementTreeFromToolbar,
+    addPanelVisible: addPanelPanelVisible,
+    addPanelAvailable,
+    onToggleAddPanel: toggleAddPanel,
     agentPanelVisible:
       !isAgentPanelHidden && (!dock.singlePanelModeEnabled || dock.activePanel === 'agent'),
     onToggleAgentPanel: toggleAgentPanelFromToolbar,
@@ -1037,6 +1056,10 @@ const WorkspaceViewInner = memo(function WorkspaceViewInner({
                       toggleElementTreePinned={toggleElementTreeDocked}
                       closeElementTree={closeElementTree}
                       setElementTreePreviewAvailable={setElementTreePreviewAvailable}
+                      addPanelVisible={addPanelPanelVisible}
+                      addPanelPinned={addPanelDocked}
+                      toggleAddPanelPinned={toggleAddPanelDocked}
+                      closeAddPanel={closeAddPanel}
                       variablesPanelVisible={variables.open}
                       variablesPanelPinned={variablesPanelDocked}
                       toggleVariablesPanelPinned={toggleVariablesPanelDocked}

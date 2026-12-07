@@ -68,6 +68,7 @@ import {
 } from '../../lib/edit';
 import { VisualEditorPanel } from '../edit/VisualEditorPanel';
 import { ElementTreePanel } from '../edit/ElementTreePanel';
+import { AddPanel } from '../edit/AddPanel';
 import { VariablesPanel } from '../edit/VariablesPanel';
 import { useElementTree } from '../../hooks/useElementTree';
 import { useElementBreadcrumbVisibility } from '../../hooks/useElementBreadcrumbVisibility';
@@ -269,6 +270,12 @@ interface PreviewProps {
   onToggleVariablesPanelPin?: () => void;
   /** Closes the standalone project Variables panel. */
   onCloseVariablesPanel?: () => void;
+  /** Whether the shared Add panel is visible in the workspace rail. */
+  addPanelVisible?: boolean;
+  /** Whether Add occupies its rail column instead of floating. */
+  addPanelPinned?: boolean;
+  onToggleAddPanelPin?: () => void;
+  onCloseAddPanel?: () => void;
 }
 
 /**
@@ -364,6 +371,10 @@ export const Preview = forwardRef<PreviewHandle, PreviewProps>(function Preview(
     variablesPanelPinned = false,
     onToggleVariablesPanelPin,
     onCloseVariablesPanel = () => undefined,
+    addPanelVisible = false,
+    addPanelPinned = false,
+    onToggleAddPanelPin = () => undefined,
+    onCloseAddPanel = () => undefined,
   },
   ref
 ) {
@@ -815,6 +826,8 @@ export const Preview = forwardRef<PreviewHandle, PreviewProps>(function Preview(
       ? 'css'
       : null;
   const activeEditMode = editor.editMode || cssEditor.editMode;
+  const addDock = usePanelDockBinding('add');
+  const addPanelWasVisibleRef = useRef(false);
   useEffect(() => {
     onElementTreeAvailabilityChange?.(true);
     return () => onElementTreeAvailabilityChange?.(false);
@@ -873,6 +886,15 @@ export const Preview = forwardRef<PreviewHandle, PreviewProps>(function Preview(
   const toggleActiveEditor = useCallback(() => {
     (editorMode === 'css' ? cssEditor.toggleEditMode : editor.toggleEditMode)();
   }, [cssEditor.toggleEditMode, editor.toggleEditMode, editorMode]);
+  useEffect(() => {
+    if (!addPanelVisible) {
+      addPanelWasVisibleRef.current = false;
+      return;
+    }
+    if (addPanelWasVisibleRef.current || !editorMode) return;
+    if (!activeEditMode) toggleActiveEditor();
+    addPanelWasVisibleRef.current = true;
+  }, [addPanelVisible, activeEditMode, editorMode, toggleActiveEditor]);
 
   // Comments bind to the frame the user is actually in, the same one the editor
   // binds to — on a canvas that is the active frame, not the focus frame.
@@ -2052,6 +2074,10 @@ export const Preview = forwardRef<PreviewHandle, PreviewProps>(function Preview(
                   ? {
                       selectAndRun: structure.selectAndRun,
                       insert: (position, kind) => void structure.insert(position, kind),
+                      insertAtNode: (gestureId, nodeId, position, kind) =>
+                        structure.insertAtNode(gestureId, nodeId, position, kind),
+                      previewInsertAtNode: (gestureId, nodeId, position, kind) =>
+                        structure.previewInsertAtNode(gestureId, nodeId, position, kind),
                       move: (sourceNodeId, targetNodeId, position) =>
                         structure.move(sourceNodeId, targetNodeId, position),
                       duplicate: () => void structure.duplicate(),
@@ -2211,6 +2237,26 @@ export const Preview = forwardRef<PreviewHandle, PreviewProps>(function Preview(
             />
           </DockablePanel>
         </>
+      )}
+      {addPanelVisible && (
+        <AddPanel
+          dock={addDock}
+          docked={addPanelPinned}
+          visible={addPanelVisible}
+          editorSupported={editorMode !== null}
+          editModeActive={activeEditMode}
+          projectType={projectType}
+          busy={structure.busy}
+          selection={structure.selection?.signature ?? null}
+          onToggleDocked={onToggleAddPanelPin}
+          onClose={onCloseAddPanel}
+          onInsert={structure.insert}
+          onToast={onToast}
+          onBeginInsertDrag={structure.beginInsertDrag}
+          onUpdateInsertDrag={structure.updateInsertDrag}
+          onFinishInsertDrag={structure.finishInsertDrag}
+          onEnableEdit={toggleActiveEditor}
+        />
       )}
     </div>
   );

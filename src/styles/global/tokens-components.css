@@ -47,6 +47,9 @@
   --size-icon-md: 18px;
   --icon-size-full: 24px;
 
+  --size-add-card-min: 64px;
+  --size-add-card-max: 116px;
+
   --context-menu-min-width: 176px;
   --context-menu-max-width: 320px;
   --context-menu-border-width: var(--stroke-1);
