@@ -27,7 +27,7 @@ export interface ExactSourceTarget {
   expectedHtml: string;
 }
 
-const STACKI_HTML_TAGS = [
+const HTML_ELEMENT_TAGS = [
   'a',
   'abbr',
   'address',
@@ -143,7 +143,7 @@ const STACKI_HTML_TAGS = [
 ] as const;
 
 export type ElementKind =
-  | (typeof STACKI_HTML_TAGS)[number]
+  | (typeof HTML_ELEMENT_TAGS)[number]
   | 'circle'
   | 'path'
   | 'astro-conditional'
@@ -271,7 +271,7 @@ function titleCaseElementName(tag: string): string {
       (_, prefix: string, letter: string) => prefix + letter.toUpperCase()
     );
 }
-const ADDITIONAL_HTML_KINDS = STACKI_HTML_TAGS.filter(
+const ADDITIONAL_HTML_KINDS = HTML_ELEMENT_TAGS.filter(
   (kind) => !EXISTING_HTML_KIND_SET.has(kind)
 ).map((kind) => ({
   kind,

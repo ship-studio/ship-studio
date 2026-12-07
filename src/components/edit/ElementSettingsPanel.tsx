@@ -1,5 +1,5 @@
 /**
- * The "Settings" tab of the cascade editor (Stacki's Style/Settings split) — edits
+ * The "Settings" tab of the cascade editor — edits
  * the selected element's MARKUP: TEXT and TAG edits use guarded source resolvers;
  * CLASSES and ATTRIBUTES keep their existing inline editing controls.
  */
