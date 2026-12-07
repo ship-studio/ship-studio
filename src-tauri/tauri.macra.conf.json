@@ -1,0 +1,19 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Ship Studio (MACRA build)",
+  "identifier": "com.macra.shipstudio",
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/martincrandon/ship-studio/releases/latest/download/latest-{{target}}.json",
+        "https://github.com/martincrandon/ship-studio/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDUyNDkyNkJFMkM0REVDRTkKUldUcDdFMHN2aVpKVXV0eGp6MGFrL0NDdjdaeCtrR3BmL1VEbHJodFltZWRRZkNXTjR5NWxvM2wK"
+    },
+    "deep-link": {
+      "desktop": {
+        "schemes": ["shipstudio-macra"]
+      }
+    }
+  }
+}

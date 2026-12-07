@@ -3,6 +3,7 @@ import * as Sentry from '@sentry/react';
 declare const __APP_VERSION__: string;
 
 const DSN =
+  import.meta.env.VITE_SENTRY_DSN ??
   'https://ca46a435b1b22d7b60f2a83817395fb6@o4511226863353856.ingest.us.sentry.io/4511226875412480';
 
 // Paths, project names, and branch names appear in error messages, breadcrumbs,
@@ -34,7 +35,7 @@ const forceEnabled = import.meta.env.VITE_SENTRY_FORCE === '1';
 // throw here means a black window (#173) — crash reporting must never be the
 // thing that crashes the app.
 try {
-  if (import.meta.env.PROD || forceEnabled) {
+  if (DSN && (import.meta.env.PROD || forceEnabled)) {
     Sentry.init({
       dsn: DSN,
       environment: import.meta.env.PROD ? 'production' : 'development',

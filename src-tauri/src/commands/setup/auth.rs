@@ -14,6 +14,20 @@ use crate::errors::CommandError;
 use crate::utils::create_command;
 use tauri::Emitter;
 
+const REWIND_RELEASE_REPOSITORY: &str = match option_env!("SHIP_STUDIO_RELEASES_REPOSITORY") {
+    Some(repository) => repository,
+    None => "ship-studio/releases",
+};
+const REWIND_RELEASE_ARTIFACT_PREFIX: &str =
+    match option_env!("SHIP_STUDIO_RELEASE_ARTIFACT_PREFIX") {
+        Some(prefix) => prefix,
+        None => "ShipStudio",
+    };
+const REWIND_APP_BUNDLE_NAME: &str = match option_env!("SHIP_STUDIO_APP_BUNDLE_NAME") {
+    Some(name) => name,
+    None => "Ship Studio.app",
+};
+
 /// Check if an agent is authenticated.
 /// If `agent_id` is provided, check that specific agent. Otherwise, use the active agent.
 #[tauri::command]
@@ -201,7 +215,7 @@ async fn install_version_platform(
     };
 
     let url = format!(
-        "https://github.com/ship-studio/releases/releases/download/v{version}/ShipStudio_darwin-{arch_suffix}.app.tar.gz"
+        "https://github.com/{REWIND_RELEASE_REPOSITORY}/releases/download/v{version}/{REWIND_RELEASE_ARTIFACT_PREFIX}_darwin-{arch_suffix}.app.tar.gz"
     );
 
     // Find current app bundle path (e.g., /Applications/Ship Studio.app)
@@ -247,7 +261,7 @@ async fn install_version_platform(
     }
 
     // Find the extracted .app bundle
-    let extracted_app = extract_dir.join("Ship Studio.app");
+    let extracted_app = extract_dir.join(REWIND_APP_BUNDLE_NAME);
     if !extracted_app.exists() {
         return Err(("Extracted app bundle not found".to_string()).into());
     }
@@ -285,8 +299,7 @@ async fn install_version_platform(
     temp_dir: &std::path::Path,
 ) -> Result<(), CommandError> {
     let url = format!(
-        "https://github.com/ship-studio/releases/releases/download/v{}/ShipStudio_windows-x86_64.nsis.zip",
-        version
+        "https://github.com/{REWIND_RELEASE_REPOSITORY}/releases/download/v{version}/{REWIND_RELEASE_ARTIFACT_PREFIX}_windows-x86_64.nsis.zip"
     );
 
     // Download the NSIS zip

@@ -12,8 +12,14 @@ use std::sync::LazyLock;
 use std::sync::Mutex;
 use tracing::{debug, info, warn};
 
-const POSTHOG_API_KEY: &str = "phc_i1C5azXcz9MsnM8mQBni7qq5shiNS8JVFkcyXBjuBkr";
-const POSTHOG_HOST: &str = "https://us.i.posthog.com";
+const POSTHOG_API_KEY: &str = match option_env!("SHIP_STUDIO_POSTHOG_API_KEY") {
+    Some(key) => key,
+    None => "phc_i1C5azXcz9MsnM8mQBni7qq5shiNS8JVFkcyXBjuBkr",
+};
+const POSTHOG_HOST: &str = match option_env!("SHIP_STUDIO_POSTHOG_HOST") {
+    Some(host) => host,
+    None => "https://us.i.posthog.com",
+};
 
 /// Cached analytics state to avoid reading disk on every event
 struct AnalyticsCache {
@@ -78,7 +84,7 @@ fn send_event(event_name: &str, distinct_id: &str, properties: serde_json::Value
         }
     };
 
-    if !enabled {
+    if !enabled || POSTHOG_API_KEY.is_empty() || POSTHOG_HOST.is_empty() {
         return;
     }
 

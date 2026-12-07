@@ -4,6 +4,30 @@ This guide is for developers who want to **fork Ship Studio and publish their
 own signed, auto-updating builds** under a different name, identity, or
 telemetry configuration.
 
+### MACRA build in this fork
+
+This fork includes a macOS-only personal distribution named **Ship Studio (MACRA build)**.
+Its Tauri identity, URL scheme, updater endpoint, and public key live in
+[`src-tauri/tauri.macra.conf.json`](../src-tauri/tauri.macra.conf.json), which
+overlays the upstream config.
+
+- Build locally with `./scripts/build-macra-macos.sh`. The build uses ad-hoc
+  macOS signing; Gatekeeper may ask for approval when the app is first opened.
+- `.github/workflows/macra-release.yml` builds a universal app after pushes to
+  this fork's `main` and publishes signed updater artifacts and manifests as a
+  public GitHub Release in this repository. It serializes releases and picks
+  the next patch version above both the source version and existing stable
+  release tags; frontend, Tauri config, and Rust package versions are updated
+  together for that build.
+- The workflow needs `TAURI_SIGNING_PRIVATE_KEY` (and an empty or unset
+  `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` for the configured passwordless key).
+  It does not need Apple Developer or notarization secrets.
+- The build sets empty PostHog and Sentry values. Those build-time overrides
+  disable upstream telemetry while preserving upstream defaults for ordinary
+  Ship Studio builds.
+- Version rewind uses the same fork release repository and MACRA artifact
+  names, rather than downloading an upstream Ship Studio build.
+
 If you just want to **contribute back** to upstream Ship Studio, read
 [CONTRIBUTING.md](../CONTRIBUTING.md) instead.
 

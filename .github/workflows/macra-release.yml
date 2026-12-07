@@ -1,0 +1,252 @@
+name: MACRA macOS Release
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+# Serialize builds so each successful release can choose a version after the
+# preceding release has been published. Failed builds do not consume versions.
+concurrency:
+  group: macra-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'martincrandon/ship-studio'
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: '.nvmrc'
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 9.15.9
+
+      - name: Install Rust universal targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check updater signing key
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY is required to sign MACRA updater artifacts."
+            exit 1
+          fi
+
+      - name: Choose next stable version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          RELEASE_TAGS=$(gh release list \
+            --repo "$GITHUB_REPOSITORY" \
+            --limit 1000 \
+            --json tagName,isDraft,isPrerelease \
+            --jq '[.[] | select(.isDraft == false) | select(.isPrerelease == false) | .tagName]')
+          TAG_REFS=$(git ls-remote --tags origin 'refs/tags/v*' | awk '{print $2}')
+          VERSION=$(CURRENT_VERSION="$(node -p "require('./package.json').version")" \
+            RELEASE_TAGS="$RELEASE_TAGS" TAG_REFS="$TAG_REFS" node --input-type=module <<'NODE'
+          const parse = (value) => {
+            const match = value.match(/^v?(\d+)\.(\d+)\.(\d+)$/);
+            return match ? match.slice(1).map(Number) : null;
+          };
+          const compare = (left, right) => {
+            for (let index = 0; index < 3; index += 1) {
+              if (left[index] !== right[index]) return left[index] - right[index];
+            }
+            return 0;
+          };
+          const base = parse(process.env.CURRENT_VERSION ?? '');
+          if (!base) throw new Error('package.json must contain a stable x.y.z version');
+          const tags = JSON.parse(process.env.RELEASE_TAGS ?? '[]');
+          const tagRefs = (process.env.TAG_REFS ?? '').split(/\s+/)
+            .map((ref) => ref.replace(/^refs\/tags\//, '').replace(/\^\{\}$/, ''))
+            .filter(Boolean);
+          const candidates = [base, ...tags.map(parse).filter(Boolean), ...tagRefs.map(parse).filter(Boolean)];
+          const latest = candidates.reduce((max, version) => compare(version, max) > 0 ? version : max);
+          latest[2] += 1;
+          process.stdout.write(latest.join('.'));
+          NODE
+          )
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Next MACRA version: $VERSION"
+
+      - name: Apply release version to frontend and Tauri metadata
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync, writeFileSync } from 'node:fs';
+          const version = process.env.VERSION;
+          const packageJson = JSON.parse(readFileSync('package.json', 'utf8'));
+          packageJson.version = version;
+          writeFileSync('package.json', `${JSON.stringify(packageJson, null, 2)}\n`);
+
+          const tauriPath = 'src-tauri/tauri.conf.json';
+          const tauriConfig = JSON.parse(readFileSync(tauriPath, 'utf8'));
+          tauriConfig.version = version;
+          writeFileSync(tauriPath, `${JSON.stringify(tauriConfig, null, 2)}\n`);
+
+          const cargoPath = 'src-tauri/Cargo.toml';
+          const cargoToml = readFileSync(cargoPath, 'utf8');
+          const updatedCargo = cargoToml.replace(
+            /(\[package\][\s\S]*?^version\s*=\s*")[^"]+("\s*$)/m,
+            (_match, before, after) => `${before}${version}${after}`,
+          );
+          if (updatedCargo === cargoToml) throw new Error('Could not update Cargo.toml [package].version');
+          writeFileSync(cargoPath, updatedCargo);
+
+          const lockPath = 'src-tauri/Cargo.lock';
+          const cargoLock = readFileSync(lockPath, 'utf8');
+          const updatedLock = cargoLock.replace(
+            /(\[\[package\]\]\nname = "ship-studio"\nversion = ")[^"]+("\n)/,
+            (_match, before, after) => `${before}${version}${after}`,
+          );
+          if (updatedLock === cargoLock) throw new Error('Could not update ship-studio in Cargo.lock');
+          writeFileSync(lockPath, updatedLock);
+          NODE
+
+      - name: Build universal app with ad-hoc signing
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: ./scripts/build-macra-macos.sh --target universal-apple-darwin --bundles app,dmg
+
+      - name: Install minisign for updater verification
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: brew install minisign
+
+      - name: Verify app signature and stage release artifacts
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="src-tauri/target/universal-apple-darwin/release/bundle"
+          APP=$(find "$BUNDLE_DIR/macos" -maxdepth 1 -name '*.app' -type d | head -1)
+          TAR_FILE=$(find "$BUNDLE_DIR/macos" -maxdepth 1 -name '*.app.tar.gz' -type f | head -1)
+          SIG_FILE=$(find "$BUNDLE_DIR/macos" -maxdepth 1 -name '*.app.tar.gz.sig' -type f | head -1)
+          DMG_FILE=$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name '*.dmg' -type f | head -1)
+          [ -n "$APP" ] && [ -n "$TAR_FILE" ] && [ -n "$SIG_FILE" ] && [ -n "$DMG_FILE" ] \
+            || { echo 'Missing app, updater bundle, signature, or DMG'; find "$BUNDLE_DIR" -maxdepth 3 -type f; exit 1; }
+
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -dv --verbose=4 "$APP" 2>&1 | tee /tmp/macra-codesign.txt
+          grep -Fq 'Identifier=com.macra.shipstudio' /tmp/macra-codesign.txt
+          grep -Fq 'Signature=adhoc' /tmp/macra-codesign.txt
+          EXECUTABLE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")
+          ARCHS=$(lipo -archs "$APP/Contents/MacOS/$EXECUTABLE")
+          [[ " $ARCHS " == *' arm64 '* && " $ARCHS " == *' x86_64 '* ]] \
+            || { echo "Expected universal app, got architectures: $ARCHS"; exit 1; }
+          hdiutil verify "$DMG_FILE"
+          tar -tzf "$TAR_FILE" > "$RUNNER_TEMP/macra-archive-files.txt"
+          grep -Fxq 'Ship Studio (MACRA build).app/Contents/Info.plist' "$RUNNER_TEMP/macra-archive-files.txt"
+          [ -s "$SIG_FILE" ]
+
+          python3 - "$SIG_FILE" "$RUNNER_TEMP/macra-updater.pub" "$RUNNER_TEMP/macra-updater.sig" <<'PY'
+          import base64
+          import json
+          import sys
+          from pathlib import Path
+          config = json.loads(Path('src-tauri/tauri.macra.conf.json').read_text())
+          public_key = base64.b64decode(config['plugins']['updater']['pubkey'])
+          signature = base64.b64decode(Path(sys.argv[1]).read_text().strip())
+          Path(sys.argv[2]).write_bytes(public_key)
+          Path(sys.argv[3]).write_bytes(signature)
+          PY
+          minisign -V -m "$TAR_FILE" -x "$RUNNER_TEMP/macra-updater.sig" -p "$RUNNER_TEMP/macra-updater.pub"
+
+          mkdir -p artifacts
+          cp "$TAR_FILE" artifacts/ShipStudioMACRA_darwin-universal.app.tar.gz
+          cp "$SIG_FILE" artifacts/ShipStudioMACRA_darwin-universal.app.tar.gz.sig
+          cp "$TAR_FILE" artifacts/ShipStudioMACRA_darwin-aarch64.app.tar.gz
+          cp "$SIG_FILE" artifacts/ShipStudioMACRA_darwin-aarch64.app.tar.gz.sig
+          cp "$TAR_FILE" artifacts/ShipStudioMACRA_darwin-x86_64.app.tar.gz
+          cp "$SIG_FILE" artifacts/ShipStudioMACRA_darwin-x86_64.app.tar.gz.sig
+          cp "$DMG_FILE" artifacts/ShipStudioMACRA_darwin-universal.dmg
+
+      - name: Create updater manifests
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          TAG="v$VERSION"
+          SIG=$(cat artifacts/ShipStudioMACRA_darwin-universal.app.tar.gz.sig)
+          URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/ShipStudioMACRA_darwin-universal.app.tar.gz"
+          NOTES=$(awk '/^## What/{if(found)exit; found=1; next} found{print}' RELEASE_NOTES.md | sed 's/^- /• /')
+          jq -n \
+            --arg version "$VERSION" \
+            --arg notes "$NOTES" \
+            --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg sig "$SIG" \
+            --arg url "$URL" \
+            '{version:$version, notes:$notes, pub_date:$pub_date, platforms:{
+              "darwin-aarch64":{signature:$sig,url:$url},
+              "darwin-x86_64":{signature:$sig,url:$url},
+              "darwin-universal":{signature:$sig,url:$url}
+            }}' > artifacts/latest.json
+          cp artifacts/latest.json artifacts/latest-darwin-aarch64.json
+          cp artifacts/latest.json artifacts/latest-darwin-x86_64.json
+          cp artifacts/latest.json artifacts/latest-darwin-universal.json
+
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          root = Path('artifacts')
+          manifest = json.loads((root / 'latest.json').read_text())
+          signature = (root / 'ShipStudioMACRA_darwin-universal.app.tar.gz.sig').read_text().strip()
+          assert manifest['version'] == '${{ steps.version.outputs.version }}'
+          assert set(manifest['platforms']) == {'darwin-aarch64', 'darwin-x86_64', 'darwin-universal'}
+          assert all(item['signature'] == signature for item in manifest['platforms'].values())
+          assert all(item['url'].endswith('/ShipStudioMACRA_darwin-universal.app.tar.gz') for item in manifest['platforms'].values())
+          for path in root.glob('latest*.json'):
+              assert json.loads(path.read_text()) == manifest
+          PY
+
+          awk '/^## What/{if(found)exit; found=1} found{print}' RELEASE_NOTES.md > artifacts/release-notes.md
+
+      - name: Publish release for the current main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          MAIN_SHA=$(git ls-remote origin refs/heads/main | awk '{print $1}')
+          if [ "$MAIN_SHA" != "$GITHUB_SHA" ]; then
+            echo "::notice::Skipping stale MACRA build for $GITHUB_SHA; main is now $MAIN_SHA."
+            exit 0
+          fi
+          gh release create "v$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --latest \
+            --title "Ship Studio (MACRA build) v$VERSION" \
+            --notes-file artifacts/release-notes.md \
+            artifacts/ShipStudioMACRA_darwin-universal.app.tar.gz \
+            artifacts/ShipStudioMACRA_darwin-universal.app.tar.gz.sig \
+            artifacts/ShipStudioMACRA_darwin-aarch64.app.tar.gz \
+            artifacts/ShipStudioMACRA_darwin-aarch64.app.tar.gz.sig \
+            artifacts/ShipStudioMACRA_darwin-x86_64.app.tar.gz \
+            artifacts/ShipStudioMACRA_darwin-x86_64.app.tar.gz.sig \
+            artifacts/ShipStudioMACRA_darwin-universal.dmg \
+            artifacts/latest.json \
+            artifacts/latest-darwin-aarch64.json \
+            artifacts/latest-darwin-x86_64.json \
+            artifacts/latest-darwin-universal.json

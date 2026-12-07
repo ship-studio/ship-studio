@@ -534,7 +534,8 @@ export function useProjectLifecycle({
     sessionStorage.setItem(storageKey, project.path);
 
     // Set window title to include project name
-    void setWindowTitle(`Ship Studio - ${project.name}`).catch((error) => {
+    const appName = import.meta.env.VITE_APP_NAME ?? 'Ship Studio';
+    void setWindowTitle(`${appName} - ${project.name}`).catch((error) => {
       logger.error('Failed to set window title', { error });
     });
 
@@ -1059,7 +1060,7 @@ export function useProjectLifecycle({
     currentProjectPathRef.current = null;
 
     // Reset window title now that no project is focused.
-    void setWindowTitle('Ship Studio').catch(console.error);
+    void setWindowTitle(import.meta.env.VITE_APP_NAME ?? 'Ship Studio').catch(console.error);
 
     // The leaving project's session stays 'active' in the registry —
     // its processes keep running, sidebar dot stays green. No suspend.

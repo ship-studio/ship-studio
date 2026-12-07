@@ -13,6 +13,7 @@ on:
 jobs:
   # Run tests before building release artifacts
   test:
+    if: github.repository == 'ship-studio/ship-studio'
     name: Pre-release Tests
     runs-on: ubuntu-latest
     steps:
@@ -42,6 +43,7 @@ jobs:
   # an M-series Mac from an Intel one, so per-arch downloads were never truly
   # one click.
   build:
+    if: github.repository == 'ship-studio/ship-studio'
     needs: test
     permissions:
       contents: write
@@ -214,8 +216,8 @@ jobs:
           if-no-files-found: error
 
   create-manifest:
+    if: github.repository == 'ship-studio/ship-studio' && github.event_name == 'push'
     needs: build
-    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -144,6 +144,12 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|_app| {
+            let app_name = _app
+                .config()
+                .product_name
+                .clone()
+                .unwrap_or_else(|| "Ship Studio".to_string());
+
             // Teach the user's own agent about workflows, and start the tick
             // that fires the armed ones. The skill install is the discovery
             // path for the whole feature (see commands::workflows::skill); it
@@ -203,7 +209,7 @@ pub fn run() {
                         tauri::WebviewUrl::App("index.html".into())
                     }),
                 )
-                .title("Ship Studio")
+                .title(app_name.clone())
                 .inner_size(1400.0, 900.0)
                 .min_inner_size(400.0, 300.0)
                 .resizable(true)
@@ -247,9 +253,10 @@ pub fn run() {
                     .accelerator("CmdOrCtrl+W")
                     .build(app)?;
 
-                let quit_item = MenuItemBuilder::with_id("confirm_quit", "Quit Ship Studio")
-                    .accelerator("CmdOrCtrl+Q")
-                    .build(app)?;
+                let quit_item =
+                    MenuItemBuilder::with_id("confirm_quit", format!("Quit {app_name}"))
+                        .accelerator("CmdOrCtrl+Q")
+                        .build(app)?;
 
                 // Hidden menu items to register native accelerators for screenshot shortcuts.
                 // Native accelerators work even when the preview iframe has keyboard focus.
@@ -326,7 +333,7 @@ pub fn run() {
                         .accelerator("CmdOrCtrl+I")
                         .build(app)?;
 
-                let app_menu = SubmenuBuilder::new(app, "Ship Studio")
+                let app_menu = SubmenuBuilder::new(app, app_name.clone())
                     .about(None)
                     .separator()
                     .services()

@@ -11,6 +11,7 @@ on:
 
 jobs:
   build:
+    if: github.repository == 'ship-studio/ship-studio'
     permissions:
       contents: write
     runs-on: windows-latest
