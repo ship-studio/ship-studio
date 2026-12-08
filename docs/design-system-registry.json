@@ -137,6 +137,8 @@
         "ContextMenuTrigger",
         "ContextMenuContentProps",
         "ContextMenuContent",
+        "ContextMenuSubmenuProps",
+        "ContextMenuSubmenu",
         "ContextMenuItemProps",
         "ContextMenuItem",
         "ContextMenuSeparator",
@@ -161,6 +163,7 @@
         "default item",
         "destructive item",
         "inset item",
+        "side submenu",
         "disabled item",
         "asChild trigger"
       ],
@@ -172,7 +175,7 @@
         "outside dismissal",
         "Escape dismissal"
       ],
-      "accessibility": "Uses menu/menuitem semantics, focuses the first enabled item, supports Arrow/Home/End/Escape navigation, and exposes disabled state.",
+      "accessibility": "Uses menu/menuitem semantics, focuses the first enabled item, supports Arrow/Home/End/Escape navigation, and exposes disabled state. Side submenus open on pointer or keyboard, support ArrowLeft/Escape return, and keep their scrollable menu surface keyboard navigable.",
       "style": "src/styles/components/context-menu.css",
       "example": "docs/design-system.md#development-primitive-lab",
       "tests": [

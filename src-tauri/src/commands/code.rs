@@ -1,13 +1,13 @@
 //! # Code Browser Commands
 //!
 //! Commands for browsing project files with syntax highlighting support.
-//! Provides a read-only file browser that respects .gitignore.
+//! Provides project file browsing and safe entry operations, respecting .gitignore.
 
 use crate::errors::CommandError;
 use crate::utils::{normalize_separators, validate_project_path};
 use ignore::WalkBuilder;
 use serde::Serialize;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 /// A file or directory entry in the project tree.
 #[derive(Debug, Serialize)]
@@ -275,6 +275,333 @@ pub fn save_project_file(
     Ok(())
 }
 
+/// Validate a user supplied project relative path and refuse metadata paths.
+fn safe_entry_path(path: &str, allow_root: bool) -> Result<PathBuf, CommandError> {
+    let candidate = Path::new(path);
+    if path.is_empty() && allow_root {
+        return Ok(PathBuf::new());
+    }
+    if path.is_empty()
+        || candidate.is_absolute()
+        || candidate
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+        || candidate
+            .components()
+            .any(|c| matches!(c, Component::Normal(name) if name.to_string_lossy().contains(':')))
+    {
+        return Err(CommandError::expected("Invalid project entry path"));
+    }
+    if candidate.components().any(|component| match component {
+        Component::Normal(name) => protected_component(name),
+        _ => false,
+    }) {
+        return Err(CommandError::expected(
+            "Project metadata entries cannot be changed",
+        ));
+    }
+    Ok(candidate.to_path_buf())
+}
+
+fn safe_entry_name(name: &str) -> Result<&str, CommandError> {
+    let path = Path::new(name);
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || path.components().count() != 1
+        || protected_component(std::ffi::OsStr::new(name))
+    {
+        return Err(CommandError::expected("Invalid project entry name"));
+    }
+    Ok(name)
+}
+
+fn protected_component(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().eq_ignore_ascii_case(".git")
+        || name.to_string_lossy().eq_ignore_ascii_case(".shipstudio")
+}
+
+fn ensure_unprotected_canonical_path(project: &Path, canonical: &Path) -> Result<(), CommandError> {
+    let relative = canonical.strip_prefix(project).map_err(|_| {
+        CommandError::expected("Security error: project entry is outside the project")
+    })?;
+    if relative.components().any(|component| match component {
+        Component::Normal(name) => protected_component(name),
+        _ => false,
+    }) {
+        return Err(CommandError::expected(
+            "Project metadata entries cannot be changed",
+        ));
+    }
+    Ok(())
+}
+
+fn checked_parent(project: &Path, relative: &Path) -> Result<PathBuf, CommandError> {
+    let parent = relative.parent().unwrap_or_else(|| Path::new(""));
+    let full = project.join(parent);
+    let canonical =
+        dunce::canonicalize(&full).map_err(|e| resolve_error(&parent.to_string_lossy(), &e))?;
+    if !canonical.starts_with(project) || !canonical.is_dir() {
+        return Err(CommandError::expected(
+            "Project entry parent is outside the project or is not a folder",
+        ));
+    }
+    ensure_unprotected_canonical_path(project, &canonical)?;
+    Ok(canonical)
+}
+
+fn checked_existing(project: &Path, relative: &Path) -> Result<PathBuf, CommandError> {
+    let parent = checked_parent(project, relative)?;
+    let name = relative
+        .file_name()
+        .ok_or_else(|| CommandError::expected("Invalid project entry path"))?;
+    let target = parent.join(name);
+    let metadata = std::fs::symlink_metadata(&target)
+        .map_err(|e| resolve_error(&relative.to_string_lossy(), &e))?;
+    if metadata.file_type().is_symlink() {
+        return Err(CommandError::expected(
+            "Symbolic links cannot be changed from the file browser",
+        ));
+    }
+    let canonical =
+        dunce::canonicalize(&target).map_err(|e| resolve_error(&relative.to_string_lossy(), &e))?;
+    ensure_unprotected_canonical_path(project, &canonical)?;
+    Ok(canonical)
+}
+
+fn rename_no_replace(source: &Path, destination: &Path) -> Result<(), CommandError> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE).map_err(|error| {
+            if error == rustix::io::Errno::EXIST {
+                CommandError::expected("An entry with that name already exists")
+            } else {
+                CommandError::from(std::io::Error::from(error))
+            }
+        })?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let source_wide: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+        let destination_wide: Vec<u16> = destination
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        // Without MOVEFILE_REPLACE_EXISTING, MoveFileExW is an atomic no-clobber rename.
+        let result = unsafe {
+            windows_sys::Win32::Storage::FileSystem::MoveFileExW(
+                source_wide.as_ptr(),
+                destination_wide.as_ptr(),
+                0,
+            )
+        };
+        if result == 0 {
+            let error = std::io::Error::last_os_error();
+            if matches!(error.raw_os_error(), Some(80 | 183)) {
+                return Err(CommandError::expected(
+                    "An entry with that name already exists",
+                ));
+            }
+            return Err(error.into());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = (source, destination);
+        Err(CommandError::expected(
+            "No-clobber rename is unsupported on this platform",
+        ))
+    }
+}
+
+/// Create an empty file or folder beneath a project directory.
+#[tauri::command]
+#[tracing::instrument(fields(project = %project_path))]
+pub fn create_project_entry(
+    project_path: &str,
+    directory_path: &str,
+    name: &str,
+    is_directory: bool,
+) -> Result<String, CommandError> {
+    let project = validate_project_path(project_path)?;
+    let directory = safe_entry_path(directory_path, true)?;
+    let name = safe_entry_name(name)?;
+    let parent = if directory.as_os_str().is_empty() {
+        project.clone()
+    } else {
+        checked_existing(&project, &directory)?
+    };
+    if !parent.is_dir() {
+        return Err(CommandError::expected("Destination is not a folder"));
+    }
+    let target = parent.join(name);
+    if is_directory {
+        std::fs::create_dir(&target)?;
+    } else {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)?;
+    }
+    let relative = if directory.as_os_str().is_empty() {
+        PathBuf::from(name)
+    } else {
+        directory.join(name)
+    };
+    Ok(normalize_separators(&relative.to_string_lossy()))
+}
+
+/// Rename a project file or folder without replacing an existing entry.
+#[tauri::command]
+#[tracing::instrument(fields(project = %project_path))]
+pub fn rename_project_entry(
+    project_path: &str,
+    entry_path: &str,
+    new_name: &str,
+) -> Result<String, CommandError> {
+    let project = validate_project_path(project_path)?;
+    let relative = safe_entry_path(entry_path, false)?;
+    let new_name = safe_entry_name(new_name)?;
+    let target = checked_existing(&project, &relative)?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| CommandError::expected("Invalid project entry path"))?;
+    let new_path = parent.join(new_name);
+    if new_path == target {
+        return Ok(normalize_separators(&relative.to_string_lossy()));
+    }
+    rename_no_replace(&target, &new_path)?;
+    let new_relative = relative
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join(new_name);
+    Ok(normalize_separators(&new_relative.to_string_lossy()))
+}
+
+/// Move a file or folder into a sibling folder without replacing an entry.
+#[tauri::command]
+#[tracing::instrument(fields(project = %project_path))]
+pub fn move_project_entry(
+    project_path: &str,
+    entry_path: &str,
+    directory_path: &str,
+) -> Result<String, CommandError> {
+    let project = validate_project_path(project_path)?;
+    let relative = safe_entry_path(entry_path, false)?;
+    let directory_relative = safe_entry_path(directory_path, false)?;
+    let source = checked_existing(&project, &relative)?;
+    let destination_directory = checked_existing(&project, &directory_relative)?;
+
+    if !destination_directory.is_dir() {
+        return Err(CommandError::expected("Destination is not a folder"));
+    }
+    let source_parent = source
+        .parent()
+        .ok_or_else(|| CommandError::expected("Invalid project entry path"))?;
+    let destination_parent = destination_directory
+        .parent()
+        .ok_or_else(|| CommandError::expected("Invalid destination folder"))?;
+    if source_parent != destination_parent {
+        return Err(CommandError::expected(
+            "Entries can only be moved into a sibling folder",
+        ));
+    }
+    if source == destination_directory
+        || (source.is_dir() && destination_directory.starts_with(&source))
+    {
+        return Err(CommandError::expected(
+            "An entry cannot be moved into itself or a descendant",
+        ));
+    }
+
+    let name = source
+        .file_name()
+        .ok_or_else(|| CommandError::expected("Invalid project entry path"))?;
+    let destination = destination_directory.join(name);
+    rename_no_replace(&source, &destination)?;
+
+    let new_relative = directory_relative.join(name);
+    Ok(normalize_separators(&new_relative.to_string_lossy()))
+}
+
+/// Create a sibling folder and move the selected entry into it.
+#[tauri::command]
+#[tracing::instrument(fields(project = %project_path))]
+pub fn wrap_project_entry(
+    project_path: &str,
+    entry_path: &str,
+    folder_name: &str,
+) -> Result<String, CommandError> {
+    let project = validate_project_path(project_path)?;
+    let relative = safe_entry_path(entry_path, false)?;
+    let folder_name = safe_entry_name(folder_name)?;
+    let source = checked_existing(&project, &relative)?;
+    let parent = source
+        .parent()
+        .ok_or_else(|| CommandError::expected("Invalid project entry path"))?;
+    let folder = parent.join(folder_name);
+
+    // create_dir is exclusive. If the rename fails, remove_dir can only remove
+    // this newly-created folder if it is still empty; it never removes content.
+    std::fs::create_dir(&folder).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            CommandError::expected("An entry with that name already exists")
+        } else {
+            CommandError::from(error)
+        }
+    })?;
+
+    let name = source
+        .file_name()
+        .ok_or_else(|| CommandError::expected("Invalid project entry path"))?;
+    let destination = folder.join(name);
+    if let Err(error) = rename_no_replace(&source, &destination) {
+        let _ = std::fs::remove_dir(&folder);
+        return Err(error);
+    }
+
+    let new_relative = relative
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join(folder_name)
+        .join(name);
+    Ok(normalize_separators(&new_relative.to_string_lossy()))
+}
+
+/// Permanently delete a project file or folder.
+#[tauri::command]
+#[tracing::instrument(fields(project = %project_path))]
+pub fn delete_project_entry(project_path: &str, entry_path: &str) -> Result<(), CommandError> {
+    let project = validate_project_path(project_path)?;
+    let relative = safe_entry_path(entry_path, false)?;
+    let target = checked_existing(&project, &relative)?;
+    if target.is_dir() {
+        std::fs::remove_dir_all(target)?;
+    } else {
+        std::fs::remove_file(target)?;
+    }
+    Ok(())
+}
+
+/// Reveal a selected entry in the platform's file browser.
+#[tauri::command]
+#[tracing::instrument(fields(project = %project_path))]
+pub fn reveal_project_entry(project_path: &str, entry_path: &str) -> Result<(), CommandError> {
+    let project = validate_project_path(project_path)?;
+    let relative = safe_entry_path(entry_path, false)?;
+    let target = checked_existing(&project, &relative)?;
+    tauri_plugin_opener::reveal_item_in_dir(&target)
+        .map_err(|e| CommandError::from(format!("Failed to reveal project entry: {e}")))
+}
+
 /// Infer the Shiki language identifier from a file path.
 ///
 /// Checks the filename first for well-known extensionless files (Dockerfile, Makefile, etc.),
@@ -358,6 +685,54 @@ fn infer_language(file_path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_validation_and_rename_never_clobber_dangling_symlinks() {
+        assert!(safe_entry_path(".GIT/config", false).is_err());
+        assert!(safe_entry_path(".ShipStudio/state", false).is_err());
+        assert!(safe_entry_name("C:drive").is_err());
+        assert!(safe_entry_name("folder:stream").is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("source.txt");
+            let destination = dir.path().join("dangling-link");
+            std::fs::write(&source, "source").unwrap();
+            symlink(dir.path().join("missing-target"), &destination).unwrap();
+
+            assert!(rename_no_replace(&source, &destination).is_err());
+            assert_eq!(std::fs::read_to_string(&source).unwrap(), "source");
+            assert!(std::fs::symlink_metadata(&destination).is_ok());
+        }
+    }
+
+    #[test]
+    fn move_and_wrap_project_entries_preserve_sibling_structure() {
+        let root = crate::utils::projects_root().expect("projects root");
+        let dir = tempfile::Builder::new()
+            .prefix("shipstudio-code-move-test-")
+            .tempdir_in(root)
+            .unwrap();
+        let dir = dir.path();
+        let folder = dir.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let project = dir.to_string_lossy().to_string();
+        std::fs::write(dir.join("note.txt"), "note").unwrap();
+
+        assert_eq!(
+            move_project_entry(&project, "note.txt", "folder").unwrap(),
+            "folder/note.txt"
+        );
+        assert!(dir.join("folder/note.txt").is_file());
+        assert_eq!(
+            wrap_project_entry(&project, "folder/note.txt", "wrapped").unwrap(),
+            "folder/wrapped/note.txt"
+        );
+        assert!(dir.join("folder/wrapped/note.txt").is_file());
+        assert!(move_project_entry(&project, "folder/wrapped", "folder").is_err());
+    }
 
     #[test]
     fn test_infer_language() {

@@ -2,10 +2,9 @@
  * Open state for the CSS Variables panel, owned by the workspace so the header
  * can render its toggle and the palette can reach it.
  *
- * Variables are edited against the live preview, so opening the panel brings
- * the preview forward and starts the dev server — the same thing the comments
- * layer does for the same reason, and the sibling this hook is modelled on
- * (see useWorkspaceComments).
+ * Variables are edited against the live preview, so opening the panel starts
+ * the dev server. Code keeps its center surface when Variables opens;
+ * Branches and PRs still return to Preview because they are routes.
  */
 import { useCallback, useState } from 'react';
 
@@ -41,16 +40,22 @@ export function useWorkspaceVariablesPanel({
     setVisible(false);
   }
 
-  const open = isWebProject && workspaceTab === 'preview' && !isPreviewHidden && visible;
+  const open =
+    isWebProject &&
+    (workspaceTab === 'preview' || workspaceTab === 'code') &&
+    !isPreviewHidden &&
+    visible;
 
   const toggle = useCallback(() => {
     const shouldOpen = !open;
     setVisible(shouldOpen);
     if (!shouldOpen) return;
     setIsPreviewHidden(false);
-    setWorkspaceTab('preview');
+    if (workspaceTab !== 'code') {
+      setWorkspaceTab('preview');
+    }
     void Promise.resolve(startDevServer()).catch(() => undefined);
-  }, [open, setIsPreviewHidden, setWorkspaceTab, startDevServer]);
+  }, [open, setIsPreviewHidden, setWorkspaceTab, startDevServer, workspaceTab]);
 
   return { open, setVisible, toggle };
 }

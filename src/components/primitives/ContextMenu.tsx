@@ -112,9 +112,16 @@ export function ContextMenu({ children }: ContextMenuProps) {
 
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (target.closest('[data-context-menu-content]')) return;
+      const trigger = target.closest<HTMLElement>('[data-context-menu-trigger]');
+      // Let another open-on-click trigger synchronously dismiss this menu
+      // before opening its own. Preserve right/Ctrl-click context-menu triggers.
       if (
-        target instanceof Element &&
-        target.closest('[data-context-menu-content], [data-context-menu-trigger]')
+        trigger &&
+        (event.button === 2 ||
+          (event.button === 0 &&
+            (event.ctrlKey || trigger.hasAttribute('data-context-menu-open-on-click'))))
       )
         return;
       close();
@@ -176,6 +183,7 @@ export function ContextMenuTrigger({
     return cloneElement(child, {
       ...props,
       'data-context-menu-trigger': true,
+      'data-context-menu-open-on-click': openOnClick || undefined,
       onClick: (event: MouseEvent<HTMLElement>) => {
         childOnClick?.(event);
         onClick?.(event);
@@ -193,6 +201,7 @@ export function ContextMenuTrigger({
     {
       ...props,
       'data-context-menu-trigger': true,
+      'data-context-menu-open-on-click': openOnClick || undefined,
       onClick: (event: MouseEvent<HTMLElement>) => {
         onClick?.(event);
         openFromClick(event);
@@ -296,6 +305,164 @@ export function ContextMenuContent({
       {children}
     </div>,
     document.body
+  );
+}
+
+export interface ContextMenuSubmenuProps {
+  label: ReactNode;
+  children: ReactNode;
+  'aria-label'?: string;
+  disabled?: boolean;
+}
+
+/** Side submenu that shares the parent menu's dismissal and item selection lifecycle. */
+export function ContextMenuSubmenu({
+  label,
+  children,
+  'aria-label': ariaLabel,
+  disabled = false,
+}: ContextMenuSubmenuProps) {
+  const { isOpen: parentIsOpen } = useContextMenuContext('ContextMenuSubmenu');
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const shouldFocusFirstRef = useRef(false);
+  const [isOpen, setIsOpen] = useState(false);
+
+  const clearCloseTimer = () => {
+    if (closeTimerRef.current !== null) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  };
+  const closeSubmenu = (returnFocus = false) => {
+    clearCloseTimer();
+    setIsOpen(false);
+    if (returnFocus) triggerRef.current?.focus();
+  };
+  const openSubmenu = (focusFirst = false) => {
+    if (disabled) return;
+    clearCloseTimer();
+    shouldFocusFirstRef.current ||= focusFirst;
+    setIsOpen(true);
+  };
+
+  const focusFirstItem = () => {
+    menuRef.current
+      ?.querySelector<HTMLElement>('[role="menuitem"]:not([aria-disabled="true"])')
+      ?.focus();
+  };
+
+  const reposition = useCallback(() => {
+    if (!triggerRef.current || !menuRef.current) return;
+    const triggerRect = triggerRef.current.getBoundingClientRect();
+    const menuRect = menuRef.current.getBoundingClientRect();
+    const right = triggerRect.right;
+    const left =
+      right + menuRect.width <= window.innerWidth - EDGE_GUTTER
+        ? right - EDGE_GUTTER
+        : triggerRect.left - menuRect.width + EDGE_GUTTER;
+    menuRef.current.style.left = `${clampPosition(left, menuRect.width, window.innerWidth)}px`;
+    menuRef.current.style.top = `${clampPosition(triggerRect.top, menuRect.height, window.innerHeight)}px`;
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!isOpen) return;
+    reposition();
+    if (shouldFocusFirstRef.current) {
+      shouldFocusFirstRef.current = false;
+      focusFirstItem();
+    }
+  }, [isOpen, reposition]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    window.addEventListener('resize', reposition);
+    return () => window.removeEventListener('resize', reposition);
+  }, [isOpen, reposition]);
+
+  useEffect(() => () => clearCloseTimer(), []);
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Escape' || event.key === 'ArrowLeft') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeSubmenu(true);
+      return;
+    }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    event.stopPropagation();
+    const items = Array.from(
+      menuRef.current?.querySelectorAll<HTMLElement>(
+        '[role="menuitem"]:not([aria-disabled="true"])'
+      ) ?? []
+    );
+    if (!items.length) return;
+    event.preventDefault();
+    const index = items.indexOf(document.activeElement as HTMLElement);
+    const next =
+      event.key === 'Home'
+        ? 0
+        : event.key === 'End'
+          ? items.length - 1
+          : (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+    items[next]?.focus();
+    items[next]?.scrollIntoView?.({ block: 'nearest' });
+  };
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        role="menuitem"
+        aria-haspopup="menu"
+        aria-expanded={isOpen}
+        aria-disabled={disabled || undefined}
+        disabled={disabled}
+        tabIndex={-1}
+        className="ss-context-menu__item ss-context-menu__submenu-trigger"
+        onMouseEnter={() => openSubmenu()}
+        onMouseLeave={() => {
+          clearCloseTimer();
+          closeTimerRef.current = setTimeout(() => closeSubmenu(), 180);
+        }}
+        onClick={() => (isOpen ? focusFirstItem() : openSubmenu(true))}
+        onKeyDown={(event) => {
+          if (event.key === 'ArrowRight') {
+            event.preventDefault();
+            if (isOpen) focusFirstItem();
+            else openSubmenu(true);
+          }
+        }}
+      >
+        <span className="ss-context-menu__submenu-label">{label}</span>
+        <span className="ss-context-menu__submenu-arrow" aria-hidden="true">
+          ›
+        </span>
+      </button>
+      {isOpen &&
+        parentIsOpen &&
+        createPortal(
+          <div
+            ref={menuRef}
+            className="ss-context-menu ss-context-menu__submenu"
+            data-context-menu-content
+            data-state="open"
+            role="menu"
+            aria-label={ariaLabel}
+            onMouseEnter={clearCloseTimer}
+            onMouseLeave={() => {
+              clearCloseTimer();
+              closeTimerRef.current = setTimeout(() => closeSubmenu(), 180);
+            }}
+            onKeyDown={handleKeyDown}
+          >
+            {children}
+          </div>,
+          document.body
+        )}
+    </>
   );
 }
 

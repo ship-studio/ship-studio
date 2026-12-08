@@ -246,18 +246,40 @@ const WorkspaceViewInner = memo(function WorkspaceViewInner({
   // Jump-to-code: when set, the Code tab opens this file and highlights the line.
   // Driven by openInCode (e.g. the visual editor's source links / usage modal).
   const [codeTarget, setCodeTarget] = useState<{
+    projectPath: string;
     file: string;
     line: number;
     requestId: number;
   } | null>(null);
+  const [filesPanelOverride, setFilesPanelOverride] = useState<boolean | null>(() => {
+    try {
+      const saved = localStorage.getItem('filesPanelVisible');
+      return saved === null ? null : saved === 'true';
+    } catch {
+      return null;
+    }
+  });
+  const setFilesPanelVisible = useCallback((visible: boolean) => {
+    try {
+      localStorage.setItem('filesPanelVisible', String(visible));
+    } catch {
+      // Keep the panel preference for this workspace session when storage is unavailable.
+    }
+    setFilesPanelOverride(visible);
+  }, []);
   const codeRequestIdRef = useRef(0);
   const openInCode = useCallback(
     (file: string, line: number) => {
       codeRequestIdRef.current += 1;
-      setCodeTarget({ file, line, requestId: codeRequestIdRef.current });
+      setCodeTarget({
+        projectPath: currentProject.path,
+        file,
+        line,
+        requestId: codeRequestIdRef.current,
+      });
       setWorkspaceTab('code');
     },
-    [setWorkspaceTab]
+    [currentProject.path, setWorkspaceTab]
   );
 
   // Split view is only meaningful when focus mode is on AND the current
@@ -370,6 +392,13 @@ const WorkspaceViewInner = memo(function WorkspaceViewInner({
     projectType,
     isMac(),
     devCommands.generic
+  );
+  // Keep Files' open state independent from the active center surface. A
+  // saved preference wins; otherwise Code-only projects expose their browser.
+  const filesPanelVisible = filesPanelOverride ?? (projectTypeResolved && !hasPreview);
+  const toggleFilesPanel = useCallback(
+    () => setFilesPanelVisible(!filesPanelVisible),
+    [filesPanelVisible, setFilesPanelVisible]
   );
 
   // Cmd+Shift+S — capture viewport screenshot, Cmd+Shift+C — toggle crop mode
@@ -493,7 +522,9 @@ const WorkspaceViewInner = memo(function WorkspaceViewInner({
     setElementTreeVisible(false);
   }, [setElementTreeVisible]);
   const elementTreeAvailable =
-    workspaceTab === 'preview' && !isPreviewHidden && elementTreePreviewAvailable;
+    (workspaceTab === 'preview' || workspaceTab === 'code') &&
+    !isPreviewHidden &&
+    elementTreePreviewAvailable;
   const elementTreePanelVisible = elementTreeAvailable && elementTreeVisible;
   const variablesPanelDocked = isDocked(dock.layout, 'variables');
   const toggleVariablesPanelDocked = useCallback(
@@ -543,10 +574,13 @@ const WorkspaceViewInner = memo(function WorkspaceViewInner({
     toggleVariablesPanel: variables.toggle,
     showPreviewLogs,
     togglePreviewLogs,
+    filesPanelVisible,
+    toggleFilesPanel,
   });
 
   useWorkspaceShortcutControls({
     previewRef,
+    workspaceTab,
     hasPreview,
     projectTypeResolved,
     setIsPreviewHidden,
@@ -739,6 +773,8 @@ const WorkspaceViewInner = memo(function WorkspaceViewInner({
     elementTreeVisible: elementTreePanelVisible,
     elementTreeAvailable,
     onToggleElementTree: toggleElementTree,
+    filesPanelVisible,
+    onToggleFilesPanel: toggleFilesPanel,
     agentPanelVisible: !isAgentPanelHidden,
     onToggleAgentPanel: toggleAgentPanel,
     variablesPanelVisible: variables.open,
@@ -973,6 +1009,9 @@ const WorkspaceViewInner = memo(function WorkspaceViewInner({
                       onRunInstall={onRunInstall}
                       openInCode={openInCode}
                       codeTarget={codeTarget}
+                      filesPanelVisible={filesPanelVisible}
+                      closeFilesPanel={() => setFilesPanelVisible(false)}
+                      onFileSelected={() => setWorkspaceTab('code')}
                       canUndo={canUndo}
                       canRedo={canRedo}
                       undoTitle={undoTitle}

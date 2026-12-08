@@ -43,6 +43,7 @@
 
   --context-menu-min-width: 176px;
   --context-menu-max-width: 320px;
+  --context-menu-submenu-max-height: 240px;
   --context-menu-border-width: var(--stroke-1);
   --context-menu-separator-height: var(--stroke-1);
   --context-menu-item-height: var(--space-32);

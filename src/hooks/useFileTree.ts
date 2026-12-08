@@ -88,7 +88,7 @@ export type PendingFileAction = { kind: 'switch'; path: string } | { kind: 'disa
  *  caller can put it in front of the user (never a canned "failed" string). */
 export type SaveResult = 'saved' | 'noop' | { error: string };
 
-interface UseFileTreeResult {
+export interface UseFileTreeResult {
   tree: FileTreeNode[];
   expandedPaths: Set<string>;
   selectedFilePath: string | null;
@@ -99,9 +99,15 @@ interface UseFileTreeResult {
   fileError: string | null;
   toggleDirectory: (path: string) => void;
   selectFile: (path: string) => void;
+  clearSelection: () => void;
   /** Expand the real file-tree ancestors and select a known file path. */
   revealFile: (path: string) => boolean;
   refreshTree: () => void;
+  expandAllDirectories: () => void;
+  collapseAllDirectories: () => void;
+  expandDirectory: (path: string) => void;
+  remapExpandedEntry: (oldPath: string, newPath: string) => void;
+  removeExpandedEntry: (path: string) => void;
   // Inline editing of the selected file.
   isEditing: boolean;
   draft: string;
@@ -124,7 +130,7 @@ interface UseFileTreeResult {
   cancelPendingAction: () => void;
 }
 
-export function useFileTree(projectPath: string): UseFileTreeResult {
+export function useFileTree(projectPath: string, enabled = true): UseFileTreeResult {
   const [expandedPaths, setExpandedPaths] = useState<Set<string>>(new Set());
   const [loadedTreeProjectPath, setLoadedTreeProjectPath] = useState<string | null>(null);
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
@@ -252,8 +258,9 @@ export function useFileTree(projectPath: string): UseFileTreeResult {
 
   // Load tree on mount / project change
   useEffect(() => {
+    if (!enabled) return;
     void loadTree();
-  }, [loadTree]);
+  }, [enabled, loadTree]);
 
   const toggleDirectory = useCallback((path: string) => {
     setExpandedPaths((prev) => {
@@ -296,6 +303,13 @@ export function useFileTree(projectPath: string): UseFileTreeResult {
     [loadFileIntoViewer]
   );
 
+  const clearSelection = useCallback(() => {
+    setSelectedFilePath(null);
+    setFileContent(null);
+    resetFile();
+    exitEdit();
+  }, [exitEdit, resetFile, setFileContent]);
+
   const revealFile = useCallback(
     (path: string) => {
       const found = findFileAncestors(tree, path);
@@ -318,6 +332,44 @@ export function useFileTree(projectPath: string): UseFileTreeResult {
   const refreshTree = useCallback(() => {
     void loadTree();
   }, [loadTree]);
+
+  const expandAllDirectories = useCallback(() => {
+    const paths = new Set<string>();
+    const collect = (nodes: FileTreeNode[]) => {
+      for (const node of nodes) {
+        if (!node.isDirectory) continue;
+        paths.add(node.path);
+        collect(node.children);
+      }
+    };
+    collect(tree);
+    setExpandedPaths(paths);
+  }, [tree]);
+
+  const collapseAllDirectories = useCallback(() => setExpandedPaths(new Set()), []);
+
+  const expandDirectory = useCallback((path: string) => {
+    setExpandedPaths((previous) => new Set(previous).add(path));
+  }, []);
+
+  const remapExpandedEntry = useCallback((oldPath: string, newPath: string) => {
+    setExpandedPaths((previous) => {
+      const next = new Set<string>();
+      for (const path of previous) {
+        if (path === oldPath || path.startsWith(`${oldPath}/`)) {
+          next.add(`${newPath}${path.slice(oldPath.length)}`);
+        } else next.add(path);
+      }
+      return next;
+    });
+  }, []);
+
+  const removeExpandedEntry = useCallback((path: string) => {
+    setExpandedPaths(
+      (previous) =>
+        new Set([...previous].filter((item) => item !== path && !item.startsWith(`${path}/`)))
+    );
+  }, []);
 
   const beginEdit = useCallback(() => {
     if (!fileContent || fileContent.isBinary || fileContent.isTruncated) return;
@@ -439,8 +491,14 @@ export function useFileTree(projectPath: string): UseFileTreeResult {
     fileError,
     toggleDirectory,
     selectFile: (path: string) => void selectFile(path),
+    clearSelection,
     revealFile,
     refreshTree,
+    expandAllDirectories,
+    collapseAllDirectories,
+    expandDirectory,
+    remapExpandedEntry,
+    removeExpandedEntry,
     isEditing,
     draft,
     isDirty,

@@ -1,6 +1,7 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { FileTreeNode } from '../../lib/code';
+import { fileManagerName } from '../../lib/setup';
 import { FileTree } from './FileTree';
 
 const directory: FileTreeNode = {
@@ -28,6 +29,7 @@ describe('FileTree', () => {
         selectedFilePath={null}
         onToggleDirectory={vi.fn()}
         onSelectFile={vi.fn()}
+        onEntryAction={vi.fn()}
       />
     );
 
@@ -42,6 +44,7 @@ describe('FileTree', () => {
         selectedFilePath={null}
         onToggleDirectory={vi.fn()}
         onSelectFile={vi.fn()}
+        onEntryAction={vi.fn()}
       />
     );
 
@@ -64,6 +67,7 @@ describe('FileTree', () => {
         selectedFilePath={null}
         onToggleDirectory={onToggleDirectory}
         onSelectFile={vi.fn()}
+        onEntryAction={vi.fn()}
       />
     );
 
@@ -82,11 +86,45 @@ describe('FileTree', () => {
         selectedFilePath={null}
         onToggleDirectory={vi.fn()}
         onSelectFile={onSelectFile}
+        onEntryAction={vi.fn()}
       />
     );
 
-    fireEvent.click(screen.getByRole('treeitem', { name: 'App.tsx' }));
+    const fileRow = screen.getByRole('treeitem', { name: 'App.tsx' });
+    const chevronSlot = fileRow.querySelector('.file-tree-chevron');
+
+    expect(chevronSlot).toBeInTheDocument();
+    expect(chevronSlot).toBeEmptyDOMElement();
+
+    fireEvent.click(fileRow);
 
     expect(onSelectFile).toHaveBeenCalledWith('src/App.tsx');
+  });
+
+  it('opens the row context menu by mouse and keyboard and dispatches file actions', () => {
+    const onEntryAction = vi.fn();
+    render(
+      <FileTree
+        nodes={[directory]}
+        expandedPaths={new Set(['src'])}
+        selectedFilePath={null}
+        onToggleDirectory={vi.fn()}
+        onSelectFile={vi.fn()}
+        onEntryAction={onEntryAction}
+      />
+    );
+
+    const fileRow = screen.getByRole('treeitem', { name: 'App.tsx' });
+    fireEvent.contextMenu(fileRow, { clientX: 40, clientY: 60 });
+    expect(
+      screen.getByRole('menuitem', { name: `Show in ${fileManagerName()}` })
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Open in Code' }));
+    expect(onEntryAction).toHaveBeenCalledWith('open', directory.children[0]);
+
+    fireEvent.keyDown(fileRow, { key: 'F10', shiftKey: true });
+    expect(screen.getByRole('menuitem', { name: 'Copy Relative Path' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Copy Relative Path' }));
+    expect(onEntryAction).toHaveBeenLastCalledWith('copy-relative-path', directory.children[0]);
   });
 });

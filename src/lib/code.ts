@@ -95,6 +95,53 @@ export async function saveProjectFile(
   await invoke('save_project_file', { projectPath, filePath, content });
 }
 
+/** Create a file or directory inside a project. Empty directoryPath targets the project root. */
+export async function createProjectEntry(
+  projectPath: string,
+  directoryPath: string,
+  name: string,
+  isDirectory: boolean
+): Promise<string> {
+  return invoke<string>('create_project_entry', { projectPath, directoryPath, name, isDirectory });
+}
+
+/** Rename a file or directory and return its normalized project-relative path. */
+export async function renameProjectEntry(
+  projectPath: string,
+  entryPath: string,
+  newName: string
+): Promise<string> {
+  return invoke<string>('rename_project_entry', { projectPath, entryPath, newName });
+}
+
+/** Move a project entry into a directory and return its normalized relative path. */
+export async function moveProjectEntry(
+  projectPath: string,
+  entryPath: string,
+  directoryPath: string
+): Promise<string> {
+  return invoke<string>('move_project_entry', { projectPath, entryPath, directoryPath });
+}
+
+/** Wrap a project entry in a new sibling directory and return its new relative path. */
+export async function wrapProjectEntry(
+  projectPath: string,
+  entryPath: string,
+  folderName: string
+): Promise<string> {
+  return invoke<string>('wrap_project_entry', { projectPath, entryPath, folderName });
+}
+
+/** Permanently delete a file or directory from a project. */
+export async function deleteProjectEntry(projectPath: string, entryPath: string): Promise<void> {
+  await invoke('delete_project_entry', { projectPath, entryPath });
+}
+
+/** Reveal a project-relative entry in the platform file manager. */
+export async function revealProjectEntry(projectPath: string, entryPath: string): Promise<void> {
+  await invoke('reveal_project_entry', { projectPath, entryPath });
+}
+
 /** Build a nested tree structure from a flat list of file entries. */
 export function buildFileTree(entries: FileEntry[]): FileTreeNode[] {
   const root: FileTreeNode[] = [];

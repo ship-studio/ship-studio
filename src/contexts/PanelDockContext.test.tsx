@@ -142,6 +142,7 @@ describe('persistence and presets', () => {
       columns: [
         { kind: 'preview' },
         ...stackedLayout.columns.filter((column) => column.kind !== 'preview'),
+        { kind: 'panels', panels: [{ panel: 'files', weight: 1 }] },
       ],
     });
     const seen: WorkspaceLayout[] = [];

@@ -125,6 +125,8 @@ interface Params {
   projectPath: string;
   /** Active whenever either styling editor's edit mode is on. */
   enabled: boolean;
+  /** Disable global/iframe structural shortcuts while the preview is a background surface. */
+  shortcutsEnabled?: boolean;
   onToast?: (message: string, type?: 'success' | 'error' | 'info') => void;
 }
 
@@ -256,7 +258,13 @@ export function isExpectedStructuralRefusal(message: string): boolean {
   );
 }
 
-export function useElementStructure({ iframeRef, projectPath, enabled, onToast }: Params) {
+export function useElementStructure({
+  iframeRef,
+  projectPath,
+  enabled,
+  shortcutsEnabled = true,
+  onToast,
+}: Params) {
   const [selection, setSelection] = useState<StructureSelection | null>(null);
   // Inline text editing is in progress — the toolbar hides so it can't cover
   // the contenteditable or the formatting bubble.
@@ -319,12 +327,13 @@ export function useElementStructure({ iframeRef, projectPath, enabled, onToast }
   // consume them, but only while structural editing is enabled. Re-send the
   // flag after every iframe load because a navigation creates a fresh frame.
   useEffect(() => {
-    const sendShortcutState = () => post({ type: 'ss:setElementStructureShortcuts', enabled });
+    const sendShortcutState = () =>
+      post({ type: 'ss:setElementStructureShortcuts', enabled: enabled && shortcutsEnabled });
     sendShortcutState();
     const iframe = iframeRef.current;
     iframe?.addEventListener('load', sendShortcutState);
     return () => iframe?.removeEventListener('load', sendShortcutState);
-  }, [enabled, iframeRef, post]);
+  }, [enabled, iframeRef, post, shortcutsEnabled]);
   // Nothing is selected any more — either the editor moved to another preview
   // frame (the breakpoint canvas), so the toolbar's selection box belongs to the
   // frame we left, or the user clicked the canvas background and dropped it.
@@ -718,7 +727,7 @@ export function useElementStructure({ iframeRef, projectPath, enabled, onToast }
   // cross-origin iframe. Handle the same shortcuts in both documents, while
   // leaving native text-entry and inline editing alone.
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || !shortcutsEnabled) return;
     const runShortcut = (event: Event, shortcutKey: ElementShortcutKey) => {
       if (
         event.defaultPrevented ||
@@ -771,7 +780,7 @@ export function useElementStructure({ iframeRef, projectPath, enabled, onToast }
       document.removeEventListener('cut', handleClipboard, true);
       document.removeEventListener('paste', handleClipboard, true);
     };
-  }, [enabled]);
+  }, [enabled, shortcutsEnabled]);
 
   /** Select a tree node, then run `action` once its ss:select lands — the tree
    *  context menu can act on rows that aren't the current selection. */

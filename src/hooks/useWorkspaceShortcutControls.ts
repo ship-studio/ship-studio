@@ -6,6 +6,7 @@ import type { WorkspaceTab } from '../components/workspace/workspaceViewState';
 
 interface Params {
   previewRef: RefObject<PreviewHandle | null>;
+  workspaceTab: WorkspaceTab;
   hasPreview: boolean;
   projectTypeResolved: boolean;
   setIsPreviewHidden: (hidden: boolean) => void;
@@ -50,6 +51,7 @@ function invokePanelButton(button: HTMLButtonElement): void {
  */
 export function useWorkspaceShortcutControls({
   previewRef,
+  workspaceTab,
   hasPreview,
   projectTypeResolved,
   setIsPreviewHidden,
@@ -77,6 +79,7 @@ export function useWorkspaceShortcutControls({
     };
 
     const toggleEditMode = () => {
+      if (workspaceTab !== 'preview') return;
       previewRef.current?.toggleEditMode();
     };
 
@@ -130,6 +133,7 @@ export function useWorkspaceShortcutControls({
 
       if (
         !mac &&
+        workspaceTab === 'preview' &&
         primaryKey(event) &&
         !event.altKey &&
         !event.shiftKey &&
@@ -175,6 +179,7 @@ export function useWorkspaceShortcutControls({
     hasPreview,
     onSelectPreview,
     previewRef,
+    workspaceTab,
     projectTypeResolved,
     setIsPreviewHidden,
     setWorkspaceTab,

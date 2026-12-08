@@ -906,6 +906,12 @@ pub fn run() {
             commands::code::list_project_files,
             commands::code::read_project_file,
             commands::code::save_project_file,
+            commands::code::create_project_entry,
+            commands::code::rename_project_entry,
+            commands::code::move_project_entry,
+            commands::code::wrap_project_entry,
+            commands::code::delete_project_entry,
+            commands::code::reveal_project_entry,
             // Assets
             commands::assets::get_assets_root,
             commands::assets::set_assets_root,
