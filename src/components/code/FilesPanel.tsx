@@ -231,7 +231,12 @@ export function FilesPanel({
   );
 
   const runEntryAction = useCallback(
-    async (action: FileTreeAction, node: FileTreeNode, destinationPath?: string) => {
+    async (
+      action: FileTreeAction,
+      node: FileTreeNode,
+      destinationPath?: string,
+      dragDrop = false
+    ) => {
       if (dialog || workingRef.current) return;
       if (action === 'open') {
         selectFile(node.path);
@@ -263,7 +268,7 @@ export function FilesPanel({
         }
         return;
       }
-      if (action === 'move-to-folder' && destinationPath) {
+      if (action === 'move-to-folder' && destinationPath !== undefined) {
         if (
           (selectedFilePath === node.path || selectedFilePath?.startsWith(`${node.path}/`)) &&
           (isDirty || isSaving || isLoadingFile)
@@ -274,6 +279,7 @@ export function FilesPanel({
               : 'Wait for the selected file to finish loading or saving before moving it.',
             'error'
           );
+          if (dragDrop) throw new Error('Save or discard the selected file before moving it.');
           return;
         }
         workingRef.current = true;
@@ -287,6 +293,7 @@ export function FilesPanel({
         });
         directMutationRef.current = false;
         workingRef.current = false;
+        if (result === null && dragDrop) throw new Error('Could not move this project entry.');
         if (result !== null) setDialog(null);
         return;
       }
@@ -592,8 +599,11 @@ export function FilesPanel({
                     selectFile(path);
                     onSelectFile(path);
                   }}
-                  onEntryAction={(action, node, destinationPath) =>
-                    void runEntryAction(action, node, destinationPath)
+                  onEntryAction={(action, node, destinationPath) => {
+                    void runEntryAction(action, node, destinationPath);
+                  }}
+                  onDropEntry={(node, destinationPath) =>
+                    runEntryAction('move-to-folder', node, destinationPath, true)
                   }
                   siblingFoldersByEntryPath={siblingFoldersByEntryPath}
                 />

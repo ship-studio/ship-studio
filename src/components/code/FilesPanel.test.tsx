@@ -149,6 +149,42 @@ describe('FilesPanel context actions', () => {
     );
   });
 
+  it('moves a file into a folder with the keyboard drag interaction', async () => {
+    treeState.expandedPaths = new Set(['src']);
+    render(<FilesPanel projectPath="/project" visible onClose={vi.fn()} onSelectFile={vi.fn()} />);
+
+    const source = screen.getByRole('treeitem', { name: 'source.ts' });
+    fireEvent.keyDown(source, { key: ' ' });
+    fireEvent.keyDown(source, { key: 'ArrowUp' });
+    fireEvent.keyDown(source, { key: ' ' });
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith('move_project_entry', {
+        projectPath: '/project',
+        entryPath: 'src/source.ts',
+        directoryPath: 'src/lib',
+      })
+    );
+  });
+
+  it('moves a nested entry to the project root with the keyboard drag interaction', async () => {
+    treeState.expandedPaths = new Set(['src']);
+    render(<FilesPanel projectPath="/project" visible onClose={vi.fn()} onSelectFile={vi.fn()} />);
+
+    const source = screen.getByRole('treeitem', { name: 'source.ts' });
+    fireEvent.keyDown(source, { key: ' ' });
+    fireEvent.keyDown(source, { key: 'Home' });
+    fireEvent.keyDown(source, { key: ' ' });
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith('move_project_entry', {
+        projectPath: '/project',
+        entryPath: 'src/source.ts',
+        directoryPath: '',
+      })
+    );
+  });
+
   it('offers creation on folder rows and the list background, but not file rows', async () => {
     treeState.expandedPaths = new Set(['src']);
     render(<FilesPanel projectPath="/project" visible onClose={vi.fn()} onSelectFile={vi.fn()} />);

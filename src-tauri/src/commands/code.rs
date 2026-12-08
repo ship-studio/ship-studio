@@ -486,7 +486,7 @@ pub fn rename_project_entry(
     Ok(normalize_separators(&new_relative.to_string_lossy()))
 }
 
-/// Move a file or folder into a sibling folder without replacing an entry.
+/// Move a file or folder into another project folder without replacing an entry.
 #[tauri::command]
 #[tracing::instrument(fields(project = %project_path))]
 pub fn move_project_entry(
@@ -496,29 +496,31 @@ pub fn move_project_entry(
 ) -> Result<String, CommandError> {
     let project = validate_project_path(project_path)?;
     let relative = safe_entry_path(entry_path, false)?;
-    let directory_relative = safe_entry_path(directory_path, false)?;
+    let directory_relative = safe_entry_path(directory_path, true)?;
     let source = checked_existing(&project, &relative)?;
-    let destination_directory = checked_existing(&project, &directory_relative)?;
+    let destination_directory = if directory_relative.as_os_str().is_empty() {
+        project.clone()
+    } else {
+        checked_existing(&project, &directory_relative)?
+    };
 
     if !destination_directory.is_dir() {
         return Err(CommandError::expected("Destination is not a folder"));
-    }
-    let source_parent = source
-        .parent()
-        .ok_or_else(|| CommandError::expected("Invalid project entry path"))?;
-    let destination_parent = destination_directory
-        .parent()
-        .ok_or_else(|| CommandError::expected("Invalid destination folder"))?;
-    if source_parent != destination_parent {
-        return Err(CommandError::expected(
-            "Entries can only be moved into a sibling folder",
-        ));
     }
     if source == destination_directory
         || (source.is_dir() && destination_directory.starts_with(&source))
     {
         return Err(CommandError::expected(
             "An entry cannot be moved into itself or a descendant",
+        ));
+    }
+
+    let source_parent = source
+        .parent()
+        .ok_or_else(|| CommandError::expected("Invalid project entry path"))?;
+    if source_parent == destination_directory {
+        return Err(CommandError::expected(
+            "Entry is already in the destination folder",
         ));
     }
 
@@ -732,6 +734,36 @@ mod tests {
         );
         assert!(dir.join("folder/wrapped/note.txt").is_file());
         assert!(move_project_entry(&project, "folder/wrapped", "folder").is_err());
+    }
+
+    #[test]
+    fn move_project_entry_supports_cross_folder_and_project_root_destinations() {
+        let root = crate::utils::projects_root().expect("projects root");
+        let dir = tempfile::Builder::new()
+            .prefix("shipstudio-code-cross-folder-move-test-")
+            .tempdir_in(root)
+            .unwrap();
+        let dir = dir.path();
+        let source = dir.join("source");
+        let destination = dir.join("destination");
+        let nested = destination.join("nested");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        let project = dir.to_string_lossy().to_string();
+        std::fs::write(source.join("note.txt"), "note").unwrap();
+        std::fs::write(nested.join("nested.txt"), "nested").unwrap();
+
+        assert_eq!(
+            move_project_entry(&project, "source/note.txt", "destination/nested").unwrap(),
+            "destination/nested/note.txt"
+        );
+        assert_eq!(
+            move_project_entry(&project, "destination/nested/note.txt", "").unwrap(),
+            "note.txt"
+        );
+        assert!(dir.join("note.txt").is_file());
+        assert!(move_project_entry(&project, "destination/nested", "destination/nested").is_err());
+        assert!(move_project_entry(&project, "destination", "destination/nested").is_err());
     }
 
     #[test]
