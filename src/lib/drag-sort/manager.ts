@@ -46,6 +46,8 @@ export interface DragSortManagerOptions {
     targetId: DragSortId,
     placement: DragSortPlacement
   ) => readonly DragSortId[];
+  /** Keep a pointer drag's overlay under the cursor while it settles after drop. */
+  settleOverlayAtPointer?: boolean;
   /** Report hierarchy changes that do not alter the adapter's flattened order. */
   hasProjectedMove?: (
     activeId: DragSortId,
@@ -1493,6 +1495,13 @@ export class DragSortManager {
   }
 
   private destinationOverlayRect(active: ActiveOperation) {
+    if (
+      this.options.settleOverlayAtPointer &&
+      active.input === 'pointer' &&
+      this.snapshot.overlayRect
+    ) {
+      return this.snapshot.overlayRect;
+    }
     const target = active.targetId === null ? undefined : this.getItem(active.targetId);
     if (
       target &&
@@ -1664,9 +1673,17 @@ export class DragSortManager {
   }
 
   private setSnapshot(next: DragSortSnapshot, itemIds: readonly DragSortId[]): void {
+    const previousTargetId = this.snapshot.targetId;
     this.snapshot = Object.freeze(next);
     for (const listener of this.listeners) listener();
     const changed = new Set(itemIds.map(idKey));
+    // Item-scoped subscribers render target indicators. Always refresh both
+    // sides of a target transition so the old row cannot retain a stale one,
+    // including target-only anchors omitted from the active source order.
+    if (changed.size > 0 && !sameId(previousTargetId, next.targetId)) {
+      if (previousTargetId !== null) changed.add(idKey(previousTargetId));
+      if (next.targetId !== null) changed.add(idKey(next.targetId));
+    }
     for (const [key, listeners] of this.itemListeners) {
       if (changed.size > 0 && !changed.has(key)) continue;
       for (const listener of listeners) listener();

@@ -551,7 +551,7 @@
       "owner": "global/component",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 21
+      "consumerCount": 25
     },
     {
       "name": "--size-control-compact",
@@ -2765,7 +2765,7 @@
       "owner": "GlobalOverlay",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 1
+      "consumerCount": 4
     },
     {
       "name": "--drag-sort-overlay-shadow",
@@ -4385,7 +4385,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 339
+      "consumerCount": 337
     },
     {
       "name": "--surface-control-hover",
@@ -4475,7 +4475,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": true,
-      "consumerCount": 694
+      "consumerCount": 693
     },
     {
       "name": "--text-faint",
@@ -4556,7 +4556,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 187
+      "consumerCount": 189
     },
     {
       "name": "--border-width-emphasis",
@@ -4574,7 +4574,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 227
+      "consumerCount": 230
     },
     {
       "name": "--accent-active-hover",
@@ -4835,7 +4835,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 317
+      "consumerCount": 316
     },
     {
       "name": "--font-size-control",
@@ -5150,7 +5150,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 181
+      "consumerCount": 186
     },
     {
       "name": "--spacing-xs",
@@ -5159,7 +5159,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 454
+      "consumerCount": 459
     },
     {
       "name": "--spacing-sm",
@@ -5177,7 +5177,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 407
+      "consumerCount": 408
     },
     {
       "name": "--spacing-lg",
@@ -5240,7 +5240,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 199
+      "consumerCount": 200
     },
     {
       "name": "--radius-lg",

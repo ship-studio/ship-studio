@@ -173,7 +173,7 @@ describe('FilesPanel context actions', () => {
 
     const source = screen.getByRole('treeitem', { name: 'source.ts' });
     fireEvent.keyDown(source, { key: ' ' });
-    fireEvent.keyDown(source, { key: 'Home' });
+    fireEvent.keyDown(source, { key: 'End' });
     fireEvent.keyDown(source, { key: ' ' });
 
     await waitFor(() =>

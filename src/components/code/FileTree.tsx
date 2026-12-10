@@ -5,9 +5,11 @@
  * selection highlighting, and sorted display (directories first).
  */
 
-import { useCallback, useMemo } from 'react';
+import { Fragment, useCallback, useMemo, useSyncExternalStore } from 'react';
 import type { FileTreeNode } from '../../lib/code';
 import { DragSortItem, DragSortScope, DragSortTarget } from '../primitives/DragSort';
+import { useDragSortItemContext } from '../../hooks/useDragSortItem';
+import { useDragSortContext } from '../../contexts/DragSortContext';
 import type {
   DragSortMove,
   DragSortPlacement,
@@ -15,6 +17,7 @@ import type {
   DragSortTarget as DragSortCollisionTarget,
   DragSortValidator,
 } from '../../lib/drag-sort/types';
+import { projectFlatOrder } from '../../lib/drag-sort/reorder';
 import { fileManagerName } from '../../lib/setup';
 import {
   ContextMenu,
@@ -41,6 +44,26 @@ import {
 const TEXT_FILE_EXTENSIONS = new Set(['.md', '.mdx', '.txt']);
 const EMPTY_SIBLING_FOLDERS = new Map<string, FileTreeNode[]>();
 const ROOT_DROP_TARGET_ID = -1;
+function isBoundaryId(id: string | number | undefined): id is number {
+  return typeof id === 'number' && id <= -2;
+}
+
+function useFilesDropPlacement(id: string | number) {
+  const { manager } = useDragSortContext();
+  const getSnapshot = useCallback(() => {
+    const snapshot = manager.getSnapshot();
+    return snapshot.targetId === id && snapshot.invalidReason === null
+      ? (snapshot.placement ?? '')
+      : '';
+  }, [id, manager]);
+  return useSyncExternalStore(manager.subscribe, getSnapshot, () => '');
+}
+
+function usePointerDragActive() {
+  const { manager } = useDragSortContext();
+  const getSnapshot = useCallback(() => manager.getSnapshot().input === 'pointer', [manager]);
+  return useSyncExternalStore(manager.subscribe, getSnapshot, () => false);
+}
 
 interface FileTreeProps {
   nodes: FileTreeNode[];
@@ -85,19 +108,26 @@ export function FileTree({
   siblingFoldersByEntryPath = EMPTY_SIBLING_FOLDERS,
   level = 0,
 }: FileTreeProps) {
-  const { nodesByPath, sortIndexByPath } = useMemo(() => {
+  const { nodesByPath, sortIndexByPath, boundaryDestinationById } = useMemo(() => {
     const byPath = new Map<string, FileTreeNode>();
     const indexByPath = new Map<string, number>();
+    const boundaryDestinations = new Map<number, string>();
     let index = 1;
-    const visit = (items: FileTreeNode[]) => {
+    const visit = (items: FileTreeNode[], parent: string) => {
       for (const item of items) {
         byPath.set(item.path, item);
-        indexByPath.set(item.path, index++);
-        visit(item.children);
+        const itemIndex = index++;
+        indexByPath.set(item.path, itemIndex);
+        boundaryDestinations.set(-(itemIndex + 1), parent);
+        visit(item.children, item.path);
       }
     };
-    visit(nodes);
-    return { nodesByPath: byPath, sortIndexByPath: indexByPath };
+    visit(nodes, '');
+    return {
+      nodesByPath: byPath,
+      sortIndexByPath: indexByPath,
+      boundaryDestinationById: boundaryDestinations,
+    };
   }, [nodes]);
 
   const canMove = useCallback<DragSortValidator>(
@@ -113,6 +143,34 @@ export function FileTree({
           ? { allowed: false, reason: 'This item is already in the project root.' }
           : { allowed: true };
       }
+      if (isBoundaryId(targetId)) {
+        if (context.input !== 'pointer') {
+          return {
+            allowed: false,
+            reason: 'Use pointer dragging to move an item to the project root.',
+          };
+        }
+        const destinationPath = boundaryDestinationById.get(targetId);
+        if (destinationPath === undefined || destinationPath === source.path) {
+          return { allowed: false, reason: 'This item is already in that folder.' };
+        }
+        if (source.isDirectory && destinationPath.startsWith(`${source.path}/`)) {
+          return { allowed: false, reason: 'An item cannot be moved into its own descendant.' };
+        }
+        return { allowed: true };
+      }
+      if (target && !target.isDirectory) {
+        if (context.input !== 'pointer') {
+          return {
+            allowed: false,
+            reason: 'Files are insertion targets for pointer dragging only.',
+          };
+        }
+        if (source.isDirectory && target.path.startsWith(`${source.path}/`)) {
+          return { allowed: false, reason: 'An item cannot be moved into its own descendant.' };
+        }
+        return { allowed: true };
+      }
       if (!target?.isDirectory) {
         return { allowed: false, reason: 'Drop items onto a folder to move them.' };
       }
@@ -123,32 +181,85 @@ export function FileTree({
         return { allowed: false, reason: 'An item cannot be moved into its own descendant.' };
       }
       const sourceParent = source.path.split('/').slice(0, -1).join('/');
-      if (sourceParent === target.path) {
+      if (context.input === 'keyboard' && sourceParent === target.path) {
         return { allowed: false, reason: 'This item is already in that folder.' };
       }
       return { allowed: true };
     },
-    [nodesByPath]
+    [boundaryDestinationById, nodesByPath]
   );
 
   const handleMove = (move: DragSortMove) => {
     const source = nodesByPath.get(String(move.activeId));
-    if (!source) return;
     const targetId = move.targetId;
-    const targetPath = targetId === ROOT_DROP_TARGET_ID ? '' : String(targetId ?? '');
+    if (!source || targetId === undefined) return;
+    const targetNode = nodesByPath.get(String(targetId));
+    const targetPath =
+      targetId === ROOT_DROP_TARGET_ID
+        ? ''
+        : isBoundaryId(targetId)
+          ? boundaryDestinationById.get(targetId)
+          : targetNode?.isDirectory
+            ? targetId
+            : targetNode && !targetNode.isDirectory
+              ? targetNode.path.split('/').slice(0, -1).join('/')
+              : undefined;
+    if (targetPath === undefined) return;
+    // Same-folder drops acknowledge the target without moving or reordering.
+    if (source.path.split('/').slice(0, -1).join('/') === targetPath) return;
     return onDropEntry(source, targetPath);
   };
 
   const placementForTarget = (
     target: DragSortCollisionTarget,
-    _point: DragSortPoint,
+    point: DragSortPoint,
     _axis: 'vertical' | 'horizontal'
   ): DragSortPlacement => {
-    const path = String(target.id);
-    return target.id === ROOT_DROP_TARGET_ID || nodesByPath.get(path)?.isDirectory
-      ? 'inside'
-      : 'after';
+    if (target.id === ROOT_DROP_TARGET_ID) return 'inside';
+    if (isBoundaryId(target.id)) return 'after';
+    const targetNode = nodesByPath.get(String(target.id));
+    if (targetNode?.isDirectory) return 'inside';
+    return point.y < target.rect.top + target.rect.height / 2 ? 'before' : 'after';
   };
+
+  const projectFileOrder = useCallback(
+    (
+      order: readonly (string | number)[],
+      activeId: string | number,
+      targetId: string | number,
+      placement: DragSortPlacement
+    ) =>
+      placement === 'inside' ||
+      (Boolean(nodesByPath.get(String(targetId))) &&
+        !nodesByPath.get(String(targetId))?.isDirectory &&
+        !isBoundaryId(targetId))
+        ? [...order]
+        : projectFlatOrder(order, activeId, targetId, placement),
+    [nodesByPath]
+  );
+
+  const hasProjectedMove = useCallback(
+    (activeId: string | number, targetId: string | number, placement: DragSortPlacement) => {
+      const target = nodesByPath.get(String(targetId));
+      return Boolean(
+        nodesByPath.has(String(activeId)) &&
+        (targetId === ROOT_DROP_TARGET_ID ||
+          isBoundaryId(targetId) ||
+          (target && !target.isDirectory)) &&
+        (placement === 'inside' || placement === 'after' || placement === 'before')
+      );
+    },
+    [nodesByPath]
+  );
+
+  const isPartOfActiveMove = useCallback(
+    (activeId: string | number, itemId: string | number) =>
+      typeof activeId === 'string' &&
+      typeof itemId === 'string' &&
+      itemId.startsWith(`${activeId}/`),
+    []
+  );
+  const rootDropIndex = sortIndexByPath.size + 1;
 
   return (
     <DragSortScope
@@ -157,42 +268,85 @@ export function FileTree({
       canMove={canMove}
       onMove={handleMove}
       placementForTarget={placementForTarget}
+      projectOrder={projectFileOrder}
+      hasProjectedMove={hasProjectedMove}
+      settleOverlayAtPointer
+      isPartOfActiveMove={isPartOfActiveMove}
     >
       <div className="file-tree-root" role={level === 0 ? 'tree' : 'group'}>
+        <div className="file-tree-nodes" role="group">
+          {nodes.map((node, index) => (
+            <Fragment key={node.path}>
+              <FileInsertionBoundary id={-(sortIndexByPath.get(node.path)! + 1)} index={index} />
+              <FileTreeItem
+                node={node}
+                expandedPaths={expandedPaths}
+                selectedFilePath={selectedFilePath}
+                onToggleDirectory={onToggleDirectory}
+                onSelectFile={onSelectFile}
+                onEntryAction={onEntryAction}
+                onDropEntry={onDropEntry}
+                siblingFoldersByEntryPath={siblingFoldersByEntryPath}
+                level={level}
+                sortIndex={sortIndexByPath.get(node.path) ?? 0}
+                sortIndexByPath={sortIndexByPath}
+              />
+            </Fragment>
+          ))}
+        </div>
         <DragSortItem
           id={ROOT_DROP_TARGET_ID}
           group="files"
-          index={0}
+          index={rootDropIndex}
           label="Project root"
           disabled
+          showTargetIndicator
           collisionPriority={-1}
         >
-          <DragSortTarget className="file-tree-root-drop-target">
-            <div className="file-tree-root-label" role="treeitem" aria-level={1}>
-              Project root
-            </div>
-          </DragSortTarget>
+          <FileRootDropTarget />
         </DragSortItem>
-        <div className="file-tree-nodes" role="group">
-          {nodes.map((node) => (
-            <FileTreeItem
-              key={node.path}
-              node={node}
-              expandedPaths={expandedPaths}
-              selectedFilePath={selectedFilePath}
-              onToggleDirectory={onToggleDirectory}
-              onSelectFile={onSelectFile}
-              onEntryAction={onEntryAction}
-              onDropEntry={onDropEntry}
-              siblingFoldersByEntryPath={siblingFoldersByEntryPath}
-              level={level}
-              sortIndex={sortIndexByPath.get(node.path) ?? 0}
-              sortIndexByPath={sortIndexByPath}
-            />
-          ))}
-        </div>
       </div>
     </DragSortScope>
+  );
+}
+
+function FileInsertionBoundary({ id, index }: { id: number; index: number }) {
+  return (
+    <DragSortItem
+      id={id}
+      group="files"
+      index={index}
+      label="Project root insertion point"
+      disabled
+      targetOnly
+      collisionPriority={2}
+      className="file-tree-insertion-anchor"
+      aria-hidden="true"
+    >
+      <FileRootBoundaryTarget />
+    </DragSortItem>
+  );
+}
+
+function FileRootBoundaryTarget() {
+  const { id } = useDragSortItemContext();
+  const activePlacement = useFilesDropPlacement(id);
+
+  return (
+    <DragSortTarget
+      className="file-tree-insertion-anchor-target"
+      data-files-drop-placement={activePlacement || undefined}
+    />
+  );
+}
+
+function FileRootDropTarget() {
+  const activePlacement = useFilesDropPlacement(ROOT_DROP_TARGET_ID);
+  return (
+    <DragSortTarget
+      className="file-tree-root-drop-target"
+      data-files-drop-placement={activePlacement || undefined}
+    />
   );
 }
 
@@ -223,6 +377,8 @@ function FileTreeItem({
   sortIndex,
   sortIndexByPath,
 }: FileTreeItemProps) {
+  const activePlacement = useFilesDropPlacement(node.path);
+  const pointerDragActive = usePointerDragActive();
   const isExpanded = expandedPaths.has(node.path);
   const isSelected = node.path === selectedFilePath;
 
@@ -241,8 +397,18 @@ function FileTreeItem({
       index={sortIndex}
       label={node.name}
       activation="item"
-      targetDisabled={!node.isDirectory}
+      targetDisabled={!node.isDirectory && !pointerDragActive}
+      collisionPriority={!node.isDirectory ? 3 : undefined}
       showTargetIndicator
+      collapseWhenDragging
+      overlay={
+        <div
+          className={`file-tree-item file-tree-drag-preview${isSelected ? ' selected' : ''}`}
+          style={{ paddingLeft: `calc(var(--spacing-sm) + ${level} * var(--spacing-md))` }}
+        >
+          <FileTreeRowContents node={node} isExpanded={isExpanded} />
+        </div>
+      }
       role="treeitem"
       aria-label={node.name}
       aria-expanded={node.isDirectory ? isExpanded : undefined}
@@ -283,35 +449,19 @@ function FileTreeItem({
         );
       }}
     >
-      <DragSortTarget className="file-tree-item-drop-target">
+      <DragSortTarget
+        className="file-tree-item-drop-target"
+        data-files-drop-placement={activePlacement || undefined}
+        data-file-row={!node.isDirectory ? '' : undefined}
+      >
         <ContextMenu>
           <ContextMenuTrigger asChild>
             <div
               className={`file-tree-item ${isSelected ? 'selected' : ''}`}
               style={{ paddingLeft: `calc(var(--spacing-sm) + ${level} * var(--spacing-md))` }}
               onClick={handleClick}
-              title={node.path}
             >
-              <span
-                className={`file-tree-chevron${node.isDirectory && isExpanded ? ' expanded' : ''}`}
-                aria-hidden="true"
-              >
-                {node.isDirectory && <ChevronRightIcon size={12} />}
-              </span>
-              <span className="file-tree-icon">
-                {node.isDirectory ? (
-                  isExpanded ? (
-                    <FolderOpenIcon size={14} />
-                  ) : (
-                    <FolderIcon size={14} />
-                  )
-                ) : isTextFile(node.name) ? (
-                  <FileTextIcon size={14} />
-                ) : (
-                  <FileIcon size={14} />
-                )}
-              </span>
-              <span className="file-tree-name">{node.name}</span>
+              <FileTreeRowContents node={node} isExpanded={isExpanded} />
             </div>
           </ContextMenuTrigger>
           <ContextMenuContent aria-label={`${node.name} actions`}>
@@ -393,25 +543,55 @@ function FileTreeItem({
       </DragSortTarget>
       {node.isDirectory && isExpanded && node.children.length > 0 && (
         <div className="file-tree-nodes" role="group">
-          {node.children.map((child) => (
-            <FileTreeItem
-              key={child.path}
-              node={child}
-              expandedPaths={expandedPaths}
-              selectedFilePath={selectedFilePath}
-              onToggleDirectory={onToggleDirectory}
-              onSelectFile={onSelectFile}
-              onEntryAction={onEntryAction}
-              onDropEntry={onDropEntry}
-              siblingFoldersByEntryPath={siblingFoldersByEntryPath}
-              level={level + 1}
-              sortIndex={sortIndexByPath.get(child.path) ?? 0}
-              sortIndexByPath={sortIndexByPath}
-            />
+          {node.children.map((child, index) => (
+            <Fragment key={child.path}>
+              <FileInsertionBoundary id={-(sortIndexByPath.get(child.path)! + 1)} index={index} />
+              <FileTreeItem
+                key={child.path}
+                node={child}
+                expandedPaths={expandedPaths}
+                selectedFilePath={selectedFilePath}
+                onToggleDirectory={onToggleDirectory}
+                onSelectFile={onSelectFile}
+                onEntryAction={onEntryAction}
+                onDropEntry={onDropEntry}
+                siblingFoldersByEntryPath={siblingFoldersByEntryPath}
+                level={level + 1}
+                sortIndex={sortIndexByPath.get(child.path) ?? 0}
+                sortIndexByPath={sortIndexByPath}
+              />
+            </Fragment>
           ))}
         </div>
       )}
     </DragSortItem>
+  );
+}
+
+function FileTreeRowContents({ node, isExpanded }: { node: FileTreeNode; isExpanded: boolean }) {
+  return (
+    <>
+      <span
+        className={`file-tree-chevron${node.isDirectory && isExpanded ? ' expanded' : ''}`}
+        aria-hidden="true"
+      >
+        {node.isDirectory && <ChevronRightIcon size={12} />}
+      </span>
+      <span className="file-tree-icon">
+        {node.isDirectory ? (
+          isExpanded ? (
+            <FolderOpenIcon size={14} />
+          ) : (
+            <FolderIcon size={14} />
+          )
+        ) : isTextFile(node.name) ? (
+          <FileTextIcon size={14} />
+        ) : (
+          <FileIcon size={14} />
+        )}
+      </span>
+      <span className="file-tree-name">{node.name}</span>
+    </>
   );
 }
 
@@ -427,7 +607,7 @@ function FolderMoveTargets({
   return folders
     .filter((folder) => folder.path !== entryPath)
     .map((folder) => (
-      <ContextMenuItem key={folder.path} title={folder.name} onSelect={() => onMove(folder.path)}>
+      <ContextMenuItem key={folder.path} onSelect={() => onMove(folder.path)}>
         <FolderIcon size={14} />
         <span className="file-tree-context-menu__folder-name">{folder.name}</span>
       </ContextMenuItem>
