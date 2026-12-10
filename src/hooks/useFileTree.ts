@@ -107,6 +107,12 @@ export interface UseFileTreeResult {
   collapseAllDirectories: () => void;
   expandDirectory: (path: string) => void;
   remapExpandedEntry: (oldPath: string, newPath: string) => void;
+  /** Remap the current selection if it still points inside a moved entry. */
+  remapSelectedEntry: (oldPath: string, newPath: string) => void;
+  /** Reserve an entry path while it is being moved or renamed. */
+  beginEntryMove: (path: string) => boolean;
+  endEntryMove: (path: string) => void;
+  isEntryMovePending: (path: string) => boolean;
   removeExpandedEntry: (path: string) => void;
   // Inline editing of the selected file.
   isEditing: boolean;
@@ -192,12 +198,17 @@ export function useFileTree(projectPath: string, enabled = true): UseFileTreeRes
   // Clear fileContent when execute fails (matches previous behavior)
   const executeLoadFileAndClear = useCallback(
     async (proj: string, path: string) => {
-      const result = await executeLoadFile(proj, path);
-      if (result === null) {
-        // Error occurred — clear stale content
-        setFileContent(null);
+      isLoadingFileRef.current = true;
+      try {
+        const result = await executeLoadFile(proj, path);
+        if (result === null) {
+          // Error occurred — clear stale content
+          setFileContent(null);
+        }
+        return result;
+      } finally {
+        isLoadingFileRef.current = false;
       }
-      return result;
     },
     [executeLoadFile, setFileContent]
   );
@@ -207,6 +218,10 @@ export function useFileTree(projectPath: string, enabled = true): UseFileTreeRes
   const [isEditing, setIsEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const [isSaving, setIsSaving] = useState(false);
+  const isSavingRef = useRef(false);
+  const saveInFlightRef = useRef<Promise<SaveResult> | null>(null);
+  const movingEntryRef = useRef<string | null>(null);
+  const isLoadingFileRef = useRef(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const isDirty = isEditing && fileContent != null && draft !== fileContent.content;
   // The file-switch guard reads dirtiness from a closure, so mirror it in a ref.
@@ -278,7 +293,10 @@ export function useFileTree(projectPath: string, enabled = true): UseFileTreeRes
   // unsaved-changes guard lives in the callers, not here.
   const loadFileIntoViewer = useCallback(
     async (path: string) => {
+      const movingEntry = movingEntryRef.current;
+      if (movingEntry && (path === movingEntry || path.startsWith(`${movingEntry}/`))) return;
       exitEdit();
+      selectedFileRef.current = path;
       setSelectedFilePath(path);
       // Clear stale content up front so the editor unmounts during the load and
       // remounts fresh on the new file. Without this the editor (keyed by path)
@@ -293,6 +311,8 @@ export function useFileTree(projectPath: string, enabled = true): UseFileTreeRes
   const selectFile = useCallback(
     async (path: string) => {
       if (path === selectedFileRef.current) return;
+      const movingEntry = movingEntryRef.current;
+      if (movingEntry && (path === movingEntry || path.startsWith(`${movingEntry}/`))) return;
       // Unsaved edits → confirm before discarding (via the in-app modal).
       if (isDirtyRef.current) {
         setPendingAction({ kind: 'switch', path });
@@ -304,6 +324,7 @@ export function useFileTree(projectPath: string, enabled = true): UseFileTreeRes
   );
 
   const clearSelection = useCallback(() => {
+    selectedFileRef.current = null;
     setSelectedFilePath(null);
     setFileContent(null);
     resetFile();
@@ -362,6 +383,34 @@ export function useFileTree(projectPath: string, enabled = true): UseFileTreeRes
       }
       return next;
     });
+  }, []);
+
+  const remapSelectedEntry = useCallback((oldPath: string, newPath: string) => {
+    const selectedPath = selectedFileRef.current;
+    if (!selectedPath || (selectedPath !== oldPath && !selectedPath.startsWith(`${oldPath}/`)))
+      return;
+    const nextPath = `${newPath}${selectedPath.slice(oldPath.length)}`;
+    selectedFileRef.current = nextPath;
+    setSelectedFilePath(nextPath);
+  }, []);
+
+  const beginEntryMove = useCallback((path: string) => {
+    if (movingEntryRef.current) return false;
+    const selectedPath = selectedFileRef.current;
+    const selectionMoves = selectedPath === path || selectedPath?.startsWith(`${path}/`);
+    if (selectionMoves && (isDirtyRef.current || isSavingRef.current || isLoadingFileRef.current))
+      return false;
+    movingEntryRef.current = path;
+    return true;
+  }, []);
+
+  const endEntryMove = useCallback((path: string) => {
+    if (movingEntryRef.current === path) movingEntryRef.current = null;
+  }, []);
+
+  const isEntryMovePending = useCallback((path: string) => {
+    const movingEntry = movingEntryRef.current;
+    return Boolean(movingEntry && (path === movingEntry || path.startsWith(`${movingEntry}/`)));
   }, []);
 
   const removeExpandedEntry = useCallback((path: string) => {
@@ -443,41 +492,53 @@ export function useFileTree(projectPath: string, enabled = true): UseFileTreeRes
     }
   }, [editModeEnabled, isEditing, fileContent, beginEdit]);
 
-  const saveFile = useCallback(async (): Promise<SaveResult> => {
+  const saveFile = useCallback((): Promise<SaveResult> => {
+    if (saveInFlightRef.current) return saveInFlightRef.current;
     const path = selectedFileRef.current;
     const savingProjectPath = projectPath;
     // Nothing to write — viewing a file, or a clean buffer (also gates ⌘S).
     // Returns 'noop' (not 'error') so callers don't surface a false failure toast.
     if (!path || !isEditing || fileContent == null || draft === fileContent.content) {
-      return 'noop';
+      return Promise.resolve('noop');
     }
+    const movingEntry = movingEntryRef.current;
+    if (movingEntry && (path === movingEntry || path.startsWith(`${movingEntry}/`)))
+      return Promise.resolve({ error: 'Wait for the file operation to finish before saving.' });
+    isSavingRef.current = true;
     setIsSaving(true);
     setSaveError(null);
-    try {
-      await saveProjectFile(savingProjectPath, path, draft);
-      void trackEvent('code_file_saved', { file_extension: fileExtensionForAnalytics(path) });
-      // The user may have switched project/file while the write was in flight —
-      // committing the old buffer would corrupt the new viewer state. The bytes
-      // are safely on disk; just skip the in-memory commit.
-      if (projectPathRef.current !== savingProjectPath || selectedFileRef.current !== path) {
+    const savePromise = (async (): Promise<SaveResult> => {
+      try {
+        await saveProjectFile(savingProjectPath, path, draft);
+        void trackEvent('code_file_saved', { file_extension: fileExtensionForAnalytics(path) });
+        // The user may have switched project/file while the write was in flight —
+        // committing the old buffer would corrupt the new viewer state. The bytes
+        // are safely on disk; just skip the in-memory commit.
+        if (projectPathRef.current !== savingProjectPath || selectedFileRef.current !== path) {
+          return 'saved';
+        }
+        setFileContent({
+          ...fileContent,
+          content: draft,
+          size: new TextEncoder().encode(draft).length,
+        });
         return 'saved';
+      } catch (err) {
+        const msg = formatCommandError(asCommandError(err));
+        logger[isGoneOrExpected(err) ? 'warn' : 'error']('Failed to save file', {
+          path,
+          error: msg,
+        });
+        setSaveError(msg);
+        return { error: msg };
+      } finally {
+        isSavingRef.current = false;
+        setIsSaving(false);
+        saveInFlightRef.current = null;
       }
-      // Commit the buffer into fileContent so the read view reflects the save
-      // and the dirty flag clears, without a round-trip re-read.
-      setFileContent({
-        ...fileContent,
-        content: draft,
-        size: new TextEncoder().encode(draft).length,
-      });
-      return 'saved';
-    } catch (err) {
-      const msg = formatCommandError(asCommandError(err));
-      logger[isGoneOrExpected(err) ? 'warn' : 'error']('Failed to save file', { path, error: msg });
-      setSaveError(msg);
-      return { error: msg };
-    } finally {
-      setIsSaving(false);
-    }
+    })();
+    saveInFlightRef.current = savePromise;
+    return savePromise;
   }, [projectPath, draft, isEditing, fileContent, setFileContent]);
 
   return {
@@ -498,6 +559,10 @@ export function useFileTree(projectPath: string, enabled = true): UseFileTreeRes
     collapseAllDirectories,
     expandDirectory,
     remapExpandedEntry,
+    remapSelectedEntry,
+    beginEntryMove,
+    endEntryMove,
+    isEntryMovePending,
     removeExpandedEntry,
     isEditing,
     draft,

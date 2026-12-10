@@ -34,6 +34,7 @@ interface ContextMenuState {
 }
 
 const ContextMenuContext = createContext<ContextMenuState | null>(null);
+const ContextMenuContentPosition = createContext<ContextMenuPosition | null>(null);
 
 let activeContextMenu: { id: string; close: (immediate?: boolean) => void } | null = null;
 
@@ -302,7 +303,9 @@ export function ContextMenuContent({
       tabIndex={-1}
       onKeyDown={handleKeyDown}
     >
-      {children}
+      <ContextMenuContentPosition.Provider value={menuPosition}>
+        {children}
+      </ContextMenuContentPosition.Provider>
     </div>,
     document.body
   );
@@ -323,6 +326,7 @@ export function ContextMenuSubmenu({
   disabled = false,
 }: ContextMenuSubmenuProps) {
   const { isOpen: parentIsOpen } = useContextMenuContext('ContextMenuSubmenu');
+  const parentPosition = useContext(ContextMenuContentPosition);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -367,13 +371,13 @@ export function ContextMenuSubmenu({
   }, []);
 
   useLayoutEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || !parentPosition) return;
     reposition();
     if (shouldFocusFirstRef.current) {
       shouldFocusFirstRef.current = false;
       focusFirstItem();
     }
-  }, [isOpen, reposition]);
+  }, [isOpen, parentPosition, reposition]);
 
   useEffect(() => {
     if (!isOpen) return;

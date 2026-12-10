@@ -1,11 +1,12 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { FilesPanel } from './FilesPanel';
 
-const { invoke, treeState, toast } = vi.hoisted(() => ({
+const { invoke, treeState, toast, registerCommands } = vi.hoisted(() => ({
   invoke: vi.fn(),
   toast: vi.fn(),
+  registerCommands: vi.fn(),
   treeState: {
     tree: [
       {
@@ -43,6 +44,9 @@ const { invoke, treeState, toast } = vi.hoisted(() => ({
     isLoadingFile: false,
     expandDirectory: vi.fn(),
     remapExpandedEntry: vi.fn(),
+    remapSelectedEntry: vi.fn(),
+    beginEntryMove: vi.fn(() => true),
+    endEntryMove: vi.fn(),
     removeExpandedEntry: vi.fn(),
   },
 }));
@@ -63,12 +67,13 @@ vi.mock('../../contexts/ToastContext', () => ({ useOptionalToast: () => ({ showT
 vi.mock('../../hooks/useCopyToClipboard', () => ({
   useCopyToClipboard: () => ({ copy: vi.fn(() => Promise.resolve(true)) }),
 }));
-vi.mock('../../commands/useCommands', () => ({ useCommands: vi.fn() }));
+vi.mock('../../commands/useCommands', () => ({ useCommands: registerCommands }));
 vi.mock('../../lib/workspaceLayout', () => ({ isDocked: () => false }));
 
 describe('FilesPanel context actions', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    registerCommands.mockImplementation(() => {});
     treeState.expandedPaths = new Set();
     treeState.selectedFilePath = null;
     invoke.mockImplementation((command: string) => {
@@ -77,6 +82,35 @@ describe('FilesPanel context actions', () => {
       if (command === 'move_project_entry') return Promise.resolve('src/lib/move-target.ts');
       return Promise.resolve(undefined);
     });
+  });
+
+  it('registers project-root create commands without a selected entry', () => {
+    render(<FilesPanel projectPath="/project" visible onClose={vi.fn()} onSelectFile={vi.fn()} />);
+    const buildCommands = registerCommands.mock.calls[0][0] as () => Array<{
+      id: string;
+      run: () => void;
+    }>;
+    const commands = buildCommands();
+    expect(commands.map(({ id }) => id)).toContain('files.newFile');
+    expect(commands.map(({ id }) => id)).toContain('files.newFolder');
+    act(() => commands.find(({ id }) => id === 'files.newFolder')?.run());
+    expect(screen.getByRole('textbox', { name: 'Entry name' })).toBeInTheDocument();
+  });
+
+  it('registers Rename for the selected entry in the command palette', async () => {
+    treeState.selectedFilePath = 'src/source.ts';
+    render(<FilesPanel projectPath="/project" visible onClose={vi.fn()} onSelectFile={vi.fn()} />);
+    const lastRegistration = registerCommands.mock.calls.length - 1;
+    const buildCommands = registerCommands.mock.calls[lastRegistration]?.[0] as () => Array<{
+      id: string;
+      run: () => Promise<void> | void;
+    }>;
+    const rename = buildCommands().find(({ id }) => id === 'files.renameSelected');
+    expect(rename).toBeDefined();
+    await act(async () => {
+      await Promise.resolve(rename?.run());
+    });
+    expect(screen.getByRole('textbox', { name: 'Entry name' })).toHaveValue('source.ts');
   });
 
   it('opens the row menu by keyboard, creates a file, and confirms permanent deletion', async () => {

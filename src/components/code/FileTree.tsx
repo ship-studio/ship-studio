@@ -44,18 +44,27 @@ import {
 const TEXT_FILE_EXTENSIONS = new Set(['.md', '.mdx', '.txt']);
 const EMPTY_SIBLING_FOLDERS = new Map<string, FileTreeNode[]>();
 const ROOT_DROP_TARGET_ID = -1;
-function isBoundaryId(id: string | number | undefined): id is number {
-  return typeof id === 'number' && id <= -2;
+const BOUNDARY_ID_PREFIX = '\0files-boundary:';
+function boundaryId(path: string): string {
+  return `${BOUNDARY_ID_PREFIX}${path}`;
+}
+function isBoundaryId(id: string | number | undefined): id is string {
+  return typeof id === 'string' && id.startsWith(BOUNDARY_ID_PREFIX);
+}
+function boundaryEntryPath(id: string): string {
+  return id.slice(BOUNDARY_ID_PREFIX.length);
 }
 
-function useFilesDropPlacement(id: string | number) {
+function useFilesDropPlacement(id: string | number, isDirectory = false) {
   const { manager } = useDragSortContext();
   const getSnapshot = useCallback(() => {
     const snapshot = manager.getSnapshot();
     return snapshot.targetId === id && snapshot.invalidReason === null
-      ? (snapshot.placement ?? '')
+      ? snapshot.input === 'keyboard' && isDirectory
+        ? 'inside'
+        : (snapshot.placement ?? '')
       : '';
-  }, [id, manager]);
+  }, [id, isDirectory, manager]);
   return useSyncExternalStore(manager.subscribe, getSnapshot, () => '');
 }
 
@@ -111,14 +120,14 @@ export function FileTree({
   const { nodesByPath, sortIndexByPath, boundaryDestinationById } = useMemo(() => {
     const byPath = new Map<string, FileTreeNode>();
     const indexByPath = new Map<string, number>();
-    const boundaryDestinations = new Map<number, string>();
+    const boundaryDestinations = new Map<string, string>();
     let index = 1;
     const visit = (items: FileTreeNode[], parent: string) => {
       for (const item of items) {
         byPath.set(item.path, item);
         const itemIndex = index++;
         indexByPath.set(item.path, itemIndex);
-        boundaryDestinations.set(-(itemIndex + 1), parent);
+        boundaryDestinations.set(boundaryId(item.path), parent);
         visit(item.children, item.path);
       }
     };
@@ -200,11 +209,13 @@ export function FileTree({
         : isBoundaryId(targetId)
           ? boundaryDestinationById.get(targetId)
           : targetNode?.isDirectory
-            ? targetId
+            ? targetNode.path
             : targetNode && !targetNode.isDirectory
               ? targetNode.path.split('/').slice(0, -1).join('/')
               : undefined;
-    if (targetPath === undefined) return;
+    if (targetPath === undefined) {
+      throw new Error('The selected file destination is no longer available.');
+    }
     // Same-folder drops acknowledge the target without moving or reordering.
     if (source.path.split('/').slice(0, -1).join('/') === targetPath) return;
     return onDropEntry(source, targetPath);
@@ -252,13 +263,11 @@ export function FileTree({
     [nodesByPath]
   );
 
-  const isPartOfActiveMove = useCallback(
-    (activeId: string | number, itemId: string | number) =>
-      typeof activeId === 'string' &&
-      typeof itemId === 'string' &&
-      itemId.startsWith(`${activeId}/`),
-    []
-  );
+  const isPartOfActiveMove = useCallback((activeId: string | number, itemId: string | number) => {
+    if (typeof activeId !== 'string' || typeof itemId !== 'string') return false;
+    const itemPath = isBoundaryId(itemId) ? boundaryEntryPath(itemId) : itemId;
+    return itemPath.startsWith(`${activeId}/`);
+  }, []);
   const rootDropIndex = sortIndexByPath.size + 1;
 
   return (
@@ -277,7 +286,7 @@ export function FileTree({
         <div className="file-tree-nodes" role="group">
           {nodes.map((node, index) => (
             <Fragment key={node.path}>
-              <FileInsertionBoundary id={-(sortIndexByPath.get(node.path)! + 1)} index={index} />
+              <FileInsertionBoundary id={boundaryId(node.path)} path={node.path} index={index} />
               <FileTreeItem
                 node={node}
                 expandedPaths={expandedPaths}
@@ -310,7 +319,7 @@ export function FileTree({
   );
 }
 
-function FileInsertionBoundary({ id, index }: { id: number; index: number }) {
+function FileInsertionBoundary({ id, path, index }: { id: string; path: string; index: number }) {
   return (
     <DragSortItem
       id={id}
@@ -322,6 +331,7 @@ function FileInsertionBoundary({ id, index }: { id: number; index: number }) {
       collisionPriority={2}
       className="file-tree-insertion-anchor"
       aria-hidden="true"
+      data-file-boundary-path={path}
     >
       <FileRootBoundaryTarget />
     </DragSortItem>
@@ -377,7 +387,8 @@ function FileTreeItem({
   sortIndex,
   sortIndexByPath,
 }: FileTreeItemProps) {
-  const activePlacement = useFilesDropPlacement(node.path);
+  const { manager } = useDragSortContext();
+  const activePlacement = useFilesDropPlacement(node.path, node.isDirectory);
   const pointerDragActive = usePointerDragActive();
   const isExpanded = expandedPaths.has(node.path);
   const isSelected = node.path === selectedFilePath;
@@ -432,6 +443,8 @@ function FileTreeItem({
       onKeyDown={(event) => {
         if (event.target !== event.currentTarget) return;
         if (event.key === 'Enter') {
+          const snapshot = manager.getSnapshot();
+          if (snapshot.activeId === node.path && snapshot.input === 'keyboard') return;
           event.preventDefault();
           handleClick();
           return;
@@ -545,7 +558,7 @@ function FileTreeItem({
         <div className="file-tree-nodes" role="group">
           {node.children.map((child, index) => (
             <Fragment key={child.path}>
-              <FileInsertionBoundary id={-(sortIndexByPath.get(child.path)! + 1)} index={index} />
+              <FileInsertionBoundary id={boundaryId(child.path)} path={child.path} index={index} />
               <FileTreeItem
                 key={child.path}
                 node={child}

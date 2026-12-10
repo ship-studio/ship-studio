@@ -6,7 +6,7 @@
  * the dev server. Code keeps its center surface when Variables opens;
  * Branches and PRs still return to Preview because they are routes.
  */
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 
 interface Params {
   isWebProject: boolean;
@@ -16,6 +16,8 @@ interface Params {
   setIsPreviewHidden: (hidden: boolean) => void;
   setWorkspaceTab: (tab: 'preview' | 'code' | 'branches' | 'prs') => void;
   startDevServer: () => Promise<void> | void;
+  needsInstall?: boolean;
+  onRetentionPathChange?: (projectPath: string | null) => void;
 }
 
 export function useWorkspaceVariablesPanel({
@@ -26,6 +28,8 @@ export function useWorkspaceVariablesPanel({
   setIsPreviewHidden,
   setWorkspaceTab,
   startDevServer,
+  needsInstall = false,
+  onRetentionPathChange,
 }: Params) {
   const [visible, setVisible] = useState(false);
 
@@ -46,16 +50,36 @@ export function useWorkspaceVariablesPanel({
     !isPreviewHidden &&
     visible;
 
+  useEffect(() => {
+    onRetentionPathChange?.(open && workspaceTab === 'code' ? projectPath : null);
+    return () => onRetentionPathChange?.(null);
+  }, [onRetentionPathChange, open, projectPath, workspaceTab]);
+
+  // The Preview owns the install prompt. If its prerequisite becomes known
+  // while Variables is open over Code, switch the center surface to Preview.
+  useEffect(() => {
+    if (open && needsInstall && workspaceTab === 'code') setWorkspaceTab('preview');
+  }, [needsInstall, open, setWorkspaceTab, workspaceTab]);
+
   const toggle = useCallback(() => {
     const shouldOpen = !open;
     setVisible(shouldOpen);
+    onRetentionPathChange?.(shouldOpen && workspaceTab === 'code' ? projectPath : null);
     if (!shouldOpen) return;
     setIsPreviewHidden(false);
     if (workspaceTab !== 'code') {
       setWorkspaceTab('preview');
     }
     void Promise.resolve(startDevServer()).catch(() => undefined);
-  }, [open, setIsPreviewHidden, setWorkspaceTab, startDevServer, workspaceTab]);
+  }, [
+    onRetentionPathChange,
+    open,
+    projectPath,
+    setIsPreviewHidden,
+    setWorkspaceTab,
+    startDevServer,
+    workspaceTab,
+  ]);
 
   return { open, setVisible, toggle };
 }

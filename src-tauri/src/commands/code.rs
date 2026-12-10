@@ -94,12 +94,19 @@ pub fn list_project_files(project_path: &str) -> Result<Vec<FileEntry>, CommandE
             Err(_) => continue,
         };
 
-        // Emit forward slashes on every OS. On Windows `to_string_lossy()` yields
+        // Lossy names are not stable identities: a native invalid UTF-8 name
+        // can serialize to the same path as a real filename containing U+FFFD.
+        // Keep only entries whose full relative path and displayed name are UTF-8.
+        let Some((name, relative_path)) = actionable_entry_identity(relative) else {
+            continue;
+        };
+
+        // Emit forward slash separators on every OS. Windows paths use
         // backslash separators (`src\App.tsx`), but the frontend's tree builder
         // and every path consumer split on `/`. Normalizing here keeps one path
         // shape across platforms; Windows path joins accept `/` on the way back,
         // so reads/saves still resolve. No-op on macOS/Linux.
-        let relative_str = normalize_separators(&relative.to_string_lossy());
+        let relative_str = normalize_separators(relative_path);
 
         // Skip entries in always-skipped directories
         if should_skip_path(relative) {
@@ -113,13 +120,8 @@ pub fn list_project_files(project_path: &str) -> Result<Vec<FileEntry>, CommandE
             path.metadata().map(|m| m.len()).unwrap_or(0)
         };
 
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-
         entries.push(FileEntry {
-            name,
+            name: name.to_string(),
             path: relative_str,
             is_directory: is_dir,
             size,
@@ -141,6 +143,12 @@ fn should_skip_path(relative: &Path) -> bool {
             .any(|skip| name == std::ffi::OsStr::new(skip)),
         _ => false,
     })
+}
+
+/// Return the UTF-8 identity parts needed by the frontend tree. Entries with
+/// native names that cannot be represented exactly must not become actionable.
+fn actionable_entry_identity(relative: &Path) -> Option<(&str, &str)> {
+    Some((relative.file_name()?.to_str()?, relative.to_str()?))
 }
 
 /// Map a failed canonicalize of a project-relative file to an error that names
@@ -286,9 +294,11 @@ fn safe_entry_path(path: &str, allow_root: bool) -> Result<PathBuf, CommandError
         || candidate
             .components()
             .any(|c| !matches!(c, Component::Normal(_)))
-        || candidate
-            .components()
-            .any(|c| matches!(c, Component::Normal(name) if name.to_string_lossy().contains(':')))
+        || path.contains('\0')
+        || (cfg!(windows)
+            && candidate.components().any(
+                |c| matches!(c, Component::Normal(name) if name.to_string_lossy().contains(':')),
+            ))
     {
         return Err(CommandError::expected("Invalid project entry path"));
     }
@@ -310,7 +320,8 @@ fn safe_entry_name(name: &str) -> Result<&str, CommandError> {
         || name == ".."
         || name.contains('/')
         || name.contains('\\')
-        || name.contains(':')
+        || name.contains('\0')
+        || (cfg!(windows) && name.contains(':'))
         || path.components().count() != 1
         || protected_component(std::ffi::OsStr::new(name))
     {
@@ -444,12 +455,25 @@ pub fn create_project_entry(
     }
     let target = parent.join(name);
     if is_directory {
-        std::fs::create_dir(&target)?;
+        std::fs::create_dir(&target).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                CommandError::expected("An entry with that name already exists")
+            } else {
+                error.into()
+            }
+        })?;
     } else {
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&target)?;
+            .open(&target)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    CommandError::expected("An entry with that name already exists")
+                } else {
+                    error.into()
+                }
+            })?;
     }
     let relative = if directory.as_os_str().is_empty() {
         PathBuf::from(name)
@@ -586,9 +610,28 @@ pub fn delete_project_entry(project_path: &str, entry_path: &str) -> Result<(), 
     let relative = safe_entry_path(entry_path, false)?;
     let target = checked_existing(&project, &relative)?;
     if target.is_dir() {
+        ensure_no_protected_descendants(&target)?;
         std::fs::remove_dir_all(target)?;
     } else {
         std::fs::remove_file(target)?;
+    }
+    Ok(())
+}
+
+/// Refuse recursive deletion if it would remove nested project metadata.
+/// `read_dir` does not follow symlinks, and symlink entries are never recursed.
+fn ensure_no_protected_descendants(directory: &Path) -> Result<(), CommandError> {
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        if protected_component(&entry.file_name()) {
+            return Err(CommandError::expected(
+                "Project metadata entries cannot be deleted",
+            ));
+        }
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            ensure_no_protected_descendants(&entry.path())?;
+        }
     }
     Ok(())
 }
@@ -688,12 +731,32 @@ fn infer_language(file_path: &str) -> String {
 mod tests {
     use super::*;
 
+    fn project_fixture(prefix: &str) -> tempfile::TempDir {
+        let root = crate::utils::projects_root().expect("projects root");
+        std::fs::create_dir_all(&root).expect("create projects root for isolated test fixture");
+        tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(root)
+            .expect("create isolated project fixture")
+    }
+
     #[test]
     fn entry_validation_and_rename_never_clobber_dangling_symlinks() {
         assert!(safe_entry_path(".GIT/config", false).is_err());
         assert!(safe_entry_path(".ShipStudio/state", false).is_err());
-        assert!(safe_entry_name("C:drive").is_err());
-        assert!(safe_entry_name("folder:stream").is_err());
+        assert!(safe_entry_path("nul\0name", false).is_err());
+        assert!(safe_entry_name("nul\0name").is_err());
+        #[cfg(windows)]
+        {
+            assert!(safe_entry_path("folder/file:stream", false).is_err());
+            assert!(safe_entry_name("C:drive").is_err());
+            assert!(safe_entry_name("folder:stream").is_err());
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(safe_entry_path("report:2026.txt", false).is_ok());
+            assert!(safe_entry_name("report:2026.txt").is_ok());
+        }
 
         #[cfg(unix)]
         {
@@ -711,13 +774,48 @@ mod tests {
     }
 
     #[test]
+    fn create_collisions_are_expected_and_delete_preserves_nested_metadata() {
+        let fixture = project_fixture("shipstudio-code-safety-test-");
+        let dir = fixture.path();
+        let project = dir.to_string_lossy().to_string();
+        std::fs::write(dir.join("existing.txt"), "existing").unwrap();
+        std::fs::create_dir(dir.join("existing-dir")).unwrap();
+        let file_collision = create_project_entry(&project, "", "existing.txt", false).unwrap_err();
+        let folder_collision =
+            create_project_entry(&project, "", "existing-dir", true).unwrap_err();
+        assert!(matches!(file_collision, CommandError::Expected { .. }));
+        assert!(matches!(folder_collision, CommandError::Expected { .. }));
+
+        let visible = dir.join("visible");
+        std::fs::create_dir_all(visible.join("nested/.git")).unwrap();
+        std::fs::write(visible.join("nested/.git/config"), "metadata").unwrap();
+        let error = delete_project_entry(&project, "visible").unwrap_err();
+        assert!(matches!(error, CommandError::Expected { .. }));
+        assert!(visible.join("nested/.git/config").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listing_skips_non_utf8_names_but_keeps_literal_replacement_character() {
+        use std::os::unix::ffi::OsStringExt;
+        let fixture = project_fixture("shipstudio-code-utf8-test-");
+        let dir = fixture.path();
+        std::fs::write(dir.join("bad-�-name.txt"), "valid").unwrap();
+
+        // macOS filesystems reject invalid UTF-8 names, so exercise the native
+        // path representation directly rather than attempting to create one.
+        let invalid = PathBuf::from(std::ffi::OsString::from_vec(b"bad-\xff-name.txt".to_vec()));
+        assert!(actionable_entry_identity(&invalid).is_none());
+
+        let entries = list_project_files(&dir.to_string_lossy()).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "bad-�-name.txt");
+    }
+
+    #[test]
     fn move_and_wrap_project_entries_preserve_sibling_structure() {
-        let root = crate::utils::projects_root().expect("projects root");
-        let dir = tempfile::Builder::new()
-            .prefix("shipstudio-code-move-test-")
-            .tempdir_in(root)
-            .unwrap();
-        let dir = dir.path();
+        let fixture = project_fixture("shipstudio-code-move-test-");
+        let dir = fixture.path();
         let folder = dir.join("folder");
         std::fs::create_dir_all(&folder).unwrap();
         let project = dir.to_string_lossy().to_string();
@@ -738,12 +836,8 @@ mod tests {
 
     #[test]
     fn move_project_entry_supports_cross_folder_and_project_root_destinations() {
-        let root = crate::utils::projects_root().expect("projects root");
-        let dir = tempfile::Builder::new()
-            .prefix("shipstudio-code-cross-folder-move-test-")
-            .tempdir_in(root)
-            .unwrap();
-        let dir = dir.path();
+        let fixture = project_fixture("shipstudio-code-cross-folder-move-test-");
+        let dir = fixture.path();
         let source = dir.join("source");
         let destination = dir.join("destination");
         let nested = destination.join("nested");
@@ -785,9 +879,8 @@ mod tests {
     fn test_save_project_file_roundtrip() {
         // The path validator only trusts projects under the configured projects
         // root (default ~/ShipStudio), so the fixture must live there.
-        let root = crate::utils::projects_root().expect("projects root");
-        let dir = root.join(format!("shipstudio-code-save-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = project_fixture("shipstudio-code-save-test-");
+        let dir = fixture.path();
         let project = dir.to_string_lossy().to_string();
         let file = dir.join("note.txt");
         std::fs::write(&file, "original").unwrap();
@@ -802,8 +895,6 @@ mod tests {
         // Saving a path that doesn't exist yet is rejected (the editor only
         // edits files it first opened).
         assert!(save_project_file(&project, "does-not-exist.txt", "x").is_err());
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

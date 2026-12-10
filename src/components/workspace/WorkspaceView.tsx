@@ -241,6 +241,7 @@ const WorkspaceViewInner = memo(function WorkspaceViewInner({
     setIsPreviewHidden,
     workspaceTab,
     setWorkspaceTab,
+    onVariablesRetentionPathChange,
   } = layout;
 
   // Jump-to-code: when set, the Code tab opens this file and highlights the line.
@@ -539,6 +540,8 @@ const WorkspaceViewInner = memo(function WorkspaceViewInner({
     setIsPreviewHidden,
     setWorkspaceTab,
     startDevServer: handleStartDevServer,
+    needsInstall: needsInstall !== null,
+    onRetentionPathChange: onVariablesRetentionPathChange,
   });
   const toggleAgentPanel = useCallback(() => {
     if (!isAgentPanelHidden) {
@@ -575,6 +578,7 @@ const WorkspaceViewInner = memo(function WorkspaceViewInner({
     showPreviewLogs,
     togglePreviewLogs,
     filesPanelVisible,
+    isFocusMode: isPreviewHidden,
     toggleFilesPanel,
   });
 

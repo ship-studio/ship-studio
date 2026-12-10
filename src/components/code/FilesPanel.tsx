@@ -87,6 +87,10 @@ export function FilesPanel({
     isLoadingFile,
     expandDirectory,
     remapExpandedEntry,
+    remapSelectedEntry,
+    beginEntryMove,
+    endEntryMove,
+    isEntryMovePending,
     removeExpandedEntry,
   } = useSharedFileTree();
   const { showToast } = useOptionalToast();
@@ -150,13 +154,8 @@ export function FilesPanel({
           currentDialog.destinationPath ?? ''
         );
         remapExpandedEntry(currentDialog.path, nextPath);
+        remapSelectedEntry(currentDialog.path, nextPath);
         refreshTree();
-        if (
-          selectedFilePath === currentDialog.path ||
-          selectedFilePath?.startsWith(`${currentDialog.path}/`)
-        ) {
-          selectFile(`${nextPath}${selectedFilePath.slice(currentDialog.path.length)}`);
-        }
         if (currentDialog.destinationPath && !expandedPaths.has(currentDialog.destinationPath))
           expandDirectory(currentDialog.destinationPath);
         showToast('Moved successfully', 'success');
@@ -181,14 +180,8 @@ export function FilesPanel({
           currentDialog.name.trim()
         );
         remapExpandedEntry(currentDialog.path, nextPath);
+        remapSelectedEntry(currentDialog.path, nextPath);
         refreshTree();
-        if (
-          selectedFilePath === currentDialog.path ||
-          selectedFilePath?.startsWith(`${currentDialog.path}/`)
-        ) {
-          const selectedNextPath = `${nextPath}${selectedFilePath.slice(currentDialog.path.length)}`;
-          selectFile(selectedNextPath);
-        }
         showToast('Renamed successfully', 'success');
       } else if (currentDialog.kind === 'wrap-in-new-folder') {
         const nextPath = await wrapProjectEntry(
@@ -197,13 +190,8 @@ export function FilesPanel({
           currentDialog.name.trim()
         );
         remapExpandedEntry(currentDialog.path, nextPath);
+        remapSelectedEntry(currentDialog.path, nextPath);
         refreshTree();
-        if (
-          selectedFilePath === currentDialog.path ||
-          selectedFilePath?.startsWith(`${currentDialog.path}/`)
-        ) {
-          selectFile(`${nextPath}${selectedFilePath.slice(currentDialog.path.length)}`);
-        }
         const parentPath = nextPath.split('/').slice(0, -1).join('/');
         if (parentPath && !expandedPaths.has(parentPath)) expandDirectory(parentPath);
         showToast('Added to new folder', 'success');
@@ -237,14 +225,22 @@ export function FilesPanel({
       destinationPath?: string,
       dragDrop = false
     ) => {
-      if (dialog || workingRef.current) return;
+      if (dialog || workingRef.current) {
+        if (dragDrop) {
+          const message = 'Finish the current file operation before moving another item.';
+          showToast(message, 'error');
+          throw new Error(message);
+        }
+        return;
+      }
       if (action === 'open') {
+        if (isEntryMovePending(node.path)) return;
         selectFile(node.path);
         onSelectFile(node.path);
         return;
       }
       if (action === 'expand' || action === 'collapse') {
-        if (expandedPaths.has(node.path) === (action === 'expand')) toggleDirectory(node.path);
+        if (expandedPaths.has(node.path) !== (action === 'expand')) toggleDirectory(node.path);
         return;
       }
       if (action === 'copy-path' || action === 'copy-relative-path') {
@@ -284,15 +280,30 @@ export function FilesPanel({
         }
         workingRef.current = true;
         directMutationRef.current = true;
-        const result = await executeEntryMutation({
-          kind: 'move-to-folder',
-          path: node.path,
-          name: '',
-          isDirectory: node.isDirectory,
-          destinationPath,
-        });
-        directMutationRef.current = false;
-        workingRef.current = false;
+        if (!beginEntryMove(node.path)) {
+          const message = isDirty
+            ? 'Save or discard the selected file’s unsaved changes before moving it.'
+            : 'Wait for the selected file to finish loading or saving before moving it.';
+          showToast(message, 'error');
+          workingRef.current = false;
+          directMutationRef.current = false;
+          if (dragDrop) throw new Error(message);
+          return;
+        }
+        let result: void | null;
+        try {
+          result = await executeEntryMutation({
+            kind: 'move-to-folder',
+            path: node.path,
+            name: '',
+            isDirectory: node.isDirectory,
+            destinationPath,
+          });
+        } finally {
+          endEntryMove(node.path);
+          directMutationRef.current = false;
+          workingRef.current = false;
+        }
         if (result === null && dragDrop) throw new Error('Could not move this project entry.');
         if (result !== null) setDialog(null);
         return;
@@ -329,6 +340,9 @@ export function FilesPanel({
       selectedFilePath,
       showToast,
       toggleDirectory,
+      beginEntryMove,
+      endEntryMove,
+      isEntryMovePending,
     ]
   );
 
@@ -371,15 +385,53 @@ export function FilesPanel({
     }
     workingRef.current = true;
     setActionError(null);
-    const result = await executeEntryMutation(dialog);
-    workingRef.current = false;
+    const reservesEntry = dialog.kind === 'rename' || dialog.kind === 'wrap-in-new-folder';
+    if (reservesEntry && !beginEntryMove(dialog.path)) {
+      workingRef.current = false;
+      setActionError(
+        isDirty
+          ? 'Save or discard the selected file’s unsaved changes before changing its location.'
+          : 'Wait for the selected file to finish loading or saving before changing its location.'
+      );
+      return;
+    }
+    let result: void | null;
+    try {
+      result = await executeEntryMutation(dialog);
+    } finally {
+      if (reservesEntry) endEntryMove(dialog.path);
+      workingRef.current = false;
+    }
     setHasMutationError(result === null);
     if (result !== null) setDialog(null);
   };
 
   useCommands(() => {
     const commands: Command[] = [];
-    if (!visible || !selectedNode) return commands;
+    if (!visible) return commands;
+    if (!selectedNode) {
+      commands.push(
+        {
+          id: 'files.newFile',
+          title: 'Create a file in the project root',
+          icon: <FileIcon size={14} />,
+          category: 'action',
+          when: 'project',
+          keywords: ['files', 'new', 'create', 'file', 'root'],
+          run: () => openRootEntryDialog('new-file'),
+        },
+        {
+          id: 'files.newFolder',
+          title: 'Create a folder in the project root',
+          icon: <FolderPlusIcon size={14} />,
+          category: 'action',
+          when: 'project',
+          keywords: ['files', 'new', 'create', 'folder', 'root'],
+          run: () => openRootEntryDialog('new-folder'),
+        }
+      );
+      return commands;
+    }
     if (!selectedNode.isDirectory) {
       commands.push({
         id: 'files.openSelected',
@@ -446,10 +498,20 @@ export function FilesPanel({
         when: 'project',
         keywords: ['files', 'new', 'create', 'folder', 'wrap', 'move'],
         run: () => runEntryAction('wrap-in-new-folder', selectedNode),
+      },
+      {
+        id: 'files.renameSelected',
+        title: 'Rename selected item…',
+        subtitle: selectedNode.path,
+        icon: <FileIcon size={14} />,
+        category: 'action',
+        when: 'project',
+        keywords: ['files', 'rename', 'name'],
+        run: () => runEntryAction('rename', selectedNode),
       }
     );
     return commands;
-  }, [selectedNode, runEntryAction, visible]);
+  }, [openRootEntryDialog, selectedNode, runEntryAction, visible]);
   const filteredTree = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
     if (!query) return tree;
@@ -596,6 +658,7 @@ export function FilesPanel({
                   selectedFilePath={selectedFilePath}
                   onToggleDirectory={toggleDirectory}
                   onSelectFile={(path) => {
+                    if (isEntryMovePending(path)) return;
                     selectFile(path);
                     onSelectFile(path);
                   }}

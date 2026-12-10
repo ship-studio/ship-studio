@@ -136,6 +136,11 @@ export class DragSortManager {
   private insideHoldTargetId: DragSortId | null = null;
   private insideHoldToken: number | null = null;
   private destroyed = false;
+  private projectionCache: {
+    token: number;
+    rects: Map<string, ReturnType<typeof rectFromElement>>;
+    hasProjectedMove: boolean;
+  } | null = null;
   private previousBodyCursor = '';
   private previousBodySelection = '';
   private suppressedClick: { key: string; expiresAt: number } | null = null;
@@ -191,6 +196,7 @@ export class DragSortManager {
       return () => undefined;
     }
     this.registrations.set(key, { ...registration });
+    this.projectionCache = null;
     return () => this.unregisterItem(registration.id);
   }
 
@@ -207,12 +213,16 @@ export class DragSortManager {
     // must not fan out to every row (and an inline node may have a fresh
     // identity on each render), while geometry/eligibility changes still wake
     // this item's focused subscription.
-    if (itemStateChanged) this.notifyItems([id]);
+    if (itemStateChanged) {
+      this.projectionCache = null;
+      this.notifyItems([id]);
+    }
   }
 
   unregisterItem(id: DragSortId): void {
     const key = idKey(id);
     if (!this.registrations.delete(key)) return;
+    this.projectionCache = null;
     this.itemListeners.delete(key);
     if (this.active && sameId(this.active.id, id)) this.cancel('item unmounted');
   }
@@ -332,10 +342,7 @@ export class DragSortManager {
       sameId(this.snapshot.targetId, id) &&
       this.snapshot.placement === 'inside'
     );
-    const hasProjectedMove = Boolean(
-      active &&
-      active.projectedOrder.some((item, index) => !sameId(item, active.sourceOrder[index] ?? null))
-    );
+    const hasProjectedMove = active ? this.hasProjectedOrderChange(active) : false;
     const carriedByActiveParent =
       active && !isDragging && this.options.isPartOfActiveMove?.(active.id, id);
     const crossGroupTransform =
@@ -443,12 +450,16 @@ export class DragSortManager {
   }
 
   private projectedRects(active: ActiveOperation): Map<string, ReturnType<typeof rectFromElement>> {
+    if (this.projectionCache?.token === active.token) return this.projectionCache.rects;
     const rects = new Map<string, ReturnType<typeof rectFromElement>>();
     const axis = this.options.axis ?? 'vertical';
     const sourceRects = active.sourceOrder
       .map((id) => active.rects.get(idKey(id)))
       .filter((rect): rect is ReturnType<typeof rectFromElement> => Boolean(rect));
-    if (sourceRects.length === 0) return rects;
+    if (sourceRects.length === 0) {
+      this.projectionCache = { token: active.token, rects, hasProjectedMove: false };
+      return rects;
+    }
     const gaps = sourceRects.slice(1).map((rect, index) => {
       const previous = sourceRects[index];
       return axis === 'horizontal' ? rect.left - previous.right : rect.top - previous.bottom;
@@ -535,7 +546,21 @@ export class DragSortManager {
             }
       );
     }
+    this.projectionCache = {
+      token: active.token,
+      rects,
+      hasProjectedMove: active.projectedOrder.some(
+        (item, index) => !sameId(item, active.sourceOrder[index] ?? null)
+      ),
+    };
     return rects;
+  }
+
+  private hasProjectedOrderChange(active: ActiveOperation): boolean {
+    this.projectedRects(active);
+    return this.projectionCache?.token === active.token
+      ? this.projectionCache.hasProjectedMove
+      : false;
   }
 
   private measureRects(
@@ -745,7 +770,10 @@ export class DragSortManager {
     this.restoreBodyStyles();
     this.removePointerListeners();
     const label = this.labelOf(active.id);
-    const announcement = this.options.announcements?.cancel?.(label) ?? `${label} move cancelled`;
+    const announcement =
+      reason === 'drop target no longer available'
+        ? `${label} move cancelled because the destination is no longer available`
+        : (this.options.announcements?.cancel?.(label) ?? `${label} move cancelled`);
     const reducedMotion = this.isReducedMotion();
     this.setSnapshot(
       {
@@ -1108,7 +1136,7 @@ export class DragSortManager {
     }
     const target = this.getItem(active.targetId);
     if (!target) {
-      this.cancel('no valid destination');
+      this.cancel('drop target no longer available');
       return;
     }
     const crossesGroup = idKey(target.group ?? 'default') !== idKey(active.fromGroup);
@@ -1673,6 +1701,7 @@ export class DragSortManager {
   }
 
   private setSnapshot(next: DragSortSnapshot, itemIds: readonly DragSortId[]): void {
+    this.projectionCache = null;
     const previousTargetId = this.snapshot.targetId;
     this.snapshot = Object.freeze(next);
     for (const listener of this.listeners) listener();

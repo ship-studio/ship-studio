@@ -5,6 +5,7 @@ import {
   ContextMenuContent,
   ContextMenuItem,
   ContextMenuSeparator,
+  ContextMenuSubmenu,
   ContextMenuTrigger,
 } from './ContextMenu';
 
@@ -106,6 +107,44 @@ describe('ContextMenu', () => {
 
     expect(onSelect).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(screen.queryByRole('menu')).not.toBeInTheDocument());
+  });
+
+  it('repositions an open submenu after its parent is clamped on resize', () => {
+    const viewport = vi.spyOn(window, 'innerWidth', 'get').mockReturnValue(1000);
+    const bounds = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        const x =
+          Number.parseFloat(this.closest<HTMLElement>('.ss-context-menu')?.style.left ?? '') || 0;
+        return { left: x, right: x + 100, top: 40, bottom: 60, width: 100, height: 20 } as DOMRect;
+      });
+    try {
+      render(
+        <ContextMenu>
+          <ContextMenuTrigger asChild>
+            <button type="button">Target</button>
+          </ContextMenuTrigger>
+          <ContextMenuContent aria-label="Actions">
+            <ContextMenuSubmenu label="Move">
+              <ContextMenuItem>Folder</ContextMenuItem>
+            </ContextMenuSubmenu>
+          </ContextMenuContent>
+        </ContextMenu>
+      );
+      fireEvent.contextMenu(screen.getByRole('button', { name: 'Target' }), { clientX: 500 });
+      fireEvent.keyDown(screen.getByRole('menuitem', { name: 'Move' }), { key: 'ArrowRight' });
+      const submenu = screen.getByRole('menuitem', { name: 'Folder' }).closest('[role="menu"]');
+      expect(submenu).toHaveStyle({ left: '592px' });
+
+      viewport.mockReturnValue(480);
+      fireEvent(window, new Event('resize'));
+
+      expect(screen.getByRole('menu', { name: 'Actions' })).toHaveStyle({ left: '372px' });
+      expect(submenu).toHaveStyle({ left: '280px' });
+    } finally {
+      viewport.mockRestore();
+      bounds.mockRestore();
+    }
   });
 
   it('supports keyboard movement, disabled items, Escape, and outside dismissal', async () => {

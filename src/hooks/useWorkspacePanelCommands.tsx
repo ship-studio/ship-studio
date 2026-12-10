@@ -16,6 +16,7 @@ interface Params {
   showPreviewLogs: boolean;
   togglePreviewLogs: () => void;
   filesPanelVisible: boolean;
+  isFocusMode: boolean;
   toggleFilesPanel: () => void;
 }
 
@@ -35,6 +36,7 @@ export function useWorkspacePanelCommands({
   showPreviewLogs,
   togglePreviewLogs,
   filesPanelVisible,
+  isFocusMode,
   toggleFilesPanel,
 }: Params): void {
   useCommands(
@@ -86,7 +88,7 @@ export function useWorkspacePanelCommands({
         title: filesPanelVisible ? 'Hide Files panel' : 'Show Files panel',
         icon: <FilesPanelIcon size={14} />,
         category: 'action',
-        when: 'project',
+        when: ({ kind }) => kind === 'project' && !isFocusMode,
         keywords: ['files', 'file browser', 'tree', 'search', 'source'],
         run: toggleFilesPanel,
       },
@@ -114,6 +116,7 @@ export function useWorkspacePanelCommands({
       showPreviewLogs,
       togglePreviewLogs,
       filesPanelVisible,
+      isFocusMode,
       toggleFilesPanel,
     ]
   );

@@ -75,6 +75,88 @@ function mockTreeTargetRects(container: HTMLElement) {
 }
 
 describe('FileTree', () => {
+  it('keeps an insertion boundary ID tied to its entry when filtered siblings change', () => {
+    const first: FileTreeNode = {
+      name: 'first.ts',
+      path: 'src/first.ts',
+      isDirectory: false,
+      size: 1,
+      children: [],
+    };
+    const second: FileTreeNode = {
+      name: 'second.ts',
+      path: 'src/second.ts',
+      isDirectory: false,
+      size: 1,
+      children: [],
+    };
+    const props = {
+      expandedPaths: new Set(['src']),
+      selectedFilePath: null,
+      onToggleDirectory: vi.fn(),
+      onSelectFile: vi.fn(),
+      onEntryAction: vi.fn(),
+      onDropEntry: vi.fn(() => Promise.resolve()),
+    };
+    const { container, rerender } = render(
+      <FileTree {...props} nodes={[{ ...directory, children: [first, second] }]} />
+    );
+    const boundaryId = container
+      .querySelector<HTMLElement>('[data-file-boundary-path="src/second.ts"]')
+      ?.getAttribute('data-drag-sort-id');
+
+    rerender(<FileTree {...props} nodes={[{ ...directory, children: [second] }]} />);
+
+    expect(
+      container
+        .querySelector<HTMLElement>('[data-file-boundary-path="src/second.ts"]')
+        ?.getAttribute('data-drag-sort-id')
+    ).toBe(boundaryId);
+  });
+
+  it('uses Enter to drop an active keyboard drag and opens files when idle', async () => {
+    const onDropEntry = vi.fn(() => Promise.resolve());
+    const source: FileTreeNode = {
+      name: 'source.ts',
+      path: 'source.ts',
+      isDirectory: false,
+      size: 1,
+      children: [],
+    };
+    const destination: FileTreeNode = {
+      name: 'destination',
+      path: 'destination',
+      isDirectory: true,
+      size: 0,
+      children: [],
+    };
+    const onSelectFile = vi.fn();
+    render(
+      <FileTree
+        nodes={[source, destination]}
+        expandedPaths={new Set()}
+        selectedFilePath={null}
+        onToggleDirectory={vi.fn()}
+        onSelectFile={onSelectFile}
+        onEntryAction={vi.fn()}
+        onDropEntry={onDropEntry}
+      />
+    );
+    const sourceRow = screen.getByRole('treeitem', { name: 'source.ts' });
+    fireEvent.keyDown(sourceRow, { key: ' ' });
+    fireEvent.keyDown(sourceRow, { key: 'ArrowDown' });
+    expect(
+      screen
+        .getByRole('treeitem', { name: 'destination' })
+        .querySelector('[data-files-drop-placement]')
+    ).toHaveAttribute('data-files-drop-placement', 'inside');
+    fireEvent.keyDown(sourceRow, { key: 'Enter' });
+
+    await waitFor(() => expect(onDropEntry).toHaveBeenCalledWith(source, 'destination'));
+    fireEvent.keyDown(sourceRow, { key: 'Enter' });
+    expect(onSelectFile).toHaveBeenCalledWith('source.ts');
+  });
+
   it('shows the open folder icon for expanded directories', () => {
     const { rerender } = render(
       <FileTree
@@ -386,9 +468,9 @@ describe('FileTree', () => {
 
     const sourceRow = container.querySelector<HTMLElement>('[data-drag-sort-id="source.ts"]')!;
     const secondRow = container.querySelector<HTMLElement>('[data-drag-sort-id="src/second.ts"]')!;
-    const boundary = container.querySelector<HTMLElement>(
-      '.file-tree-insertion-anchor[data-drag-sort-id="-4"]'
-    )!;
+    const boundary = Array.from(
+      container.querySelectorAll<HTMLElement>('.file-tree-insertion-anchor')
+    ).find((item) => item.getAttribute('data-file-boundary-path') === 'src/second.ts')!;
     const target = boundary.querySelector<HTMLElement>('[data-drag-sort-target-element]')!;
     vi.spyOn(target, 'getBoundingClientRect').mockReturnValue({
       left: 0,
@@ -507,10 +589,12 @@ describe('FileTree', () => {
     const indicators = () => container.querySelectorAll<HTMLElement>('[data-files-drop-placement]');
     const expectOneIndicator = (id: string) => {
       expect(indicators()).toHaveLength(1);
-      expect(indicators()[0].closest('[data-drag-sort-id]')).toHaveAttribute(
-        'data-drag-sort-id',
-        id
-      );
+      const target = indicators()[0].closest('[data-drag-sort-item]');
+      if (id.startsWith('boundary:')) {
+        expect(target).toHaveAttribute('data-file-boundary-path', id.slice('boundary:'.length));
+      } else {
+        expect(target).toHaveAttribute('data-drag-sort-id', id);
+      }
     };
 
     fireEvent(sourceRow, pointer('pointerdown', 20, 100));
@@ -526,7 +610,7 @@ describe('FileTree', () => {
     expect(indicators()).toHaveLength(0);
 
     fireEvent(window, pointer('pointermove', 20, 151));
-    expectOneIndicator('-5');
+    expectOneIndicator('boundary:destination');
 
     fireEvent(window, pointer('pointermove', 20, 192));
     expectOneIndicator('destination');
