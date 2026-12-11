@@ -40,6 +40,21 @@ describe('useWorkspaceVariablesPanel', () => {
     expect(result.current.open).toBe(false);
   });
 
+  it('keeps the project retained when switching from Preview to Code with Variables open', () => {
+    const { result, onRetentionPathChange, rerender } = setup({
+      workspaceTab: 'preview',
+      needsInstall: false,
+    });
+    act(() => result.current.toggle());
+    expect(result.current.open).toBe(true);
+    expect(onRetentionPathChange).toHaveBeenLastCalledWith('/project');
+
+    rerender({ workspaceTab: 'code', needsInstall: false });
+
+    expect(result.current.open).toBe(true);
+    expect(onRetentionPathChange).toHaveBeenLastCalledWith('/project');
+  });
+
   it('shows Preview when the install prerequisite is already known or appears while open', () => {
     const alreadyRequired = setup({ workspaceTab: 'code', needsInstall: true });
     act(() => alreadyRequired.result.current.toggle());

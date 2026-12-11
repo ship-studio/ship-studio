@@ -51,9 +51,9 @@ export function useWorkspaceVariablesPanel({
     visible;
 
   useEffect(() => {
-    onRetentionPathChange?.(open && workspaceTab === 'code' ? projectPath : null);
+    onRetentionPathChange?.(open ? projectPath : null);
     return () => onRetentionPathChange?.(null);
-  }, [onRetentionPathChange, open, projectPath, workspaceTab]);
+  }, [onRetentionPathChange, open, projectPath]);
 
   // The Preview owns the install prompt. If its prerequisite becomes known
   // while Variables is open over Code, switch the center surface to Preview.
@@ -64,7 +64,7 @@ export function useWorkspaceVariablesPanel({
   const toggle = useCallback(() => {
     const shouldOpen = !open;
     setVisible(shouldOpen);
-    onRetentionPathChange?.(shouldOpen && workspaceTab === 'code' ? projectPath : null);
+    onRetentionPathChange?.(shouldOpen ? projectPath : null);
     if (!shouldOpen) return;
     setIsPreviewHidden(false);
     if (workspaceTab !== 'code') {

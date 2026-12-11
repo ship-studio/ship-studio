@@ -147,6 +147,37 @@ describe('ContextMenu', () => {
     }
   });
 
+  it('keeps a keyboard-focused submenu open after the pointer leaves it', () => {
+    vi.useFakeTimers();
+    try {
+      render(
+        <ContextMenu>
+          <ContextMenuTrigger asChild>
+            <button type="button">Target</button>
+          </ContextMenuTrigger>
+          <ContextMenuContent>
+            <ContextMenuSubmenu label="Move">
+              <ContextMenuItem>Folder</ContextMenuItem>
+            </ContextMenuSubmenu>
+          </ContextMenuContent>
+        </ContextMenu>
+      );
+
+      fireEvent.contextMenu(screen.getByRole('button', { name: 'Target' }));
+      fireEvent.keyDown(screen.getByRole('menuitem', { name: 'Move' }), { key: 'ArrowRight' });
+      const folder = screen.getByRole('menuitem', { name: 'Folder' });
+      const submenu = folder.closest('[role="menu"]');
+      expect(folder).toHaveFocus();
+
+      fireEvent.mouseLeave(submenu!);
+      vi.advanceTimersByTime(180);
+
+      expect(screen.getByRole('menuitem', { name: 'Folder' })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('supports keyboard movement, disabled items, Escape, and outside dismissal', async () => {
     renderMenu();
     const target = screen.getByRole('button', { name: 'Target' });

@@ -339,6 +339,12 @@ export function ContextMenuSubmenu({
       closeTimerRef.current = null;
     }
   };
+  const scheduleClose = () => {
+    clearCloseTimer();
+    closeTimerRef.current = setTimeout(() => {
+      if (!menuRef.current?.contains(document.activeElement)) closeSubmenu();
+    }, 180);
+  };
   const closeSubmenu = (returnFocus = false) => {
     clearCloseTimer();
     setIsOpen(false);
@@ -427,10 +433,7 @@ export function ContextMenuSubmenu({
         tabIndex={-1}
         className="ss-context-menu__item ss-context-menu__submenu-trigger"
         onMouseEnter={() => openSubmenu()}
-        onMouseLeave={() => {
-          clearCloseTimer();
-          closeTimerRef.current = setTimeout(() => closeSubmenu(), 180);
-        }}
+        onMouseLeave={scheduleClose}
         onClick={() => (isOpen ? focusFirstItem() : openSubmenu(true))}
         onKeyDown={(event) => {
           if (event.key === 'ArrowRight') {
@@ -456,10 +459,7 @@ export function ContextMenuSubmenu({
             role="menu"
             aria-label={ariaLabel}
             onMouseEnter={clearCloseTimer}
-            onMouseLeave={() => {
-              clearCloseTimer();
-              closeTimerRef.current = setTimeout(() => closeSubmenu(), 180);
-            }}
+            onMouseLeave={scheduleClose}
             onKeyDown={handleKeyDown}
           >
             {children}

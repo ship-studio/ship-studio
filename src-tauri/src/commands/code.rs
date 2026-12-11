@@ -291,14 +291,14 @@ fn safe_entry_path(path: &str, allow_root: bool) -> Result<PathBuf, CommandError
     }
     if path.is_empty()
         || candidate.is_absolute()
-        || candidate
-            .components()
-            .any(|c| !matches!(c, Component::Normal(_)))
+        || candidate.components().any(|c| {
+            !matches!(c, Component::Normal(_))
+        })
         || path.contains('\0')
         || (cfg!(windows)
-            && candidate.components().any(
-                |c| matches!(c, Component::Normal(name) if name.to_string_lossy().contains(':')),
-            ))
+            && candidate.components().any(|c| {
+                matches!(c, Component::Normal(name) if name.to_string_lossy().contains(':') || windows_trims_component(name))
+            }))
     {
         return Err(CommandError::expected("Invalid project entry path"));
     }
@@ -322,12 +322,18 @@ fn safe_entry_name(name: &str) -> Result<&str, CommandError> {
         || name.contains('\\')
         || name.contains('\0')
         || (cfg!(windows) && name.contains(':'))
+        || (cfg!(windows) && windows_trims_component(std::ffi::OsStr::new(name)))
         || path.components().count() != 1
         || protected_component(std::ffi::OsStr::new(name))
     {
         return Err(CommandError::expected("Invalid project entry name"));
     }
     Ok(name)
+}
+
+fn windows_trims_component(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    name.ends_with('.') || name.ends_with(' ')
 }
 
 fn protected_component(name: &std::ffi::OsStr) -> bool {
@@ -751,6 +757,10 @@ mod tests {
             assert!(safe_entry_path("folder/file:stream", false).is_err());
             assert!(safe_entry_name("C:drive").is_err());
             assert!(safe_entry_name("folder:stream").is_err());
+            assert!(safe_entry_name("report.txt.").is_err());
+            assert!(safe_entry_name("folder ").is_err());
+            assert!(safe_entry_name(".git.").is_err());
+            assert!(safe_entry_path(".git./config", false).is_err());
         }
         #[cfg(not(windows))]
         {
@@ -771,6 +781,14 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&source).unwrap(), "source");
             assert!(std::fs::symlink_metadata(&destination).is_ok());
         }
+    }
+
+    #[test]
+    fn windows_component_names_that_trim_are_detected() {
+        assert!(windows_trims_component(std::ffi::OsStr::new("report.txt.")));
+        assert!(windows_trims_component(std::ffi::OsStr::new("folder ")));
+        assert!(windows_trims_component(std::ffi::OsStr::new(".git.")));
+        assert!(!windows_trims_component(std::ffi::OsStr::new("report.txt")));
     }
 
     #[test]
