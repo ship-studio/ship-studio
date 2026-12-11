@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import {
   ContextMenu,
@@ -147,7 +147,7 @@ describe('ContextMenu', () => {
     }
   });
 
-  it('keeps a keyboard-focused submenu open after the pointer leaves it', () => {
+  it('keeps a keyboard-focused submenu open after the pointer leaves it', async () => {
     vi.useFakeTimers();
     try {
       render(
@@ -170,7 +170,7 @@ describe('ContextMenu', () => {
       expect(folder).toHaveFocus();
 
       fireEvent.mouseLeave(submenu!);
-      vi.advanceTimersByTime(180);
+      await act(() => vi.advanceTimersByTimeAsync(180));
 
       expect(screen.getByRole('menuitem', { name: 'Folder' })).toBeInTheDocument();
     } finally {
