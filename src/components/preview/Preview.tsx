@@ -202,6 +202,8 @@ interface PreviewProps {
   serverInstanceId?: number | null;
   /** Detected project type; gates the visual editor to Next.js for v1. */
   projectType?: ProjectType;
+  /** The Preview center is active; background panel content must not handle shortcuts. */
+  canvasActive?: boolean;
   /** Callback to send prompt to Claude terminal */
   onSendToClaude?: (prompt: string) => void;
   /** Plugin components rendered in the preview toolbar */
@@ -331,6 +333,7 @@ export const Preview = forwardRef<PreviewHandle, PreviewProps>(function Preview(
     serverAlreadyRunning = false,
     serverInstanceId = null,
     projectType,
+    canvasActive = true,
     onSendToClaude,
     previewPlugins,
     showLogs = false,
@@ -520,14 +523,19 @@ export const Preview = forwardRef<PreviewHandle, PreviewProps>(function Preview(
   // that chrome ends belongs to `WorkspaceDock`, which is what is positioned
   // against it.
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [lastCanvasActive, setLastCanvasActive] = useState(canvasActive);
+  if (lastCanvasActive !== canvasActive) {
+    setLastCanvasActive(canvasActive);
+    if (!canvasActive) setIsFullscreen(false);
+  }
   useEffect(() => {
-    if (!isFullscreen) return;
+    if (!isFullscreen || !canvasActive) return;
     const handler = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setIsFullscreen(false);
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [isFullscreen]);
+  }, [canvasActive, isFullscreen]);
 
   // Fullscreen is the *rail's* now. It used to be this container going
   // position:fixed, which worked while the docked panels were inside it; they
@@ -827,6 +835,7 @@ export const Preview = forwardRef<PreviewHandle, PreviewProps>(function Preview(
     iframeRef: editorFrameRef,
     projectPath,
     enabled: activeEditMode,
+    shortcutsEnabled: canvasActive,
     onToast,
   });
   // Clicking a frame the user isn't working in yet activates it — and, if they
@@ -902,7 +911,7 @@ export const Preview = forwardRef<PreviewHandle, PreviewProps>(function Preview(
   );
   useCommands(
     () =>
-      cssEditorEnabled
+      cssEditorEnabled && canvasActive
         ? [
             {
               id: 'edit.css',
@@ -931,32 +940,35 @@ export const Preview = forwardRef<PreviewHandle, PreviewProps>(function Preview(
             },
           ]
         : [],
-    [cssEditorEnabled, cssEditorOn, cssToggleEditMode, openCssEditor, onToast]
+    [canvasActive, cssEditorEnabled, cssEditorOn, cssToggleEditMode, openCssEditor, onToast]
   );
 
   // ── Cmd+K commands for the breakpoint canvas. Always available on a project:
   // the canvas is a view of the preview, not an editor feature.
   useCommands(
-    () => [
-      {
-        id: 'preview.breakpointCanvas',
-        title: canvasMode ? 'Focus a single breakpoint' : 'Show every breakpoint',
-        category: 'action' as const,
-        when: 'project' as const,
-        keywords: [
-          'breakpoint',
-          'canvas',
-          'responsive',
-          'side by side',
-          'devices',
-          'mobile',
-          'tablet',
-          'desktop',
-        ],
-        run: toggleCanvasMode,
-      },
-    ],
-    [canvasMode, toggleCanvasMode]
+    () =>
+      canvasActive
+        ? [
+            {
+              id: 'preview.breakpointCanvas',
+              title: canvasMode ? 'Focus a single breakpoint' : 'Show every breakpoint',
+              category: 'action' as const,
+              when: 'project' as const,
+              keywords: [
+                'breakpoint',
+                'canvas',
+                'responsive',
+                'side by side',
+                'devices',
+                'mobile',
+                'tablet',
+                'desktop',
+              ],
+              run: toggleCanvasMode,
+            },
+          ]
+        : [],
+    [canvasActive, canvasMode, toggleCanvasMode]
   );
 
   // ── Cmd+K commands for structural editing. Registered only while an edit mode
@@ -972,7 +984,7 @@ export const Preview = forwardRef<PreviewHandle, PreviewProps>(function Preview(
   }, [structureSelection, onToast]);
   useCommands(
     () =>
-      activeEditMode
+      activeEditMode && canvasActive
         ? [
             {
               id: 'edit.insertElement',
@@ -1065,6 +1077,7 @@ export const Preview = forwardRef<PreviewHandle, PreviewProps>(function Preview(
         : [],
     [
       activeEditMode,
+      canvasActive,
       structureSelection,
       structure.duplicate,
       structure.remove,
@@ -1081,25 +1094,28 @@ export const Preview = forwardRef<PreviewHandle, PreviewProps>(function Preview(
   // a bump signal so the popover state can stay local to the control.
   const [sizePopoverSignal, setSizePopoverSignal] = useState(0);
   useCommands(
-    () => [
-      {
-        id: 'preview.setSize',
-        title: 'Set exact preview size…',
-        category: 'action' as const,
-        when: 'project' as const,
-        keywords: [
-          'viewport',
-          'width',
-          'height',
-          'breakpoint',
-          'resize',
-          'dimensions',
-          'responsive',
-        ],
-        run: () => setSizePopoverSignal((s) => s + 1),
-      },
-    ],
-    []
+    () =>
+      canvasActive
+        ? [
+            {
+              id: 'preview.setSize',
+              title: 'Set exact preview size…',
+              category: 'action' as const,
+              when: 'project' as const,
+              keywords: [
+                'viewport',
+                'width',
+                'height',
+                'breakpoint',
+                'resize',
+                'dimensions',
+                'responsive',
+              ],
+              run: () => setSizePopoverSignal((s) => s + 1),
+            },
+          ]
+        : [],
+    [canvasActive]
   );
 
   // Element tree (navigator) — available throughout Preview mode. Structural
@@ -1109,17 +1125,22 @@ export const Preview = forwardRef<PreviewHandle, PreviewProps>(function Preview(
   const variablesPanelDocked = variablesPanelVisible && variablesPanelPinned;
   const [elementBreadcrumbEnabled, setElementBreadcrumbEnabled] = useElementBreadcrumbVisibility();
   useCommands(
-    () => [
-      {
-        id: 'preview.toggleElementBreadcrumb',
-        title: elementBreadcrumbEnabled ? 'Hide element breadcrumb' : 'Show element breadcrumb',
-        category: 'action' as const,
-        when: 'project' as const,
-        keywords: ['breadcrumb', 'element', 'path', 'navigation', 'appearance'],
-        run: () => setElementBreadcrumbEnabled(!elementBreadcrumbEnabled),
-      },
-    ],
-    [elementBreadcrumbEnabled, setElementBreadcrumbEnabled]
+    () =>
+      canvasActive
+        ? [
+            {
+              id: 'preview.toggleElementBreadcrumb',
+              title: elementBreadcrumbEnabled
+                ? 'Hide element breadcrumb'
+                : 'Show element breadcrumb',
+              category: 'action' as const,
+              when: 'project' as const,
+              keywords: ['breadcrumb', 'element', 'path', 'navigation', 'appearance'],
+              run: () => setElementBreadcrumbEnabled(!elementBreadcrumbEnabled),
+            },
+          ]
+        : [],
+    [canvasActive, elementBreadcrumbEnabled, setElementBreadcrumbEnabled]
   );
   // The Elements panel's Code (markup-edit) view needs a wider column than the
   // navigator; the tree panel reports its view so we can widen the grid track.

@@ -1,4 +1,4 @@
-import { VariablesIcon } from '@/components/icons';
+import { FilesPanelIcon, VariablesIcon } from '@/components/icons';
 import { useCommands } from '../commands/useCommands';
 
 interface Params {
@@ -15,6 +15,9 @@ interface Params {
   toggleVariablesPanel: () => void;
   showPreviewLogs: boolean;
   togglePreviewLogs: () => void;
+  filesPanelVisible: boolean;
+  isFocusMode: boolean;
+  toggleFilesPanel: () => void;
 }
 
 /** Registers the workspace panel actions exposed by the Cmd+K palette. */
@@ -32,6 +35,9 @@ export function useWorkspacePanelCommands({
   toggleVariablesPanel,
   showPreviewLogs,
   togglePreviewLogs,
+  filesPanelVisible,
+  isFocusMode,
+  toggleFilesPanel,
 }: Params): void {
   useCommands(
     () => [
@@ -78,6 +84,15 @@ export function useWorkspacePanelCommands({
         run: toggleVariablesPanel,
       },
       {
+        id: 'workspace.toggleFilesPanel',
+        title: filesPanelVisible ? 'Hide Files panel' : 'Show Files panel',
+        icon: <FilesPanelIcon size={14} />,
+        category: 'action',
+        when: ({ kind }) => kind === 'project' && !isFocusMode,
+        keywords: ['files', 'file browser', 'tree', 'search', 'source'],
+        run: toggleFilesPanel,
+      },
+      {
         id: 'workspace.toggleInspector',
         title: showPreviewLogs ? 'Hide Inspector' : 'Show Inspector',
         category: 'action',
@@ -100,6 +115,9 @@ export function useWorkspacePanelCommands({
       toggleVariablesPanel,
       showPreviewLogs,
       togglePreviewLogs,
+      filesPanelVisible,
+      isFocusMode,
+      toggleFilesPanel,
     ]
   );
 }

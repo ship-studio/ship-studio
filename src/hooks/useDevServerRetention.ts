@@ -8,6 +8,8 @@ interface Params {
   workspaceTab: string;
   isPreviewHidden: boolean;
   currentProjectPath: string | null;
+  /** Project whose Variables panel is open over Code and still needs the server. */
+  retainedProjectPath?: string | null;
   serverLifecycleVersion: number;
   stopAllServersExcept: (projectPathToKeep: string | null) => Promise<void>;
   startCurrentDevServer: () => Promise<void>;
@@ -34,6 +36,7 @@ export function useDevServerRetention({
   workspaceTab,
   isPreviewHidden,
   currentProjectPath,
+  retainedProjectPath = null,
   serverLifecycleVersion,
   stopAllServersExcept,
   startCurrentDevServer,
@@ -42,11 +45,19 @@ export function useDevServerRetention({
     view === 'workspace' && workspaceTab === 'preview' && !isPreviewHidden
       ? currentProjectPath
       : null;
+  const serverRetentionPath =
+    visiblePreviewPath ??
+    (view === 'workspace' &&
+    workspaceTab === 'code' &&
+    !isPreviewHidden &&
+    retainedProjectPath === currentProjectPath
+      ? retainedProjectPath
+      : null);
 
   useEffect(() => {
     if (keepDevServersRunning === null || keepDevServersRunning) return;
-    void stopAllServersExcept(visiblePreviewPath);
-  }, [keepDevServersRunning, serverLifecycleVersion, stopAllServersExcept, visiblePreviewPath]);
+    void stopAllServersExcept(serverRetentionPath);
+  }, [keepDevServersRunning, serverLifecycleVersion, stopAllServersExcept, serverRetentionPath]);
 
   // handleStartDevServer is a fresh closure every render; read the latest one
   // without making it a dependency of the transition effect.

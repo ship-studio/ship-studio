@@ -159,6 +159,58 @@ describe('useFileTree — saveFile', () => {
     expect(ret).toBe('saved');
   });
 
+  it('shares one in-flight save across repeated save requests', async () => {
+    let finishSave!: () => void;
+    (saveProjectFile as Fn).mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finishSave = resolve;
+      })
+    );
+    const { result } = await setup(true);
+    await open(result, 'a.ts', file({ content: 'abc' }));
+    act(() => result.current.updateDraft('abcX'));
+
+    let first!: Promise<Awaited<ReturnType<typeof result.current.saveFile>>>;
+    let second!: Promise<Awaited<ReturnType<typeof result.current.saveFile>>>;
+    act(() => {
+      first = result.current.saveFile();
+      second = result.current.saveFile();
+    });
+    expect(saveProjectFile).toHaveBeenCalledTimes(1);
+    expect(second).toBe(first);
+    await act(async () => {
+      finishSave();
+      await first;
+    });
+  });
+
+  it('blocks saves during a move and remaps the current selection without discarding its draft', async () => {
+    const { result } = await setup(true);
+    await open(result, 'src/a.ts', file({ content: 'abc' }));
+    expect(result.current.beginEntryMove('src')).toBe(true);
+    await open(result, 'src/b.ts', file({ content: 'new file' }));
+    expect(result.current.selectedFilePath).toBe('src/a.ts');
+    act(() => result.current.updateDraft('abcX'));
+    expect(await result.current.saveFile()).toEqual({
+      error: 'Wait for the file operation to finish before saving.',
+    });
+    act(() => result.current.remapSelectedEntry('src', 'archive'));
+    expect(result.current.selectedFilePath).toBe('archive/a.ts');
+    expect(result.current.draft).toBe('abcX');
+    expect(result.current.isDirty).toBe(true);
+    act(() => result.current.endEntryMove('src'));
+  });
+
+  it('does not let an async move replace a newer unrelated selection', async () => {
+    const { result } = await setup(true);
+    await open(result, 'src/a.ts', file({ content: 'abc' }));
+    expect(result.current.beginEntryMove('src')).toBe(true);
+    await open(result, 'other.ts', file({ content: 'other' }));
+    act(() => result.current.remapSelectedEntry('src', 'archive'));
+    expect(result.current.selectedFilePath).toBe('other.ts');
+    act(() => result.current.endEntryMove('src'));
+  });
+
   it('no-ops on a clean buffer (the ⌘S-on-unchanged guard)', async () => {
     const { result } = await setup(true);
     await open(result, 'a.ts', file({ content: 'abc' }));

@@ -142,7 +142,7 @@ describe('the menu', () => {
 
   it('says where every panel currently is', async () => {
     await openMenu({
-      order: ['agent', PREVIEW, 'editor', 'team', 'navigator', 'variables'],
+      order: ['agent', PREVIEW, 'editor', 'team', 'navigator', 'variables', 'files'],
       floating: ['team'],
       widths: {},
     });
@@ -167,7 +167,7 @@ describe('the menu', () => {
 
   it('uses Preview as the single left/right structural boundary', async () => {
     await openMenu({
-      order: ['agent', 'navigator', PREVIEW, 'editor', 'team', 'variables'],
+      order: ['agent', 'navigator', PREVIEW, 'editor', 'team', 'variables', 'files'],
       floating: [],
       widths: {},
     });
@@ -184,7 +184,7 @@ describe('the menu', () => {
 
   it('moves a panel across the preview a step at a time', async () => {
     const user = await openMenu({
-      order: ['agent', PREVIEW, 'editor', 'team', 'navigator', 'variables'],
+      order: ['agent', PREVIEW, 'editor', 'team', 'navigator', 'variables', 'files'],
       floating: [],
       widths: {},
     });
@@ -198,19 +198,17 @@ describe('the menu', () => {
 
   it('will not move a panel off either end', async () => {
     await openMenu({
-      order: ['agent', PREVIEW, 'editor', 'team', 'navigator', 'variables'],
+      order: ['agent', PREVIEW, 'editor', 'team', 'navigator', 'variables', 'files'],
       floating: [],
       widths: {},
     });
     expect(within(row('Agent')).getByRole('button', { name: 'Move Agent left' })).toBeDisabled();
-    expect(
-      within(row('Variables')).getByRole('button', { name: 'Move Variables right' })
-    ).toBeDisabled();
+    expect(within(row('Files')).getByRole('button', { name: 'Move Files right' })).toBeDisabled();
   });
 
   it('floats and re-docks a panel, and the pin says which it is', async () => {
     const user = await openMenu({
-      order: ['agent', 'navigator', PREVIEW, 'editor', 'team', 'variables'],
+      order: ['agent', 'navigator', PREVIEW, 'editor', 'team', 'variables', 'files'],
       floating: [],
       widths: {},
     });
@@ -250,14 +248,15 @@ describe('the menu', () => {
       mockMenuRects();
       const handle = within(row('Agent')).getByRole('button', { name: 'Move Agent panel' });
       fireEvent(handle, pointer('pointerdown', 10, 40));
-      fireEvent(window, pointer('pointermove', 10, 140));
-      fireEvent(window, pointer('pointerup', 10, 140));
+      fireEvent(window, pointer('pointermove', 10, 170));
+      fireEvent(window, pointer('pointerup', 10, 170));
       await act(() => vi.advanceTimersByTime(250));
 
       expect(readOrder(readProjectLayout(PROJECT))).toEqual([
         'team',
         'variables',
         'navigator',
+        'files',
         PREVIEW,
         'agent',
         'editor',
@@ -350,7 +349,7 @@ describe('the default', () => {
 
   it('resets a project back to following the default', async () => {
     const user = await openMenu({
-      order: [PREVIEW, 'agent', 'navigator', 'variables', 'editor', 'team'],
+      order: [PREVIEW, 'agent', 'navigator', 'variables', 'editor', 'team', 'files'],
       floating: [],
       widths: {},
     });
@@ -376,6 +375,7 @@ describe('the spatial implementation switch', () => {
         },
         { kind: 'preview' },
         { kind: 'panels', panels: [{ panel: 'editor', weight: 1 }] },
+        { kind: 'panels', panels: [{ panel: 'files', weight: 1 }] },
       ],
       floating: [],
     };
@@ -395,6 +395,7 @@ describe('the spatial implementation switch', () => {
         },
         { kind: 'preview' },
         { kind: 'panels', panels: [{ panel: 'editor', weight: 1 }] },
+        { kind: 'panels', panels: [{ panel: 'files', weight: 1 }] },
       ],
       floating: ['agent'],
     };
@@ -410,6 +411,7 @@ describe('the spatial implementation switch', () => {
         { kind: 'panels', panels: [{ panel: 'editor', weight: 1 }] },
         { kind: 'panels', panels: [{ panel: 'variables', weight: 1 }] },
         { kind: 'panels', panels: [{ panel: 'team', weight: 1 }] },
+        { kind: 'panels', panels: [{ panel: 'files', weight: 1 }] },
       ],
       floating: [],
     };
@@ -437,8 +439,9 @@ describe('the spatial implementation switch', () => {
         { kind: 'panels', panels: [{ panel: 'navigator', weight: 1 }] },
         { kind: 'preview' },
         { kind: 'panels', panels: [{ panel: 'editor', weight: 1 }] },
+        { kind: 'panels', panels: [{ panel: 'files', weight: 1 }] },
       ],
-      floating: ['agent', 'team', 'variables'],
+      floating: ['agent', 'team', 'variables', 'files'],
     });
 
     const canvas = screen.getByRole('group', { name: 'Workspace columns' });
@@ -528,6 +531,7 @@ describe('the spatial implementation switch', () => {
         'editor',
         'variables',
         'team',
+        'files',
       ]);
     } finally {
       vi.useRealTimers();
@@ -565,6 +569,7 @@ describe('the spatial implementation switch', () => {
         'agent',
         'variables',
         'team',
+        'files',
       ]);
       const movedColumn = readProjectLayout(PROJECT).columns.find(
         (column) =>
@@ -611,6 +616,7 @@ describe('the spatial implementation switch', () => {
         'agent',
         'variables',
         'team',
+        'files',
       ]);
     } finally {
       vi.useRealTimers();
@@ -651,6 +657,7 @@ describe('the spatial implementation switch', () => {
         'editor',
         'variables',
         'team',
+        'files',
       ]);
     } finally {
       vi.useRealTimers();
@@ -711,6 +718,7 @@ describe('the spatial implementation switch', () => {
         PREVIEW,
         'variables',
         'team',
+        'files',
       ]);
     } finally {
       vi.useRealTimers();
@@ -865,6 +873,7 @@ describe('the spatial implementation switch', () => {
         'editor',
         'variables',
         'team',
+        'files',
         'agent',
       ]);
     } finally {
@@ -903,6 +912,7 @@ describe('the spatial implementation switch', () => {
         'editor',
         'variables',
         'team',
+        'files',
       ]);
       expect(
         saved.columns.some(
@@ -1167,6 +1177,8 @@ describe('the spatial implementation switch', () => {
       'workspace-layout-side-right',
       'workspace-layout-column-editor',
       'workspace-layout-panel-editor',
+      'workspace-layout-column-files',
+      'workspace-layout-panel-files',
       'workspace-layout-panel-agent',
     ]);
   });

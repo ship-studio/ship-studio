@@ -17,7 +17,7 @@ import type { LoadedPlugin } from '../../hooks/usePlugins';
 import type { Project } from '../../lib/project';
 import type { ProjectType } from '../../lib/static-server';
 import { BranchPRTabContainer, type BranchPRTabContainerProps } from './BranchPRTabContainer';
-import { CodeTab } from '../code/CodeTab';
+import { CodeWorkspaceSurfaces } from '../code/CodeWorkspaceSurfaces';
 import type { HealthTabPanelRef } from '../code/HealthTabPanel';
 import { PluginSlot } from '../plugins/PluginSlot';
 import { Preview, type InspectTab, type PreviewHandle } from '../preview/Preview';
@@ -66,7 +66,10 @@ export interface WorkspacePreviewPaneProps {
   handleRestartDevServer: () => Promise<void>;
   onRunInstall: () => void;
   openInCode: (file: string, line: number) => void;
-  codeTarget: { file: string; line: number; requestId: number } | null;
+  codeTarget: { projectPath: string; file: string; line: number; requestId: number } | null;
+  filesPanelVisible: boolean;
+  closeFilesPanel: () => void;
+  onFileSelected: (path: string) => void;
   canUndo: boolean;
   canRedo: boolean;
   undoTitle: string;
@@ -143,6 +146,9 @@ export function WorkspacePreviewPane(props: WorkspacePreviewPaneProps) {
     onRunInstall,
     openInCode,
     codeTarget,
+    filesPanelVisible,
+    closeFilesPanel,
+    onFileSelected,
     canUndo,
     canRedo,
     undoTitle,
@@ -181,9 +187,21 @@ export function WorkspacePreviewPane(props: WorkspacePreviewPaneProps) {
   } = branchTabs;
   const previewSlotPlugins = getSlotPlugins('preview');
   const previewSurfaceVisible = isWebProject || !projectTypeResolved;
+  const previewCenterActive = workspaceTab === 'preview';
+  const showWebPreview =
+    (workspaceTab === 'preview' || workspaceTab === 'code') && previewSurfaceVisible;
 
   return (
     <div className="preview-pane">
+      <CodeWorkspaceSurfaces
+        projectPath={currentProject.path}
+        filesPanelVisible={filesPanelVisible}
+        onCloseFilesPanel={closeFilesPanel}
+        onFileSelected={onFileSelected}
+        workspaceTab={workspaceTab}
+        onSendToAgent={sendToClaude}
+        revealTarget={codeTarget?.projectPath === currentProject.path ? codeTarget : null}
+      />
       {/* The .preview-tabs-bar that used to live here was
     lifted up to the workspace-main level so it spans
     the full workspace width. Tab switching behavior
@@ -191,82 +209,90 @@ export function WorkspacePreviewPane(props: WorkspacePreviewPaneProps) {
     based on `workspaceTab`. */}
 
       {/* Tab content */}
-      {workspaceTab === 'preview' && previewSurfaceVisible && isWebProject && shopify.showGate && (
-        <ShopifySetup
-          key={currentProject.path}
-          projectPath={currentProject.path}
-          onSendToAgent={sendToClaude}
-          onReady={shopify.markReady}
-          onConnected={shopify.connect}
-        />
-      )}
-      {workspaceTab === 'preview' && previewSurfaceVisible && !shopify.showGate && (
-        <div style={{ flex: 1, display: 'flex' }}>
-          <Preview
-            key={`${currentProject.path}-${devServerPort}`}
-            ref={previewRef}
-            commentBranch={currentBranch}
-            commentAgents={props.commentAgents}
-            activeCommentAgentId={props.activeCommentAgentId}
-            commentsOpen={props.commentsOpen}
-            port={devServerPort}
-            projectPath={currentProject.path}
-            isStaticProject={projectType === 'statichtml'}
-            previewConnectionEnabled={previewConnectionEnabled}
-            serverAlreadyRunning={serverAlreadyRunning}
-            serverInstanceId={serverInstanceId}
-            projectType={projectType}
-            onServerReady={handlePreviewReady}
-            onPageChange={setCurrentPreviewPage}
-            isCropMode={isCropMode}
-            onCropStart={handleCropStart}
-            onCropComplete={handleCropComplete}
-            onCropCancel={handleCropCancel}
-            isBranchSwitching={isBranchSwitching}
-            isDevServerRestarting={isRestartingDevServer}
-            onSendToClaude={sendToClaude}
-            showLogs={showPreviewLogs}
-            onToggleLogs={togglePreviewLogs}
-            devServerOutput={devServerOutput}
-            devServerOutputVersion={devServerOutputVersion}
-            onDevServerInput={onDevServerInput}
-            onDevServerResize={onDevServerResize}
-            inspectTab={inspectTab}
-            onInspectTabChange={setInspectTab}
-            healthPanelRef={healthPanelRef}
-            onHealthOutput={handleHealthOutput}
-            needsInstall={needsInstall}
-            devServerUnexpectedExit={devServerUnexpectedExit}
-            onRestartDevServer={() => void handleRestartDevServer()}
-            onRunInstall={onRunInstall}
-            onOpenInCode={openInCode}
-            canUndo={canUndo}
-            canRedo={canRedo}
-            undoTitle={undoTitle}
-            redoTitle={redoTitle}
-            onUndo={() => void undoSnapshot()}
-            onRedo={() => void redoSnapshot()}
-            elementTreeVisible={elementTreeVisible}
-            elementTreePinned={elementTreePinned}
-            onToggleElementTreePin={toggleElementTreePinned}
-            onCloseElementTree={closeElementTree}
-            onElementTreeAvailabilityChange={setElementTreePreviewAvailable}
-            variablesPanelVisible={variablesPanelVisible}
-            variablesPanelPinned={variablesPanelPinned}
-            onToggleVariablesPanelPin={toggleVariablesPanelPinned}
-            onCloseVariablesPanel={closeVariablesPanel}
-            previewPlugins={
-              previewSlotPlugins.length > 0 ? (
-                <PluginSlot
-                  name="preview"
-                  plugins={previewSlotPlugins}
-                  project={pluginProject}
-                  actions={pluginActions}
-                  theme={pluginTheme}
-                />
-              ) : null
-            }
-          />
+      {showWebPreview && (
+        <div
+          className={`preview-center-surface${previewCenterActive ? '' : ' preview-center-surface--inactive'}`}
+          aria-hidden={!previewCenterActive}
+          inert={!previewCenterActive}
+        >
+          {isWebProject && shopify.showGate ? (
+            <ShopifySetup
+              key={currentProject.path}
+              projectPath={currentProject.path}
+              onSendToAgent={sendToClaude}
+              onReady={shopify.markReady}
+              onConnected={shopify.connect}
+            />
+          ) : (
+            <div style={{ flex: 1, display: 'flex' }}>
+              <Preview
+                key={`${currentProject.path}-${devServerPort}`}
+                ref={previewRef}
+                commentBranch={currentBranch}
+                commentAgents={props.commentAgents}
+                activeCommentAgentId={props.activeCommentAgentId}
+                commentsOpen={props.commentsOpen}
+                port={devServerPort}
+                projectPath={currentProject.path}
+                isStaticProject={projectType === 'statichtml'}
+                previewConnectionEnabled={previewConnectionEnabled}
+                serverAlreadyRunning={serverAlreadyRunning}
+                serverInstanceId={serverInstanceId}
+                projectType={projectType}
+                canvasActive={previewCenterActive}
+                onServerReady={handlePreviewReady}
+                onPageChange={setCurrentPreviewPage}
+                isCropMode={isCropMode}
+                onCropStart={handleCropStart}
+                onCropComplete={handleCropComplete}
+                onCropCancel={handleCropCancel}
+                isBranchSwitching={isBranchSwitching}
+                isDevServerRestarting={isRestartingDevServer}
+                onSendToClaude={sendToClaude}
+                showLogs={showPreviewLogs}
+                onToggleLogs={togglePreviewLogs}
+                devServerOutput={devServerOutput}
+                devServerOutputVersion={devServerOutputVersion}
+                onDevServerInput={onDevServerInput}
+                onDevServerResize={onDevServerResize}
+                inspectTab={inspectTab}
+                onInspectTabChange={setInspectTab}
+                healthPanelRef={healthPanelRef}
+                onHealthOutput={handleHealthOutput}
+                needsInstall={needsInstall}
+                devServerUnexpectedExit={devServerUnexpectedExit}
+                onRestartDevServer={() => void handleRestartDevServer()}
+                onRunInstall={onRunInstall}
+                onOpenInCode={openInCode}
+                canUndo={canUndo}
+                canRedo={canRedo}
+                undoTitle={undoTitle}
+                redoTitle={redoTitle}
+                onUndo={() => void undoSnapshot()}
+                onRedo={() => void redoSnapshot()}
+                elementTreeVisible={elementTreeVisible}
+                elementTreePinned={elementTreePinned}
+                onToggleElementTreePin={toggleElementTreePinned}
+                onCloseElementTree={closeElementTree}
+                onElementTreeAvailabilityChange={setElementTreePreviewAvailable}
+                variablesPanelVisible={variablesPanelVisible}
+                variablesPanelPinned={variablesPanelPinned}
+                onToggleVariablesPanelPin={toggleVariablesPanelPinned}
+                onCloseVariablesPanel={closeVariablesPanel}
+                previewPlugins={
+                  previewSlotPlugins.length > 0 ? (
+                    <PluginSlot
+                      name="preview"
+                      plugins={previewSlotPlugins}
+                      project={pluginProject}
+                      actions={pluginActions}
+                      theme={pluginTheme}
+                    />
+                  ) : null
+                }
+              />
+            </div>
+          )}
         </div>
       )}
       {workspaceTab === 'preview' && mobilePreviewAvailable && (
@@ -276,15 +302,6 @@ export function WorkspacePreviewPane(props: WorkspacePreviewPaneProps) {
             projectName={currentProject.name}
             projectPath={currentProject.path}
             onSendToAgent={sendToClaude}
-          />
-        </div>
-      )}
-      {workspaceTab === 'code' && (
-        <div style={{ flex: 1, display: 'flex', minHeight: 0, overflow: 'hidden' }}>
-          <CodeTab
-            projectPath={currentProject.path}
-            onSendToAgent={sendToClaude}
-            revealTarget={codeTarget}
           />
         </div>
       )}

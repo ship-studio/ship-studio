@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseRuleBody, type RuleBody } from '../../lib/cssBody';
 import type { FileContent, FileEntry } from '../../lib/code';
 import { cascadeSourceBackingFile, cascadeSourceFileLabel } from '../../lib/cascadePresentation';
@@ -55,7 +55,9 @@ vi.mock('../code/CodeViewer', () => ({
   ),
 }));
 
-import { CodeTab } from '../code/CodeTab';
+import { CodeWorkspaceSurfaces } from '../code/CodeWorkspaceSurfaces';
+import { PanelDockProvider } from '../../contexts/PanelDockContext';
+import { WorkspaceDock } from '../workspace/WorkspaceDock';
 import { listProjectFiles, readProjectFile } from '../../lib/code';
 import { CssCascadePanel } from './CssCascadePanel';
 import { resolveCssSourceLine } from '../../lib/cssCascade';
@@ -65,6 +67,16 @@ const previousScrollIntoView = Object.getOwnPropertyDescriptor(
   'scrollIntoView'
 );
 
+class TestResizeObserver {
+  constructor(_callback: ResizeObserverCallback) {}
+  observe() {}
+  disconnect() {}
+}
+
+beforeAll(() => {
+  vi.stubGlobal('ResizeObserver', TestResizeObserver);
+});
+
 const content: FileContent = {
   content: '<style>h1 { color: red }</style>',
   isBinary: false,
@@ -72,6 +84,24 @@ const content: FileContent = {
   size: 32,
   language: 'astro',
 };
+
+function codeWorkspace(revealTarget: { file: string; line: number; requestId: number }) {
+  return (
+    <PanelDockProvider projectPath="/project">
+      <WorkspaceDock preview={<div />}>
+        <CodeWorkspaceSurfaces
+          projectPath="/project"
+          filesPanelVisible
+          onCloseFilesPanel={() => undefined}
+          onFileSelected={() => undefined}
+          workspaceTab="code"
+          onSendToAgent={() => undefined}
+          revealTarget={revealTarget}
+        />
+      </WorkspaceDock>
+    </PanelDockProvider>
+  );
+}
 
 const entries: FileEntry[] = [
   { name: 'src', path: 'src', isDirectory: true, size: 0 },
@@ -200,9 +230,18 @@ beforeEach(() => {
   registeredCommands.length = 0;
   vi.mocked(resolveCssSourceLine).mockResolvedValue(17);
   vi.mocked(readProjectFile).mockResolvedValue(content);
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+    this: HTMLElement
+  ) {
+    if (this.classList.contains('dockable-panel__placeholder')) {
+      return new DOMRect(40, 80, 320, 520);
+    }
+    return new DOMRect();
+  });
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   if (previousScrollIntoView) {
     Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', previousScrollIntoView);
   } else {
@@ -542,12 +581,23 @@ describe('CSS cascade source navigation', () => {
     });
 
     const view = render(
-      <CodeTab
-        projectPath="/project"
-        revealTarget={{ file: 'src/components/ProjectMedia.astro', line: 7, requestId: 1 }}
-      />
+      codeWorkspace({
+        file: 'src/components/ProjectMedia.astro',
+        line: 7,
+        requestId: 1,
+      })
     );
     const search = screen.getByRole('searchbox', { name: 'Search project files' });
+    const searchControl = search.closest('.ss-search-field');
+    const refresh = screen.getByRole('button', { name: 'Refresh file tree' });
+    const expand = screen.getByRole('button', { name: 'Expand all folders' });
+    expect(searchControl).not.toContainElement(refresh);
+    expect(searchControl).not.toContainElement(expand);
+    expect(searchControl?.nextElementSibling).toBe(refresh);
+    expect(refresh.nextElementSibling).toBe(expand);
+    expect(
+      document.querySelector('.files-panel__header [data-icon-name="FilesPanelIcon"]')
+    ).not.toBeInTheDocument();
     fireEvent.change(search, { target: { value: 'package' } });
 
     await act(async () => {
@@ -565,6 +615,12 @@ describe('CSS cascade source navigation', () => {
       'true'
     );
     expect(readProjectFile).toHaveBeenCalledWith('/project', 'src/components/ProjectMedia.astro');
+    fireEvent.click(screen.getByRole('button', { name: 'Collapse all folders' }));
+    expect(screen.getByRole('button', { name: 'Expand all folders' })).toBeInTheDocument();
+    expect(screen.queryByRole('treeitem', { name: 'components' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Expand all folders' }));
+    expect(screen.getByRole('button', { name: 'Collapse all folders' })).toBeInTheDocument();
+    expect(screen.getByRole('treeitem', { name: 'components' })).toBeInTheDocument();
     expect(screen.getByTestId('code-viewer')).toHaveAttribute(
       'data-file',
       'src/components/ProjectMedia.astro'
@@ -578,10 +634,7 @@ describe('CSS cascade source navigation', () => {
     // The same file and line still carry a fresh request identity through to
     // the editor, so CodeMirror reruns its reveal effect without a file reload.
     view.rerender(
-      <CodeTab
-        projectPath="/project"
-        revealTarget={{ file: 'src/components/ProjectMedia.astro', line: 7, requestId: 2 }}
-      />
+      codeWorkspace({ file: 'src/components/ProjectMedia.astro', line: 7, requestId: 2 })
     );
     await waitFor(() =>
       expect(screen.getByTestId('code-viewer')).toHaveAttribute('data-request', '2')

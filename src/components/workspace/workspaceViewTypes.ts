@@ -143,6 +143,7 @@ interface LayoutProps {
   setIsPreviewHidden: (hidden: boolean) => void;
   workspaceTab: 'preview' | 'code' | 'branches' | 'prs';
   setWorkspaceTab: (tab: 'preview' | 'code' | 'branches' | 'prs') => void;
+  onVariablesRetentionPathChange: (projectPath: string | null) => void;
 }
 
 interface PluginStateProps {

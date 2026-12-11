@@ -57,11 +57,19 @@ import ElementSectionSvg from '../../assets/icons/element-section.svg?react';
 import NestRuleSvg from '../../assets/icons/old-icons/nest-rule.svg?react';
 import ScrubHorizontalSvg from '../../assets/icons/old-icons/scrub-horizontal.svg?react';
 import PasteSvg from '../../assets/icons/paste.svg?react';
+import FilesPanelSvg from '../../assets/icons/file-branch.svg?react';
 import { createIcon } from './icon-base';
 
 export const CodeIcon = createIcon(CodeBlockSvg, {
   name: 'CodeIcon',
   source: 'icons/code-block.svg',
+  kind: 'ui',
+  defaultSize: 16,
+  strokeWidth: '1px',
+});
+export const FilesPanelIcon = createIcon(FilesPanelSvg, {
+  name: 'FilesPanelIcon',
+  source: 'icons/file-branch.svg',
   kind: 'ui',
   defaultSize: 16,
   strokeWidth: '1px',

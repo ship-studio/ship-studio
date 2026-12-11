@@ -1,10 +1,11 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import {
   ContextMenu,
   ContextMenuContent,
   ContextMenuItem,
   ContextMenuSeparator,
+  ContextMenuSubmenu,
   ContextMenuTrigger,
 } from './ContextMenu';
 
@@ -106,6 +107,75 @@ describe('ContextMenu', () => {
 
     expect(onSelect).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(screen.queryByRole('menu')).not.toBeInTheDocument());
+  });
+
+  it('repositions an open submenu after its parent is clamped on resize', () => {
+    const viewport = vi.spyOn(window, 'innerWidth', 'get').mockReturnValue(1000);
+    const bounds = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        const x =
+          Number.parseFloat(this.closest<HTMLElement>('.ss-context-menu')?.style.left ?? '') || 0;
+        return { left: x, right: x + 100, top: 40, bottom: 60, width: 100, height: 20 } as DOMRect;
+      });
+    try {
+      render(
+        <ContextMenu>
+          <ContextMenuTrigger asChild>
+            <button type="button">Target</button>
+          </ContextMenuTrigger>
+          <ContextMenuContent aria-label="Actions">
+            <ContextMenuSubmenu label="Move">
+              <ContextMenuItem>Folder</ContextMenuItem>
+            </ContextMenuSubmenu>
+          </ContextMenuContent>
+        </ContextMenu>
+      );
+      fireEvent.contextMenu(screen.getByRole('button', { name: 'Target' }), { clientX: 500 });
+      fireEvent.keyDown(screen.getByRole('menuitem', { name: 'Move' }), { key: 'ArrowRight' });
+      const submenu = screen.getByRole('menuitem', { name: 'Folder' }).closest('[role="menu"]');
+      expect(submenu).toHaveStyle({ left: '592px' });
+
+      viewport.mockReturnValue(480);
+      fireEvent(window, new Event('resize'));
+
+      expect(screen.getByRole('menu', { name: 'Actions' })).toHaveStyle({ left: '372px' });
+      expect(submenu).toHaveStyle({ left: '280px' });
+    } finally {
+      viewport.mockRestore();
+      bounds.mockRestore();
+    }
+  });
+
+  it('keeps a keyboard-focused submenu open after the pointer leaves it', async () => {
+    vi.useFakeTimers();
+    try {
+      render(
+        <ContextMenu>
+          <ContextMenuTrigger asChild>
+            <button type="button">Target</button>
+          </ContextMenuTrigger>
+          <ContextMenuContent>
+            <ContextMenuSubmenu label="Move">
+              <ContextMenuItem>Folder</ContextMenuItem>
+            </ContextMenuSubmenu>
+          </ContextMenuContent>
+        </ContextMenu>
+      );
+
+      fireEvent.contextMenu(screen.getByRole('button', { name: 'Target' }));
+      fireEvent.keyDown(screen.getByRole('menuitem', { name: 'Move' }), { key: 'ArrowRight' });
+      const folder = screen.getByRole('menuitem', { name: 'Folder' });
+      const submenu = folder.closest('[role="menu"]');
+      expect(folder).toHaveFocus();
+
+      fireEvent.mouseLeave(submenu!);
+      await act(() => vi.advanceTimersByTimeAsync(180));
+
+      expect(screen.getByRole('menuitem', { name: 'Folder' })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('supports keyboard movement, disabled items, Escape, and outside dismissal', async () => {

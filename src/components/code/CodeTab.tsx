@@ -1,23 +1,14 @@
 /**
  * Code browser tab container component.
  *
- * Combines a file tree sidebar with a syntax-highlighted code viewer.
- * Includes a draggable divider for resizing the two panes.
+ * Syntax-highlighted code viewer backed by the workspace Files panel state.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useFileTree } from '../../hooks/useFileTree';
-import { FileTree } from './FileTree';
 import { CodeViewer } from './CodeViewer';
 import { ProjectActionConfirmModal } from '../dashboard/ProjectActionConfirmModal';
-import { Spinner } from '../primitives/Spinner';
-import { Button } from '../primitives/Button';
-import { PanelResizeHandle } from '../primitives/PanelResizeHandle';
-import { IconButton } from '../primitives/IconButton';
-import { ResetIcon, EditIcon } from '@/components/icons';
-import { SearchField } from '../primitives/SearchField';
-import { type FileTreeNode } from '../../lib/code';
+import { EditIcon } from '@/components/icons';
 import { useCommands } from '../../commands/useCommands';
+import { useSharedFileTree } from './FileTreeContext';
 
 interface CodeTabProps {
   projectPath: string;
@@ -28,18 +19,10 @@ interface CodeTabProps {
 
 export function CodeTab({ projectPath, onSendToAgent, revealTarget }: CodeTabProps) {
   const {
-    tree,
-    expandedPaths,
     selectedFilePath,
     fileContent,
-    isLoadingTree,
     isLoadingFile,
-    treeError,
     fileError,
-    toggleDirectory,
-    selectFile: selectFileRaw,
-    revealFile,
-    refreshTree: refreshTreeRaw,
     isEditing,
     draft,
     isDirty,
@@ -53,15 +36,7 @@ export function CodeTab({ projectPath, onSendToAgent, revealTarget }: CodeTabPro
     pendingAction,
     confirmPendingAction,
     cancelPendingAction,
-  } = useFileTree(projectPath);
-
-  const selectFile = selectFileRaw;
-  const refreshTree = refreshTreeRaw;
-  const [sidebarWidth, setSidebarWidth] = useState(250);
-  const [searchQuery, setSearchQuery] = useState('');
-  const containerRef = useRef<HTMLDivElement>(null);
-  const handledRevealRef = useRef<CodeTabProps['revealTarget']>(null);
-  const pendingRevealPathRef = useRef<string | null>(null);
+  } = useSharedFileTree();
 
   // Expose the persisted edit-mode toggle in the command palette (the palette is
   // a contract — every user-facing feature registers its primary action).
@@ -81,124 +56,8 @@ export function CodeTab({ projectPath, onSendToAgent, revealTarget }: CodeTabPro
     [editModeEnabled, setEditMode]
   );
 
-  // External source links target physical source paths. Wait until this project's
-  // tree has loaded so revealFile can expand known ancestors or select a readable
-  // source file omitted from the tree, then clear any filter hiding the target.
-  useEffect(() => {
-    if (!revealTarget || isLoadingTree || treeError || handledRevealRef.current === revealTarget)
-      return;
-    if (!revealFile(revealTarget.file)) return;
-    handledRevealRef.current = revealTarget;
-    pendingRevealPathRef.current = revealTarget.file;
-    const resetSearch = window.setTimeout(() => setSearchQuery(''), 0);
-    return () => window.clearTimeout(resetSearch);
-  }, [isLoadingTree, revealFile, revealTarget, treeError]);
-
-  // Keep the selected entry visible after expanding a source path's ancestors.
-  useEffect(() => {
-    if (!selectedFilePath || selectedFilePath !== pendingRevealPathRef.current) return;
-    const selectedRow = containerRef.current?.querySelector<HTMLElement>(
-      '.code-tab-sidebar-content [aria-selected="true"]'
-    );
-    if (selectedRow) {
-      selectedRow.scrollIntoView?.({ block: 'nearest' });
-      pendingRevealPathRef.current = null;
-    }
-  }, [expandedPaths, searchQuery, selectedFilePath]);
-
-  const filteredTree = useMemo(() => {
-    const query = searchQuery.trim().toLowerCase();
-    if (!query) return tree;
-
-    function filterNodes(nodes: FileTreeNode[]): FileTreeNode[] {
-      const result: FileTreeNode[] = [];
-      for (const node of nodes) {
-        if (node.isDirectory) {
-          const filteredChildren = filterNodes(node.children);
-          if (filteredChildren.length > 0) {
-            result.push({ ...node, children: filteredChildren });
-          }
-        } else if (node.name.toLowerCase().includes(query)) {
-          result.push(node);
-        }
-      }
-      return result;
-    }
-
-    return filterNodes(tree);
-  }, [tree, searchQuery]);
-
-  const handleSearchChange = useCallback((value: string) => setSearchQuery(value), []);
-
-  const resizeSidebar = useCallback((clientX: number) => {
-    if (!containerRef.current) return;
-    const containerRect = containerRef.current.getBoundingClientRect();
-    const newWidth = clientX - containerRect.left;
-    setSidebarWidth(Math.max(150, Math.min(newWidth, 500)));
-  }, []);
-
-  const resizeSidebarBy = useCallback((delta: number) => {
-    setSidebarWidth((width) => Math.max(150, Math.min(width + delta, 500)));
-  }, []);
-
   return (
-    <div className="code-tab" ref={containerRef}>
-      <div className="code-tab-sidebar" style={{ width: sidebarWidth }}>
-        <div className="code-tab-sidebar-header">
-          <span className="code-tab-sidebar-title">Files</span>
-          <IconButton
-            variant="ghost"
-            size="compact"
-            onClick={refreshTree}
-            title="Refresh file tree"
-            aria-label="Refresh file tree"
-            icon={<ResetIcon size={12} />}
-          />
-        </div>
-        <SearchField
-          className="code-tab-search"
-          value={searchQuery}
-          onChange={handleSearchChange}
-          aria-label="Search project files"
-          placeholder="Search files..."
-          autoCorrect="off"
-          autoCapitalize="off"
-        />
-        <div className="code-tab-sidebar-content">
-          {isLoadingTree ? (
-            <div className="code-tab-sidebar-loading">
-              <Spinner size="sm" style={{ color: 'var(--accent-active)' }} />
-            </div>
-          ) : treeError ? (
-            <div className="code-tab-sidebar-error">
-              <span>Failed to load files</span>
-              <Button variant="secondary" size="compact" onClick={refreshTree}>
-                Retry
-              </Button>
-            </div>
-          ) : filteredTree.length === 0 ? (
-            <div className="code-tab-sidebar-empty">
-              {searchQuery.trim() ? 'No matching files' : 'No files found'}
-            </div>
-          ) : (
-            <FileTree
-              nodes={filteredTree}
-              expandedPaths={expandedPaths}
-              selectedFilePath={selectedFilePath}
-              onToggleDirectory={toggleDirectory}
-              onSelectFile={selectFile}
-            />
-          )}
-        </div>
-      </div>
-      <PanelResizeHandle
-        value={sidebarWidth}
-        min={150}
-        max={500}
-        label="Resize Files panel"
-        onResize={resizeSidebar}
-        onResizeBy={resizeSidebarBy}
-      />
+    <div className="code-tab">
       <div className="code-tab-viewer">
         <CodeViewer
           projectPath={projectPath}

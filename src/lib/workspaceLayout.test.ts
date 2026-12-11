@@ -53,14 +53,14 @@ describe('normalizeLayout', () => {
 
   it('migrates the old flat order/floating/widths shape to singleton columns', () => {
     const result = normalizeLayout({
-      order: ['editor', 'agent', PREVIEW, 'navigator', 'variables', 'team'],
+      order: ['team', 'agent', 'variables', 'navigator', PREVIEW, 'editor'],
       floating: ['team'],
       widths: { agent: 600, navigator: 5000 },
     });
     expect(result.version).toBe(2);
     expect(
       result.columns.map((column) => (column.kind === 'preview' ? PREVIEW : column.panels[0].panel))
-    ).toEqual(['editor', 'agent', PREVIEW, 'navigator', 'variables', 'team']);
+    ).toEqual(['team', 'agent', 'variables', 'navigator', 'files', PREVIEW, 'editor']);
     expect(findPanelPlacement(result, 'agent')?.column.width).toBe(600);
     expect(findPanelPlacement(result, 'navigator')?.column.width).toBe(
       PANEL_META.navigator.maxWidth
@@ -128,6 +128,10 @@ describe('normalizeLayout', () => {
     });
     expect(sideOf(result, 'variables')).toBe('left');
     expect(sideOf(result, 'editor')).toBe('right');
+    expect(sideOf(result, 'files')).toBe('left');
+    expect(findPanelPlacement(result, 'files')?.columnIndex).toBeLessThan(
+      result.columns.findIndex((column) => column.kind === 'preview')
+    );
   });
 });
 
@@ -372,7 +376,7 @@ describe('legacy panel preferences', () => {
       teamPinned: false,
       widths: { navigator: 320, team: 500 },
     });
-    expect(dockedPanels(migrated)).toEqual(['agent', 'navigator']);
+    expect(dockedPanels(migrated)).toEqual(['agent', 'navigator', 'files']);
     expect(widthOf(migrated, 'navigator')).toBe(320);
     expect(widthOf(migrated, 'team')).toBe(500);
     expect(migrated.version).toBe(LAYOUT_VERSION);

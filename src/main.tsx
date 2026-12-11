@@ -160,6 +160,9 @@ const OS_SKIP_SELECTOR = [
   // rewrites their children and collapses the menu's max-content width in
   // WebKit, leaving an open listbox mounted but visually hidden.
   '.value-field__menu',
+  // Context-menu submenus are fixed, body-portaled surfaces. OverlayScrollbars
+  // rewrites their children and breaks their viewport-clamped geometry.
+  '.ss-context-menu__submenu',
   // Workspace sidebar scroll owns its own webkit scrollbar styling and
   // applies `!important` block layout to its direct children. Letting
   // OverlayScrollbars wrap it breaks the scrollbar entirely (the OS
@@ -180,7 +183,7 @@ const OS_SKIP_SELECTOR = [
   // OverlayScrollbars changes the sidebar's child layout while relocating the
   // tree into a viewport, which can leave visible file rows outside the
   // clickable hit-test area in WKWebView.
-  '.code-tab-sidebar-content',
+  '.files-panel__content',
   // PROTOTYPE (workflows/inbox): the two inbox panes are grid tracks with an
   // explicit 0 minimum. OverlayScrollbars relocates their children into a
   // viewport that is sized wider than the host track, so rows paint past the
