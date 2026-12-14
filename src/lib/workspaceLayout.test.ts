@@ -62,6 +62,7 @@ describe('normalizeLayout', () => {
       result.columns.map((column) => (column.kind === 'preview' ? PREVIEW : column.panels[0].panel))
     ).toEqual([
       'assets',
+      'pages',
       'add',
       'files',
       'editor',

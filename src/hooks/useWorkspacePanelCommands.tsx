@@ -1,4 +1,4 @@
-import { ElementLinkIcon, FilesPanelIcon, PlusIcon, VariablesIcon } from '@/components/icons';
+import { ElementLinkIcon, FileIcon, FilesPanelIcon, PlusIcon, VariablesIcon } from '@/components/icons';
 import { useCommands } from '../commands/useCommands';
 
 interface Params {
@@ -16,6 +16,10 @@ interface Params {
   isWebProject: boolean;
   variablesPanelOpen: boolean;
   toggleVariablesPanel: () => void;
+  pagesPanelDocked: boolean;
+  togglePagesPanelDocked: () => void;
+  pagesPanelOpen: boolean;
+  togglePagesPanel: () => void;
   panelLinkingEnabled: boolean;
   togglePanelLinking: () => void;
   showPreviewLogs: boolean;
@@ -41,6 +45,10 @@ export function useWorkspacePanelCommands({
   isWebProject,
   variablesPanelOpen,
   toggleVariablesPanel,
+  pagesPanelDocked,
+  togglePagesPanelDocked,
+  pagesPanelOpen,
+  togglePagesPanel,
   panelLinkingEnabled,
   togglePanelLinking,
   showPreviewLogs,
@@ -112,6 +120,24 @@ export function useWorkspacePanelCommands({
         run: toggleFilesPanel,
       },
       {
+        id: 'workspace.togglePagesPanelPin',
+        title: pagesPanelDocked ? 'Float Pages panel' : 'Dock Pages panel',
+        icon: <FileIcon size={14} />,
+        category: 'action',
+        when: ({ kind }) => kind === 'project' && isWebProject,
+        keywords: ['pages', 'routes', 'pin', 'float', 'dock'],
+        run: togglePagesPanelDocked,
+      },
+      {
+        id: 'workspace.togglePagesPanel',
+        title: pagesPanelOpen ? 'Hide Pages panel' : 'Show Pages panel',
+        icon: <FileIcon size={14} />,
+        category: 'action',
+        when: ({ kind }) => kind === 'project' && isWebProject,
+        keywords: ['pages', 'routes', 'navigation'],
+        run: togglePagesPanel,
+      },
+      {
         id: 'workspace.toggleInspector',
         title: showPreviewLogs ? 'Hide Inspector' : 'Show Inspector',
         category: 'action',
@@ -151,6 +177,10 @@ export function useWorkspacePanelCommands({
       filesPanelVisible,
       isFocusMode,
       toggleFilesPanel,
+      pagesPanelDocked,
+      togglePagesPanelDocked,
+      pagesPanelOpen,
+      togglePagesPanel,
     ]
   );
 }

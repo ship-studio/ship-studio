@@ -35,6 +35,7 @@ import {
   BellIcon,
   ElementsIcon,
   FilesPanelIcon,
+  FileIcon,
   ElementLinkIcon,
   FolderOpenIcon,
   HomeIcon,
@@ -93,6 +94,9 @@ export interface WorkspaceHeaderProps {
   variablesPanelVisible: boolean;
   variablesPanelAvailable: boolean;
   onToggleVariablesPanel: () => void;
+  pagesPanelVisible: boolean;
+  pagesPanelAvailable: boolean;
+  onTogglePagesPanel: () => void;
   filesPanelVisible: boolean;
   onToggleFilesPanel: () => void;
   panelLinkingEnabled: boolean;
@@ -319,6 +323,9 @@ export function WorkspaceHeader({
   variablesPanelVisible,
   variablesPanelAvailable,
   onToggleVariablesPanel,
+  pagesPanelVisible,
+  pagesPanelAvailable,
+  onTogglePagesPanel,
   filesPanelVisible,
   onToggleFilesPanel,
   panelLinkingEnabled,
@@ -543,6 +550,17 @@ export function WorkspaceHeader({
         leftIcon={<VariablesIcon size={16} />}
         aria-label="Variables"
         data-workspace-panel="variables"
+      />
+      <ToggleButton
+        variant={pagesPanelVisible ? 'secondary' : 'default'}
+        className="workspace-panel-toggle"
+        pressed={pagesPanelVisible}
+        onClick={onTogglePagesPanel}
+        disabled={!pagesPanelAvailable}
+        title={pagesPanelAvailable ? 'Pages' : 'Pages are available for web projects'}
+        leftIcon={<FileIcon size={16} />}
+        aria-label="Pages"
+        data-workspace-panel="pages"
       />
       <ToggleButton
         variant={assetsPanelVisible ? 'secondary' : 'default'}

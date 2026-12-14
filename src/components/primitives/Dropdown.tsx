@@ -49,7 +49,7 @@ interface DropdownBaseProps {
   trigger: (props: DropdownTriggerProps) => ReactNode;
   /** Menu content: DropdownItem / DropdownDivider or arbitrary nodes. */
   children: ReactNode;
-  /** Which edge of the trigger the menu aligns to. Default 'left'. */
+  /** Which edge of the positioning anchor the menu aligns to. Default 'left'. */
   align?: 'left' | 'right';
   /** Which side of the trigger the menu opens on. Default 'bottom'. */
   side?: 'top' | 'bottom';
@@ -59,6 +59,10 @@ interface DropdownBaseProps {
    * panes, editor panels). The menu re-anchors on scroll/resize.
    */
   portal?: boolean;
+  /** Keep a portaled menu inside the viewport horizontally when its anchor is near an edge. */
+  portalClampToViewport?: boolean;
+  /** Optional element to anchor a portaled menu to instead of its trigger. */
+  portalAnchorRef?: RefObject<HTMLElement | null>;
   /** Extra class on the menu container (for width/feature-specific tweaks). */
   menuClassName?: string;
   /** Notified after open state changes (e.g. to lazy-load menu data). */
@@ -124,6 +128,8 @@ export function Dropdown({
   presentation = 'menu',
   ariaLabel,
   portal = false,
+  portalClampToViewport = false,
+  portalAnchorRef,
   menuClassName,
   onOpenChange,
   open: controlledOpen,
@@ -397,15 +403,31 @@ export function Dropdown({
     close();
   };
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleWindowEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      const active = document.activeElement;
+      const ownsFocus =
+        (active instanceof Node && containerRef.current?.contains(active)) ||
+        (active instanceof Node && menuRef.current?.contains(active)) ||
+        nestedMenuRefs.some((ref) => active instanceof Node && ref.current?.contains(active));
+      if (!ownsFocus && !openOnHover) return;
+      event.preventDefault();
+      close();
+    };
+    window.addEventListener('keydown', handleWindowEscape);
+    return () => window.removeEventListener('keydown', handleWindowEscape);
+  }, [close, isOpen, nestedMenuRefs, openOnHover]);
   useLayoutEffect(() => {
     if (!isOpen || !portal) return;
 
     // Fixed positioning escapes ancestor overflow:hidden; re-anchor on
-    // scroll/resize so the menu tracks the trigger through layout changes.
+    // scroll/resize so the menu tracks its anchor through layout changes.
     const anchor = () => {
-      const btn = triggerRef.current;
-      if (!btn) return;
-      const rect = btn.getBoundingClientRect();
+      const anchorElement = portalAnchorRef?.current ?? triggerRef.current;
+      if (!anchorElement) return;
+      const rect = anchorElement.getBoundingClientRect();
       // Explicitly neutralize the class's `left: 0` / `margin-top` — with only
       // `right` set inline, the menu would stretch from the viewport's left
       // edge to the anchor. Inline styles must own both horizontal edges.
@@ -413,12 +435,21 @@ export function Dropdown({
         side === 'top'
           ? { top: 'auto', bottom: window.innerHeight - rect.top + 6 }
           : { top: rect.bottom + 6, bottom: 'auto' };
+      let horizontal: CSSProperties;
+      if (portalClampToViewport) {
+        const menuWidth = menuRef.current?.getBoundingClientRect().width ?? 0;
+        const desiredLeft = align === 'right' ? rect.right - menuWidth : rect.left;
+        const maxLeft = Math.max(8, window.innerWidth - menuWidth - 8);
+        horizontal = { left: Math.max(8, Math.min(desiredLeft, maxLeft)), right: 'auto' };
+      } else if (align === 'right') {
+        horizontal = { right: window.innerWidth - rect.right, left: 'auto' };
+      } else {
+        horizontal = { left: rect.left, right: 'auto' };
+      }
       setPortalPos({
         position: 'fixed',
         ...vertical,
-        ...(align === 'right'
-          ? { right: window.innerWidth - rect.right, left: 'auto' }
-          : { left: rect.left, right: 'auto' }),
+        ...horizontal,
         marginTop: 0,
       });
     };
@@ -429,7 +460,7 @@ export function Dropdown({
       window.removeEventListener('scroll', anchor, true);
       window.removeEventListener('resize', anchor);
     };
-  }, [isOpen, portal, align, side]);
+  }, [isOpen, portal, portalClampToViewport, portalAnchorRef, align, side]);
 
   const menu = isOpen ? (
     <div

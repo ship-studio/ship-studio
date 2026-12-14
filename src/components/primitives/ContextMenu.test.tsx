@@ -134,13 +134,13 @@ describe('ContextMenu', () => {
       fireEvent.contextMenu(screen.getByRole('button', { name: 'Target' }), { clientX: 500 });
       fireEvent.keyDown(screen.getByRole('menuitem', { name: 'Move' }), { key: 'ArrowRight' });
       const submenu = screen.getByRole('menuitem', { name: 'Folder' }).closest('[role="menu"]');
-      expect(submenu).toHaveStyle({ left: '592px' });
+      expect(submenu).toHaveStyle({ left: '606px' });
 
       viewport.mockReturnValue(480);
       fireEvent(window, new Event('resize'));
 
       expect(screen.getByRole('menu', { name: 'Actions' })).toHaveStyle({ left: '372px' });
-      expect(submenu).toHaveStyle({ left: '280px' });
+      expect(submenu).toHaveStyle({ left: '372px' });
     } finally {
       viewport.mockRestore();
       bounds.mockRestore();

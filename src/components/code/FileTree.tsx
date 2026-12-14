@@ -523,12 +523,8 @@ function FileTreeItem({
               Add to New Folder…
             </ContextMenuItem>
             <ContextMenuSubmenu
-              label={
-                <>
-                  <MoveToFolderIcon size={14} />
-                  Move to Folder…
-                </>
-              }
+              label="Move to Folder…"
+              icon={<MoveToFolderIcon size={14} />}
               aria-label={`Move ${node.name} to folder`}
               disabled={
                 (siblingFoldersByEntryPath.get(node.path)?.length ?? 0) -
