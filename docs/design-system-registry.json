@@ -95,7 +95,6 @@
         "ContextMenuTrigger",
         "ContextMenuContentProps",
         "ContextMenuContent",
-        "ContextMenuSubmenuProps",
         "ContextMenuSubmenu",
         "ContextMenuItemProps",
         "ContextMenuItem",

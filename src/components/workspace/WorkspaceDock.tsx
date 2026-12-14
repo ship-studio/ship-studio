@@ -398,6 +398,7 @@ function WorkspaceDockColumn({
   const preferredWidths = {
     agent: useDefaultWidth('agent'),
     navigator: useDefaultWidth('navigator'),
+    pages: useDefaultWidth('pages'),
     variables: useDefaultWidth('variables'),
     add: useDefaultWidth('add'),
     editor: useDefaultWidth('editor'),

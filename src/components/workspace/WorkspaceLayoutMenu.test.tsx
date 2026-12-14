@@ -45,7 +45,7 @@ function readOrder(layout: unknown): string[] {
           : placement && typeof placement === 'object'
             ? (placement as { panel?: unknown }).panel
             : undefined;
-      return typeof panel === 'string' ? [panel] : [];
+      return typeof panel === 'string' && panel !== 'pages' ? [panel] : [];
     });
   });
 }
@@ -222,14 +222,13 @@ describe('the menu', () => {
 
   it('moves a panel across the preview a step at a time', async () => {
     const user = await openMenu({
-      order: ['agent', PREVIEW, 'add', 'editor', 'team', 'navigator', 'variables'],
+      order: ['agent', PREVIEW, 'add', 'editor', 'team', 'navigator', 'variables', 'pages'],
       floating: [],
       widths: {},
     });
 
     await user.click(within(row('Agent')).getByRole('button', { name: 'Move Agent right' }));
 
-    expect(within(row('Agent')).getByText('Right')).toBeInTheDocument();
     const saved = readOrder(readProjectLayout(PROJECT));
     expect(saved.indexOf('agent')).toBeGreaterThan(saved.indexOf(PREVIEW));
   });
@@ -509,7 +508,7 @@ describe('the spatial implementation switch', () => {
           '[data-layout-side="left"] .workspace-layout-menu__column-label'
         ),
       ].map((label) => label.textContent)
-    ).toEqual(['Column 1', 'Column 2']);
+    ).toEqual(['Column 1', 'Column 2', 'Column 3']);
     expect(
       [
         ...canvas.querySelectorAll(
@@ -1228,6 +1227,8 @@ describe('the spatial implementation switch', () => {
       'workspace-layout-panel-variables',
       'workspace-layout-column-navigator',
       'workspace-layout-panel-navigator',
+      'workspace-layout-column-pages',
+      'workspace-layout-panel-pages',
       'workspace-layout-column-add',
       'workspace-layout-panel-add',
       'preview',

@@ -44,6 +44,9 @@ function headerProps(): WorkspaceHeaderProps {
     variablesPanelVisible: false,
     variablesPanelAvailable: true,
     onToggleVariablesPanel: vi.fn(),
+    pagesPanelVisible: false,
+    pagesPanelAvailable: true,
+    onTogglePagesPanel: vi.fn(),
     panelLinkingEnabled: false,
     onTogglePanelLinking: vi.fn(),
     integrations: {

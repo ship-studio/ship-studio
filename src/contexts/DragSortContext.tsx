@@ -9,7 +9,12 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { DragSortManager, type DragSortManagerOptions } from '../lib/drag-sort/manager';
-import { DragSortContext, type DragSortContextValue } from './dragSortContextValue';
+import {
+  DragSortContext,
+  type DragSortContextValue,
+  useDragSortContext,
+  useOptionalDragSortContext,
+} from './dragSortContextValue';
 
 export interface DragSortScopeProps extends DragSortManagerOptions {
   children: ReactNode;
@@ -125,6 +130,8 @@ export function DragSortScope({
     </DragSortContext.Provider>
   );
 }
+
+export { useDragSortContext, useOptionalDragSortContext };
 
 function DragSortFeedback({
   manager,

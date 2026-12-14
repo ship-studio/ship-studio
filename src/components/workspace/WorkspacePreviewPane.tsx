@@ -43,6 +43,9 @@ export interface WorkspacePreviewPaneProps {
   isWebProject: boolean;
   mobilePreviewAvailable: boolean;
   setCurrentPreviewPage: (page: string) => void;
+  onCanonicalPageChange: (page: string) => void;
+  templateRoute: string | null;
+  templatePickerRequest: number;
   devServerPort: number;
   handlePreviewReady: () => void;
   isCropMode: boolean;
@@ -251,6 +254,9 @@ export function WorkspacePreviewPane(props: WorkspacePreviewPaneProps) {
                 canvasActive={previewCenterActive}
                 onServerReady={handlePreviewReady}
                 onPageChange={setCurrentPreviewPage}
+                onCanonicalPageChange={props.onCanonicalPageChange}
+                templateRoute={props.templateRoute}
+                templatePickerRequest={props.templatePickerRequest}
                 isCropMode={isCropMode}
                 onCropStart={handleCropStart}
                 onCropComplete={handleCropComplete}

@@ -230,6 +230,7 @@ function LinkedPanelWorkspace({
   const [openPanels, setOpenPanels] = useState<Record<PanelId, boolean>>({
     agent: true,
     navigator: true,
+    pages: false,
     variables: true,
     add: false,
     editor: false,
@@ -535,7 +536,7 @@ describe('linked panel projection', () => {
     expect(screen.getByTestId('agent-open-state')).toHaveTextContent('open');
     expect(editorSurface).not.toHaveAttribute('aria-hidden', 'true');
     expect(editorSurface).toHaveClass('dockable-panel__surface--docked');
-    expect(editorColumn()).toHaveStyle({ order: '3', width: '360px' });
+    expect(editorColumn()).toHaveStyle({ order: '4', width: '360px' });
     expect(editorColumn()?.querySelector('.workspace-dock__resize--right')).toBeInTheDocument();
     expect(document.querySelector('.workspace-dock__center')).toHaveAttribute(
       'data-preview-adjacent',
@@ -547,7 +548,7 @@ describe('linked panel projection', () => {
     expect(screen.getByTestId('variables-open-state')).toHaveTextContent('open');
     expect(screen.getByTestId('agent-open-state')).toHaveTextContent('closed');
     expect(editorSurface).not.toHaveAttribute('aria-hidden', 'true');
-    expect(editorColumn()).toHaveStyle({ order: '3', width: '360px' });
+    expect(editorColumn()).toHaveStyle({ order: '4', width: '360px' });
 
     fireEvent.keyDown(screen.getByRole('separator', { name: 'Resize Edit column' }), {
       key: 'ArrowRight',
@@ -568,7 +569,7 @@ describe('linked panel projection', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Toggle Focus' }));
     await act(async () => Promise.resolve());
     expect(editorSurface).not.toHaveAttribute('aria-hidden', 'true');
-    expect(editorColumn()).toHaveStyle({ order: '3', width: '370px' });
+    expect(editorColumn()).toHaveStyle({ order: '4', width: '370px' });
 
     fireEvent.click(screen.getByRole('button', { name: 'Close variables' }));
     await act(async () => Promise.resolve());
@@ -874,7 +875,7 @@ describe('linked panel projection', () => {
     expect(
       document.querySelector('[data-rail-panel="editor"]')?.closest('.workspace-dock__column')
     ).toHaveStyle({
-      order: '3',
+      order: '4',
       width: '560px',
     });
 

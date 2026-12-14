@@ -19,6 +19,7 @@ export const LAYOUT_VERSION = 2 as const;
 export type PanelId =
   | 'agent'
   | 'navigator'
+  | 'pages'
   | 'variables'
   | 'add'
   | 'editor'
@@ -27,7 +28,14 @@ export type PanelId =
   | 'files';
 
 /** Panels controlled by linked mode's adjacent workspace toolbar buttons. */
-export const LINKED_PANEL_IDS = ['agent', 'navigator', 'variables', 'team', 'files'] as const;
+export const LINKED_PANEL_IDS = [
+  'agent',
+  'navigator',
+  'pages',
+  'variables',
+  'team',
+  'files',
+] as const;
 export type LinkedPanelId = (typeof LINKED_PANEL_IDS)[number];
 
 /** Whether this panel participates in linked toolbar-panel selection. */
@@ -93,6 +101,7 @@ export const PANEL_META: Record<PanelId, PanelMeta> = {
     defaultWidth: 240,
     minHeight: 160,
   },
+  pages: { label: 'Pages', minWidth: 180, maxWidth: 480, defaultWidth: 240, minHeight: 160 },
   variables: {
     label: 'Variables',
     minWidth: 180,
@@ -131,6 +140,7 @@ export const DEFAULT_LAYOUT: WorkspaceLayout = {
     { kind: 'panels', panels: [{ panel: 'agent', weight: 1 }] },
     { kind: 'panels', panels: [{ panel: 'variables', weight: 1 }] },
     { kind: 'panels', panels: [{ panel: 'navigator', weight: 1 }] },
+    { kind: 'panels', panels: [{ panel: 'pages', weight: 1 }] },
     { kind: 'panels', panels: [{ panel: 'add', weight: 1 }] },
     { kind: 'panels', panels: [{ panel: 'files', weight: 1 }] },
     { kind: 'preview' },
@@ -809,7 +819,7 @@ export const LAYOUT_PRESETS: LayoutPreset[] = [
         singleton('editor'),
         singleton('team'),
       ],
-      floating: ['navigator', 'variables', 'editor', 'team', 'files'],
+      floating: ['navigator', 'pages', 'variables', 'editor', 'team', 'files'],
     }),
   },
   {
@@ -826,7 +836,7 @@ export const LAYOUT_PRESETS: LayoutPreset[] = [
         singleton('agent'),
         singleton('team'),
       ],
-      floating: ['team'],
+      floating: ['pages', 'team'],
     }),
   },
   {
@@ -843,7 +853,7 @@ export const LAYOUT_PRESETS: LayoutPreset[] = [
         singleton('variables'),
         singleton('editor'),
       ],
-      floating: ['navigator', 'variables', 'editor'],
+      floating: ['navigator', 'pages', 'variables', 'editor'],
     }),
   },
   {
@@ -859,7 +869,7 @@ export const LAYOUT_PRESETS: LayoutPreset[] = [
         { kind: 'preview' },
         singleton('editor'),
       ],
-      floating: ['team', 'variables', 'editor', 'files'],
+      floating: ['pages', 'team', 'variables', 'editor', 'files'],
     }),
   },
 ];
@@ -880,6 +890,7 @@ export function layoutFromLegacyPreferences(prefs: LegacyPanelPreferences): Work
   const pinned: Record<PanelId, boolean> = {
     agent: prefs.agentPinned,
     navigator: prefs.navigatorPinned,
+    pages: false,
     variables: prefs.variablesPinned,
     add: false,
     editor: prefs.editorPinned,
