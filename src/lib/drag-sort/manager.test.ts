@@ -117,6 +117,60 @@ describe('DragSortManager', () => {
     manager.destroy();
   });
 
+  it('notifies the previous target when a newly hovered target is invalid', () => {
+    const { manager, elements } = setup({
+      reducedMotion: () => true,
+      canMove: (_destination, context) =>
+        context.target?.id === 'c' ? { allowed: false, reason: 'locked' } : { allowed: true },
+    });
+    const bUpdates = vi.fn();
+    const cUpdates = vi.fn();
+    manager.subscribe(bUpdates, 'b');
+    manager.subscribe(cUpdates, 'c');
+
+    manager.pointerDown('a', pointer('pointerdown', 1, 10, 10), elements[0].element);
+    manager.pointerMove(pointer('pointermove', 1, 10, 45));
+    expect(manager.getSnapshot().targetId).toBe('b');
+
+    bUpdates.mockClear();
+    cUpdates.mockClear();
+    manager.pointerMove(pointer('pointermove', 1, 10, 75));
+    expect(manager.getSnapshot().targetId).toBe('c');
+    expect(manager.getSnapshot().invalidReason).toBe('locked');
+    expect(bUpdates).toHaveBeenCalled();
+    expect(cUpdates).toHaveBeenCalled();
+
+    manager.destroy();
+  });
+
+  it('notifies a target-only anchor when the pointer clears it outside the source order', () => {
+    const { manager, elements } = setup({ reducedMotion: () => true });
+    const anchor = document.createElement('div');
+    document.body.append(anchor);
+    vi.spyOn(anchor, 'getBoundingClientRect').mockReturnValue(rect(90) as DOMRect);
+    manager.registerItem({
+      id: 'root-anchor',
+      index: 3,
+      group: 'list',
+      element: anchor,
+      target: anchor,
+      targetOnly: true,
+    });
+    const anchorUpdates = vi.fn();
+    manager.subscribe(anchorUpdates, 'root-anchor');
+
+    manager.pointerDown('a', pointer('pointerdown', 1, 10, 10), elements[0].element);
+    manager.pointerMove(pointer('pointermove', 1, 10, 95));
+    expect(manager.getSnapshot().targetId).toBe('root-anchor');
+
+    anchorUpdates.mockClear();
+    manager.pointerMove(pointer('pointermove', 1, 300, 95));
+    expect(manager.getSnapshot().targetId).toBeNull();
+    expect(anchorUpdates).toHaveBeenCalled();
+
+    manager.destroy();
+  });
+
   it('commits an adapter-reported hierarchy change when flat order is unchanged', () => {
     const moves = vi.fn();
     const { manager, elements } = setup({

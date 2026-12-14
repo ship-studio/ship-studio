@@ -85,7 +85,7 @@ function stackedLayout() {
 }
 
 function panelColumn(
-  panel: 'agent' | 'navigator' | 'editor' | 'variables' | 'team',
+  panel: 'agent' | 'navigator' | 'editor' | 'variables' | 'team' | 'files',
   layout: WorkspaceLayout = readProjectLayout(PROJECT)
 ) {
   return layout.columns.find(
@@ -98,7 +98,7 @@ describe('what the palette offers', () => {
   it('has a dock/float and a move for every panel', () => {
     mount();
     const ids = offered().map((command) => command.id);
-    for (const panel of ['agent', 'navigator', 'variables', 'editor', 'team']) {
+    for (const panel of ['agent', 'navigator', 'variables', 'editor', 'team', 'files']) {
       expect(ids).toContain(`layout.dock.${panel}`);
       expect(ids).toContain(`layout.move.${panel}`);
     }

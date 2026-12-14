@@ -100,7 +100,7 @@ function v2Layout(columns: unknown[], floating: PanelId[] = []) {
     }
   }
   const missing = (
-    ['agent', 'navigator', 'variables', 'editor', 'team', 'assets'] as PanelId[]
+    ['agent', 'navigator', 'variables', 'editor', 'team', 'assets', 'files'] as PanelId[]
   ).filter((panel) => !known.has(panel));
   return {
     version: 2,
@@ -235,6 +235,7 @@ function LinkedPanelWorkspace({
     editor: false,
     team: true,
     assets: false,
+    files: false,
   });
   const closePanel = (panel: PanelId) =>
     setOpenPanels((current) => ({ ...current, [panel]: false }));

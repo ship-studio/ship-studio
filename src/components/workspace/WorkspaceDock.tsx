@@ -403,6 +403,7 @@ function WorkspaceDockColumn({
     editor: useDefaultWidth('editor'),
     team: useDefaultWidth('team'),
     assets: useDefaultWidth('assets'),
+    files: useDefaultWidth('files'),
   };
   const railColumnRef = useRef<HTMLDivElement>(null);
   const slotRefs = useRef(new Map<PanelId, HTMLDivElement>());

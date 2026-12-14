@@ -1,16 +1,28 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { useCallback, useRef, useState } from 'react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FileContent, FileEntry } from '../../lib/code';
 import type { VariableRow } from '../../hooks/useCssVariables';
 import { VariablesPanel } from './VariablesPanel';
-import { CodeTab } from '../code/CodeTab';
+import { CodeWorkspaceSurfaces } from '../code/CodeWorkspaceSurfaces';
+import { PanelDockProvider } from '../../contexts/PanelDockContext';
+import { WorkspaceDock } from '../workspace/WorkspaceDock';
 import { listProjectFiles, readProjectFile } from '../../lib/code';
 import { resolveCssSourceLine } from '../../lib/cssCascade';
 
 const { registeredCommands } = vi.hoisted(() => ({
   registeredCommands: [] as Array<{ id: string; run: () => void | Promise<void> }>,
 }));
+
+class TestResizeObserver {
+  constructor(_callback: ResizeObserverCallback) {}
+  observe() {}
+  disconnect() {}
+}
+
+beforeAll(() => {
+  vi.stubGlobal('ResizeObserver', TestResizeObserver);
+});
 
 vi.mock('../../lib/code', async (importActual) => {
   const actual = await importActual<typeof import('../../lib/code')>();
@@ -108,15 +120,25 @@ function SourceNavigationHandoff() {
   }, []);
 
   return (
-    <>
+    <PanelDockProvider projectPath="/project">
+      <WorkspaceDock preview={<div />}>
+        <CodeWorkspaceSurfaces
+          projectPath="/project"
+          filesPanelVisible={workspaceTab === 'code'}
+          onCloseFilesPanel={() => setWorkspaceTab('preview')}
+          onFileSelected={() => setWorkspaceTab('code')}
+          workspaceTab={workspaceTab}
+          onSendToAgent={() => undefined}
+          revealTarget={codeTarget}
+        />
+      </WorkspaceDock>
       <VariablesPanel
         variablesState={variablesState}
         projectPath="/project"
         onClose={vi.fn()}
         onOpenInCode={openInCode}
       />
-      {workspaceTab === 'code' && <CodeTab projectPath="/project" revealTarget={codeTarget} />}
-    </>
+    </PanelDockProvider>
   );
 }
 

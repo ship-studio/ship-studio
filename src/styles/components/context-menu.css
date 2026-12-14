@@ -68,6 +68,39 @@
   padding-inline-start: var(--spacing-xl);
 }
 
+.ss-context-menu__submenu-trigger {
+  justify-content: space-between;
+}
+
+.ss-context-menu__submenu-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-sm);
+}
+
+.ss-context-menu__submenu-arrow {
+  margin-inline-start: var(--spacing-lg);
+  color: var(--text-muted);
+}
+
+.ss-context-menu__submenu {
+  max-height: var(--context-menu-submenu-max-height);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.ss-context-menu__item .file-tree-context-menu__folder-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ss-context-menu__submenu > .ss-context-menu__item {
+  flex-shrink: 0;
+}
+
 .ss-context-menu__item:disabled,
 .ss-context-menu__item[aria-disabled='true'] {
   opacity: var(--button-disabled-opacity);

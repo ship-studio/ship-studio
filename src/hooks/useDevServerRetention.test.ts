@@ -9,6 +9,7 @@ type Props = {
   workspaceTab: string;
   isPreviewHidden: boolean;
   currentProjectPath: string | null;
+  retainedProjectPath?: string | null;
 };
 
 function setup(initial: Props) {
@@ -40,6 +41,24 @@ describe('useDevServerRetention', () => {
     const { rerender, stopAllServersExcept } = setup(previewA);
     expect(stopAllServersExcept).toHaveBeenLastCalledWith('/a');
     rerender({ ...previewA, workspaceTab: 'code' });
+    expect(stopAllServersExcept).toHaveBeenLastCalledWith(null);
+  });
+
+  it('retains the active project while Variables is open over Code, scoped to that project', () => {
+    const { rerender, stopAllServersExcept } = setup({
+      ...previewA,
+      workspaceTab: 'code',
+      retainedProjectPath: '/a',
+    });
+    expect(stopAllServersExcept).toHaveBeenLastCalledWith('/a');
+    rerender({
+      ...previewA,
+      workspaceTab: 'code',
+      currentProjectPath: '/b',
+      retainedProjectPath: '/a',
+    });
+    expect(stopAllServersExcept).toHaveBeenLastCalledWith(null);
+    rerender({ ...previewA, workspaceTab: 'code', retainedProjectPath: null });
     expect(stopAllServersExcept).toHaveBeenLastCalledWith(null);
   });
 

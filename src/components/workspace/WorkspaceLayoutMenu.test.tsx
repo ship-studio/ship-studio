@@ -65,7 +65,10 @@ async function openMenu(layout?: unknown) {
       floating?: string[];
       [key: string]: unknown;
     };
-    if (Array.isArray(complete.order)) complete.order = [...complete.order];
+    if (Array.isArray(complete.order)) {
+      complete.order = [...complete.order];
+      if (!complete.order.includes('files')) complete.order.push('files');
+    }
     if (Array.isArray(complete.columns)) complete.columns = [...complete.columns];
     if (Array.isArray(complete.order) && !complete.order.includes('assets')) {
       const previewIndex = complete.order.indexOf(PREVIEW);
@@ -238,9 +241,7 @@ describe('the menu', () => {
       widths: {},
     });
     expect(within(row('Agent')).getByRole('button', { name: 'Move Agent left' })).toBeDisabled();
-    expect(
-      within(row('Variables')).getByRole('button', { name: 'Move Variables right' })
-    ).toBeDisabled();
+    expect(within(row('Files')).getByRole('button', { name: 'Move Files right' })).toBeDisabled();
   });
 
   it('floats and re-docks a panel, and the pin says which it is', async () => {
@@ -296,6 +297,7 @@ describe('the menu', () => {
         'variables',
         'navigator',
         'add',
+        'files',
         PREVIEW,
         'agent',
         'editor',
@@ -414,6 +416,7 @@ describe('the spatial implementation switch', () => {
         },
         { kind: 'preview' },
         { kind: 'panels', panels: [{ panel: 'editor', weight: 1 }] },
+        { kind: 'panels', panels: [{ panel: 'files', weight: 1 }] },
       ],
       floating: [],
     };
@@ -433,6 +436,7 @@ describe('the spatial implementation switch', () => {
         },
         { kind: 'preview' },
         { kind: 'panels', panels: [{ panel: 'editor', weight: 1 }] },
+        { kind: 'panels', panels: [{ panel: 'files', weight: 1 }] },
       ],
       floating: ['agent'],
     };
@@ -447,6 +451,7 @@ describe('the spatial implementation switch', () => {
         { kind: 'panels', panels: [{ panel: 'add', weight: 1 }] },
         { kind: 'preview' },
         { kind: 'panels', panels: [{ panel: 'editor', weight: 1 }] },
+        { kind: 'panels', panels: [{ panel: 'files', weight: 1 }] },
         { kind: 'panels', panels: [{ panel: 'variables', weight: 1 }] },
         { kind: 'panels', panels: [{ panel: 'team', weight: 1 }] },
       ],
@@ -477,7 +482,7 @@ describe('the spatial implementation switch', () => {
         { kind: 'preview' },
         { kind: 'panels', panels: [{ panel: 'editor', weight: 1 }] },
       ],
-      floating: ['agent', 'team', 'variables'],
+      floating: ['agent', 'team', 'variables', 'files'],
     });
 
     const canvas = screen.getByRole('group', { name: 'Workspace columns' });
@@ -566,6 +571,7 @@ describe('the spatial implementation switch', () => {
         'add',
         PREVIEW,
         'editor',
+        'files',
         'variables',
         'team',
         'assets',
@@ -605,6 +611,7 @@ describe('the spatial implementation switch', () => {
         PREVIEW,
         'editor',
         'agent',
+        'files',
         'variables',
         'team',
         'assets',
@@ -653,6 +660,7 @@ describe('the spatial implementation switch', () => {
         PREVIEW,
         'editor',
         'agent',
+        'files',
         'variables',
         'team',
         'assets',
@@ -695,6 +703,7 @@ describe('the spatial implementation switch', () => {
         PREVIEW,
         'agent',
         'editor',
+        'files',
         'variables',
         'team',
         'assets',
@@ -757,6 +766,7 @@ describe('the spatial implementation switch', () => {
         'editor',
         'add',
         PREVIEW,
+        'files',
         'variables',
         'team',
         'assets',
@@ -913,6 +923,7 @@ describe('the spatial implementation switch', () => {
         'add',
         PREVIEW,
         'editor',
+        'files',
         'variables',
         'team',
         'assets',
@@ -953,6 +964,7 @@ describe('the spatial implementation switch', () => {
         'agent',
         PREVIEW,
         'editor',
+        'files',
         'variables',
         'team',
         'assets',
@@ -1222,6 +1234,8 @@ describe('the spatial implementation switch', () => {
       'workspace-layout-side-right',
       'workspace-layout-column-editor',
       'workspace-layout-panel-editor',
+      'workspace-layout-column-files',
+      'workspace-layout-panel-files',
       'workspace-layout-column-assets',
       'workspace-layout-panel-assets',
       'workspace-layout-panel-agent',

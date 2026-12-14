@@ -260,15 +260,23 @@ const WorkspaceViewInner = memo(function WorkspaceViewInner({
 
   // Jump-to-code: when set, the Code tab opens this file and highlights the line.
   // Driven by openInCode (e.g. the visual editor's source links / usage modal).
-  const [codeTarget, setCodeTarget] = useState<CodeRevealTarget | null>(null);
+  const [codeTarget, setCodeTarget] = useState<(CodeRevealTarget & { projectPath: string }) | null>(
+    null
+  );
   const codeRequestIdRef = useRef(0);
   const openInCode = useCallback(
     (file: string, line: number, range?: CodeRevealTarget['range']) => {
       codeRequestIdRef.current += 1;
-      setCodeTarget({ file, line, range, requestId: codeRequestIdRef.current });
+      setCodeTarget({
+        projectPath: currentProject.path,
+        file,
+        line,
+        range,
+        requestId: codeRequestIdRef.current,
+      });
       setWorkspaceTab('code');
     },
-    [setWorkspaceTab]
+    [currentProject.path, setWorkspaceTab]
   ) satisfies OpenInCode;
 
   // Split view is only meaningful when focus mode is on AND the current
@@ -388,6 +396,27 @@ const WorkspaceViewInner = memo(function WorkspaceViewInner({
   // the device mirror (which captures a simulator, not localhost) or projects
   // with no preview at all.
   const previewVisible = isWebProject && workspaceTab === 'preview' && !isPreviewHidden;
+  const [filesPanelOverride, setFilesPanelOverride] = useState<boolean | null>(() => {
+    try {
+      const saved = localStorage.getItem('filesPanelVisible');
+      return saved === null ? null : saved === 'true';
+    } catch {
+      return null;
+    }
+  });
+  const setFilesPanelVisible = useCallback((visible: boolean) => {
+    try {
+      localStorage.setItem('filesPanelVisible', String(visible));
+    } catch {
+      // Keep the panel preference for this workspace session when storage is unavailable.
+    }
+    setFilesPanelOverride(visible);
+  }, []);
+  const filesPanelVisible = filesPanelOverride ?? (projectTypeResolved && !hasPreview);
+  const toggleFilesPanel = useCallback(
+    () => setFilesPanelVisible(!filesPanelVisible),
+    [filesPanelVisible, setFilesPanelVisible]
+  );
 
   // Listen for native menu accelerators (Cmd+Shift+S / Cmd+Shift+C).
   // Native accelerators work even when the cross-origin preview iframe has focus,
@@ -517,7 +546,9 @@ const WorkspaceViewInner = memo(function WorkspaceViewInner({
     setElementTreeVisible(false);
   }, [setElementTreeVisible]);
   const elementTreeAvailable =
-    workspaceTab === 'preview' && !isPreviewHidden && elementTreePreviewAvailable;
+    (workspaceTab === 'preview' || workspaceTab === 'code') &&
+    !isPreviewHidden &&
+    elementTreePreviewAvailable;
   const elementTreePanelVisible = elementTreeAvailable && elementTreeVisible;
   const variablesPanelDocked = isDocked(dock.layout, 'variables');
   const toggleVariablesPanelDocked = useCallback(
@@ -553,6 +584,10 @@ const WorkspaceViewInner = memo(function WorkspaceViewInner({
       toggle();
     },
     [activePanel, setActivePanel, singlePanelModeEnabled]
+  );
+  const toggleFilesPanelFromToolbar = useCallback(
+    () => toggleWorkspacePanel('files', filesPanelVisible, toggleFilesPanel),
+    [filesPanelVisible, toggleFilesPanel, toggleWorkspacePanel]
   );
   const toggleAgentPanelFromToolbar = useCallback(
     () => toggleWorkspacePanel('agent', !isAgentPanelHidden, toggleAgentPanel),
@@ -605,10 +640,15 @@ const WorkspaceViewInner = memo(function WorkspaceViewInner({
     togglePanelLinking: dock.toggleSinglePanelMode,
     showPreviewLogs,
     togglePreviewLogs,
+    filesPanelVisible:
+      filesPanelVisible && (!dock.singlePanelModeEnabled || dock.activePanel === 'files'),
+    isFocusMode: isPreviewHidden,
+    toggleFilesPanel: toggleFilesPanelFromToolbar,
   });
 
   useWorkspaceShortcutControls({
     previewRef,
+    workspaceTab,
     hasPreview,
     projectTypeResolved,
     setIsPreviewHidden,
@@ -816,6 +856,8 @@ const WorkspaceViewInner = memo(function WorkspaceViewInner({
     onToggleVariablesPanel: toggleVariablesPanelFromToolbar,
     panelLinkingEnabled: dock.singlePanelModeEnabled,
     onTogglePanelLinking: dock.toggleSinglePanelMode,
+    filesPanelVisible,
+    onToggleFilesPanel: toggleFilesPanelFromToolbar,
     layoutMenu: <WorkspaceLayoutMenu />,
     teamPresence: team.presence,
     modes: modesNode,
@@ -1045,6 +1087,12 @@ const WorkspaceViewInner = memo(function WorkspaceViewInner({
                       onRunInstall={onRunInstall}
                       openInCode={openInCode}
                       codeTarget={codeTarget}
+                      filesPanelVisible={
+                        filesPanelVisible &&
+                        (!dock.singlePanelModeEnabled || dock.activePanel === 'files')
+                      }
+                      closeFilesPanel={() => setFilesPanelVisible(false)}
+                      onFileSelected={() => setWorkspaceTab('code')}
                       canUndo={canUndo}
                       canRedo={canRedo}
                       undoTitle={undoTitle}

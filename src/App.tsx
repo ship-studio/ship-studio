@@ -135,6 +135,7 @@ function AppContents({ initialProjectPath }: AppProps) {
   const keepDevServersRunning = useKeepDevServersRunning();
   const { openAccountSelect, accountSelectProps } = useAccountSelectNavigation(view, setView);
   const [currentProject, setCurrentProject] = useState<Project | null>(null);
+  const [variablesRetentionPath, setVariablesRetentionPath] = useState<string | null>(null);
   const [isSidebarHidden, setIsSidebarHidden] = useState(false);
   const [compactWorkspaceToolbarEnabled, updateCompactWorkspaceToolbar] =
     useCompactWorkspaceToolbar();
@@ -506,6 +507,7 @@ function AppContents({ initialProjectPath }: AppProps) {
     workspaceTab,
     isPreviewHidden,
     currentProjectPath: currentProject?.path ?? null,
+    retainedProjectPath: variablesRetentionPath,
     serverLifecycleVersion,
     stopAllServersExcept,
     startCurrentDevServer: handleStartDevServer,
@@ -989,6 +991,7 @@ function AppContents({ initialProjectPath }: AppProps) {
       setIsPreviewHidden,
       workspaceTab,
       setWorkspaceTab,
+      onVariablesRetentionPathChange: setVariablesRetentionPath,
     }),
     [
       showHealthLogs,
@@ -997,6 +1000,7 @@ function AppContents({ initialProjectPath }: AppProps) {
       setIsPreviewHidden,
       workspaceTab,
       setWorkspaceTab,
+      setVariablesRetentionPath,
     ]
   );
 

@@ -37,6 +37,8 @@ function headerProps(): WorkspaceHeaderProps {
     elementTreeVisible: false,
     elementTreeAvailable: true,
     onToggleElementTree: vi.fn(),
+    filesPanelVisible: false,
+    onToggleFilesPanel: vi.fn(),
     agentPanelVisible: false,
     onToggleAgentPanel: vi.fn(),
     variablesPanelVisible: false,

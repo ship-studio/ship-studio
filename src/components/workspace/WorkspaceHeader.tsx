@@ -34,6 +34,7 @@ import {
   AgentsIcon,
   BellIcon,
   ElementsIcon,
+  FilesPanelIcon,
   ElementLinkIcon,
   FolderOpenIcon,
   HomeIcon,
@@ -92,6 +93,8 @@ export interface WorkspaceHeaderProps {
   variablesPanelVisible: boolean;
   variablesPanelAvailable: boolean;
   onToggleVariablesPanel: () => void;
+  filesPanelVisible: boolean;
+  onToggleFilesPanel: () => void;
   panelLinkingEnabled: boolean;
   onTogglePanelLinking: () => void;
 
@@ -316,6 +319,8 @@ export function WorkspaceHeader({
   variablesPanelVisible,
   variablesPanelAvailable,
   onToggleVariablesPanel,
+  filesPanelVisible,
+  onToggleFilesPanel,
   panelLinkingEnabled,
   onTogglePanelLinking,
   headerExtras,
@@ -549,6 +554,17 @@ export function WorkspaceHeader({
         data-education-id="assets-button"
         data-workspace-panel="assets"
         leftIcon={<ImageIcon size={16} />}
+      />
+      <ToggleButton
+        variant={filesPanelVisible && !isFocusMode ? 'secondary' : 'default'}
+        className="workspace-panel-toggle"
+        pressed={filesPanelVisible && !isFocusMode}
+        onClick={onToggleFilesPanel}
+        disabled={isFocusMode}
+        title={isFocusMode ? 'Files are hidden in Focus mode' : 'Files'}
+        leftIcon={<FilesPanelIcon size={16} />}
+        aria-label="Files"
+        data-workspace-panel="files"
       />
       {teamPresence}
       {headerExtras}

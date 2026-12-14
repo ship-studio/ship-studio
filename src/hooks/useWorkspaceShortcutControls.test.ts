@@ -43,6 +43,7 @@ function renderControls(
   return renderHook(() =>
     useWorkspaceShortcutControls({
       previewRef: { current: null },
+      workspaceTab: 'preview',
       hasPreview: true,
       projectTypeResolved: true,
       setIsPreviewHidden: vi.fn(),

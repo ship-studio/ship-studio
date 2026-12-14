@@ -16,10 +16,18 @@
 export const LAYOUT_VERSION = 2 as const;
 
 /** A panel that can be arranged. Preview is the unstackable centre surface. */
-export type PanelId = 'agent' | 'navigator' | 'variables' | 'add' | 'editor' | 'team' | 'assets';
+export type PanelId =
+  | 'agent'
+  | 'navigator'
+  | 'variables'
+  | 'add'
+  | 'editor'
+  | 'team'
+  | 'assets'
+  | 'files';
 
 /** Panels controlled by linked mode's adjacent workspace toolbar buttons. */
-export const LINKED_PANEL_IDS = ['agent', 'navigator', 'variables', 'team'] as const;
+export const LINKED_PANEL_IDS = ['agent', 'navigator', 'variables', 'team', 'files'] as const;
 export type LinkedPanelId = (typeof LINKED_PANEL_IDS)[number];
 
 /** Whether this panel participates in linked toolbar-panel selection. */
@@ -96,6 +104,7 @@ export const PANEL_META: Record<PanelId, PanelMeta> = {
   editor: { label: 'Edit', minWidth: 220, maxWidth: 560, defaultWidth: 300, minHeight: 180 },
   team: { label: 'Team', minWidth: 320, maxWidth: 720, defaultWidth: 420, minHeight: 240 },
   assets: { label: 'Assets', minWidth: 220, maxWidth: 560, defaultWidth: 300, minHeight: 180 },
+  files: { label: 'Files', minWidth: 180, maxWidth: 480, defaultWidth: 240, minHeight: 160 },
 };
 
 export const PANEL_IDS = Object.keys(PANEL_META) as PanelId[];
@@ -123,6 +132,7 @@ export const DEFAULT_LAYOUT: WorkspaceLayout = {
     { kind: 'panels', panels: [{ panel: 'variables', weight: 1 }] },
     { kind: 'panels', panels: [{ panel: 'navigator', weight: 1 }] },
     { kind: 'panels', panels: [{ panel: 'add', weight: 1 }] },
+    { kind: 'panels', panels: [{ panel: 'files', weight: 1 }] },
     { kind: 'preview' },
     { kind: 'panels', panels: [{ panel: 'editor', weight: 1 }] },
   ],
@@ -799,7 +809,7 @@ export const LAYOUT_PRESETS: LayoutPreset[] = [
         singleton('editor'),
         singleton('team'),
       ],
-      floating: ['navigator', 'variables', 'editor', 'team'],
+      floating: ['navigator', 'variables', 'editor', 'team', 'files'],
     }),
   },
   {
@@ -849,7 +859,7 @@ export const LAYOUT_PRESETS: LayoutPreset[] = [
         { kind: 'preview' },
         singleton('editor'),
       ],
-      floating: ['team', 'variables', 'editor'],
+      floating: ['team', 'variables', 'editor', 'files'],
     }),
   },
 ];
@@ -875,6 +885,7 @@ export function layoutFromLegacyPreferences(prefs: LegacyPanelPreferences): Work
     editor: prefs.editorPinned,
     team: prefs.teamPinned,
     assets: true,
+    files: true,
   };
   const columns = cloneColumns(DEFAULT_LAYOUT.columns);
   for (const column of columns) {

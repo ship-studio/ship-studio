@@ -30,6 +30,9 @@ describe('useWorkspacePanelCommands', () => {
           togglePanelLinking,
           showPreviewLogs: false,
           togglePreviewLogs: vi.fn(),
+          filesPanelVisible: false,
+          isFocusMode: false,
+          toggleFilesPanel: vi.fn(),
         }),
       { initialProps: { panelLinkingEnabled: false } }
     );

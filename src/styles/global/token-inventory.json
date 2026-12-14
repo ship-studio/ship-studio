@@ -155,7 +155,7 @@
       "owner": "plugin-compatibility",
       "status": "compatibility",
       "pluginStable": true,
-      "consumerCount": 1
+      "consumerCount": 2
     },
     {
       "name": "--error-light",
@@ -551,7 +551,7 @@
       "owner": "global/component",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 33
+      "consumerCount": 37
     },
     {
       "name": "--size-control-compact",
@@ -834,6 +834,15 @@
     },
     {
       "name": "--context-menu-max-width",
+      "definitionFile": "src/styles/global/tokens-components.css",
+      "layer": "components",
+      "owner": "global/component",
+      "status": "canonical",
+      "pluginStable": false,
+      "consumerCount": 1
+    },
+    {
+      "name": "--context-menu-submenu-max-height",
       "definitionFile": "src/styles/global/tokens-components.css",
       "layer": "components",
       "owner": "global/component",
@@ -2828,7 +2837,7 @@
       "owner": "GlobalOverlay",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 1
+      "consumerCount": 4
     },
     {
       "name": "--drag-sort-overlay-shadow",
@@ -4547,7 +4556,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": true,
-      "consumerCount": 420
+      "consumerCount": 419
     },
     {
       "name": "--text-muted",
@@ -4556,7 +4565,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": true,
-      "consumerCount": 715
+      "consumerCount": 716
     },
     {
       "name": "--text-faint",
@@ -4601,7 +4610,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 451
+      "consumerCount": 450
     },
     {
       "name": "--border-subtle",
@@ -4637,7 +4646,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 217
+      "consumerCount": 221
     },
     {
       "name": "--border-width-emphasis",
@@ -4655,7 +4664,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 231
+      "consumerCount": 235
     },
     {
       "name": "--accent-active-hover",
@@ -5231,7 +5240,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 204
+      "consumerCount": 211
     },
     {
       "name": "--spacing-xs",
@@ -5240,7 +5249,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 517
+      "consumerCount": 525
     },
     {
       "name": "--spacing-sm",
@@ -5249,7 +5258,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 572
+      "consumerCount": 576
     },
     {
       "name": "--spacing-md",
@@ -5258,7 +5267,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 429
+      "consumerCount": 433
     },
     {
       "name": "--spacing-lg",
@@ -5267,7 +5276,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 176
+      "consumerCount": 178
     },
     {
       "name": "--spacing-xl",
@@ -5276,7 +5285,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 81
+      "consumerCount": 82
     },
     {
       "name": "--spacing-2xl",
@@ -5321,7 +5330,7 @@
       "owner": "global/semantic",
       "status": "canonical",
       "pluginStable": false,
-      "consumerCount": 202
+      "consumerCount": 203
     },
     {
       "name": "--radius-lg",
