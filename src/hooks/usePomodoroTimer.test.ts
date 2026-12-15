@@ -1,6 +1,7 @@
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { loadNotificationSettings, playSound } from '../lib/sounds';
 import {
   DEFAULT_POMODORO_SETTINGS,
   createInitialPomodoroState,
@@ -9,6 +10,11 @@ import {
   restorePomodoroState,
   usePomodoroTimer,
 } from './usePomodoroTimer';
+
+vi.mock('../lib/sounds', () => ({
+  loadNotificationSettings: vi.fn(),
+  playSound: vi.fn(),
+}));
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -223,6 +229,79 @@ describe('usePomodoroTimer persistence', () => {
     expect(restarted.remainingSeconds).toBe(1490);
     const resumed = pomodoroReducer(restarted, { type: 'start', now: Date.now() });
     expect(resumed.targetTimestamp).toBe(Date.now() + 1490_000);
+  });
+});
+
+describe('usePomodoroTimer completion feedback', () => {
+  const sound = { type: 'preset', preset: 'ding' } as const;
+  const notify = vi.fn();
+  let useTimer: typeof usePomodoroTimer;
+
+  beforeEach(async () => {
+    localStorage.clear();
+    vi.resetModules();
+    ({ usePomodoroTimer: useTimer } = await import('./usePomodoroTimer'));
+    vi.mocked(loadNotificationSettings).mockReturnValue({ enabled: true, sound });
+    vi.stubGlobal('Notification', Object.assign(notify, { permission: 'granted' }));
+  });
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([false, true])('delivers live completion once (after remount: %s)', async (remount) => {
+    const first = renderHook(useTimer);
+    act(() => first.result.current.start());
+    if (remount) first.unmount();
+
+    vi.setSystemTime(Date.now() + 25 * 60_000);
+    await act(() => vi.advanceTimersByTime(250));
+    const completed = remount ? renderHook(useTimer) : first;
+    expect(completed.result.current.state).toMatchObject({
+      status: 'complete',
+      completedFocusCount: 1,
+    });
+    expect(playSound).toHaveBeenCalledWith(sound);
+    expect(notify).toHaveBeenCalledWith('Focus complete', { body: 'Ready for a short break' });
+
+    completed.unmount();
+    renderHook(useTimer);
+    expect(playSound).toHaveBeenCalledOnce();
+    expect(notify).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    [false, 'granted'],
+    [true, 'denied'],
+  ] as const)(
+    'respects sound enabled %s and notification permission %s',
+    async (enabled, permission) => {
+      vi.mocked(loadNotificationSettings).mockReturnValue({ enabled, sound });
+      Object.assign(notify, { permission });
+      const timer = renderHook(useTimer);
+      act(() => timer.result.current.start());
+      vi.setSystemTime(Date.now() + 25 * 60_000);
+      await act(() => vi.advanceTimersByTime(250));
+
+      expect(playSound).toHaveBeenCalledTimes(enabled ? 1 : 0);
+      expect(notify).toHaveBeenCalledTimes(permission === 'granted' ? 1 : 0);
+    }
+  );
+
+  it('does not deliver feedback for a completed checkpoint after restart', () => {
+    localStorage.setItem(
+      'ss:pomodoro:v1',
+      JSON.stringify({
+        ...createInitialPomodoroState(),
+        status: 'complete',
+        remainingSeconds: 0,
+        completedFocusCount: 1,
+        needsAttention: true,
+      })
+    );
+
+    const { result } = renderHook(useTimer);
+    expect(result.current.state.status).toBe('complete');
+    expect(playSound).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
   });
 });
 

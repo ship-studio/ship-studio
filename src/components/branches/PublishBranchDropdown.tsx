@@ -14,7 +14,7 @@ import { ProjectGitHubStatus, hasPushableRemote, remoteLabel } from '../../lib/g
 import { publishBranch } from '../../lib/branches';
 import { ChevronIcon, BranchIcon, SuccessIcon, ErrorIcon, PushIcon } from '@/components/icons';
 import { Spinner } from '../primitives/Spinner';
-import { useClickOutside } from '../../hooks/useClickOutside';
+import { useClickOutside, type ClickOutsideSource } from '../../hooks/useClickOutside';
 import { logger } from '../../lib/logger';
 import { trackEvent, trackError } from '../../lib/analytics';
 import { useOptionalToast } from '../../contexts/ToastContext';
@@ -159,11 +159,14 @@ export function PublishBranchDropdown({
     }
   }, [forceOpen, hasGitHubRepo, onForceOpenHandled, setOpen]);
 
-  // Close dropdown when clicking outside
-  const closeDropdown = useCallback(() => {
-    setOpen(false);
-    onModalClose?.();
-  }, [onModalClose, setOpen]);
+  const closeDropdown = useCallback(
+    (source: ClickOutsideSource) => {
+      setOpen(false);
+      // The preview already owns focus when the iframe triggers dismissal.
+      if (source === 'mouse') onModalClose?.();
+    },
+    [onModalClose, setOpen]
+  );
   const clickOutsideExclusions = excludeClickOutsideSelector
     ? `${excludeClickOutsideSelector}, .modal-frame-overlay, .cf-modal-overlay`
     : '.modal-frame-overlay, .cf-modal-overlay';

@@ -1,8 +1,9 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { getSnapshot } from '../../commands/registry';
+import { matchesContext } from '../../commands/types';
 import type { PomodoroState } from '../../hooks/usePomodoroTimer';
-import { loadNotificationSettings, playSound } from '../../lib/sounds';
 import { PomodoroTimer } from './PomodoroTimer';
 
 const actions = {
@@ -33,11 +34,6 @@ vi.mock('../../hooks/usePomodoroTimer', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../hooks/usePomodoroTimer')>();
   return { ...actual, usePomodoroTimer: () => timer };
 });
-vi.mock('../../lib/sounds', () => ({
-  loadNotificationSettings: vi.fn(() => ({ enabled: true, sound: {} })),
-  playSound: vi.fn(),
-}));
-
 describe('PomodoroTimer', () => {
   beforeEach(() => {
     timer = { state: initial, remainingSeconds: 1500, ...actions };
@@ -88,18 +84,55 @@ describe('PomodoroTimer', () => {
     expect(actions.startNext).toHaveBeenCalled();
   });
 
-  it('edits and saves settings', async () => {
+  it.each([
+    ['100', '10'],
+    ['1e2', '1e1'],
+  ])('saves duration %s and cycle length %s', async (duration, cycleLength) => {
     const user = userEvent.setup();
     render(<PomodoroTimer />);
     await user.click(screen.getByRole('button', { name: 'Open Pomodoro timer' }));
     await user.click(screen.getByRole('button', { name: 'Timer settings' }));
-    expect(screen.getByLabelText('Short break minutes')).toHaveValue(5);
-    await user.clear(screen.getByLabelText('Focus minutes'));
-    await user.type(screen.getByLabelText('Focus minutes'), '40');
+    for (const label of ['Focus minutes', 'Short break minutes', 'Long break minutes']) {
+      fireEvent.change(screen.getByLabelText(label), { target: { value: duration } });
+    }
+    fireEvent.change(screen.getByLabelText('Sessions before long break'), {
+      target: { value: cycleLength },
+    });
     await user.click(screen.getByRole('button', { name: 'Save settings' }));
-    expect(actions.updateSettings).toHaveBeenCalledWith(
-      expect.objectContaining({ focusMinutes: 40 })
-    );
+    expect(actions.updateSettings).toHaveBeenCalledWith({
+      focusMinutes: 100,
+      shortBreakMinutes: 100,
+      longBreakMinutes: 100,
+      sessionsBeforeLongBreak: 10,
+    });
+  });
+
+  it('updates the project palette as the timer state changes', async () => {
+    const { rerender } = render(<PomodoroTimer />);
+    const project = { kind: 'project', currentProjectName: 'Example' } as const;
+    const home = { kind: 'home', currentProjectName: null } as const;
+
+    for (const [status, action, handler, canReset] of [
+      ['idle', 'start', actions.start, false],
+      ['running', 'pause', actions.pause, true],
+      ['paused', 'resume', actions.start, true],
+      ['complete', 'startNext', actions.startNext, false],
+    ] as const) {
+      timer = { ...timer, state: { ...initial, status } };
+      rerender(<PomodoroTimer />);
+
+      const commands = getSnapshot().filter(({ id }) => id.startsWith('pomodoro.'));
+      expect(commands.some(({ when }) => matchesContext(when, home))).toBe(false);
+      const available = commands.filter(({ when }) => matchesContext(when, project));
+      expect(available.map(({ id }) => id)).toEqual([
+        'pomodoro.open',
+        `pomodoro.${action}`,
+        ...(canReset ? ['pomodoro.reset'] : []),
+      ]);
+      await available.find(({ id }) => id === `pomodoro.${action}`)?.run();
+      expect(handler).toHaveBeenCalledOnce();
+      handler.mockClear();
+    }
   });
 
   it('closes on Escape and restores focus', async () => {
@@ -133,32 +166,13 @@ describe('PomodoroTimer', () => {
         <iframe title="Project preview" />
       </>
     );
+    const preview = screen.getByTitle('Project preview');
     for (let attempt = 0; attempt < 2; attempt++) {
       await user.click(screen.getByRole('button', { name: 'Open Pomodoro timer' }));
-      screen.getByTitle('Project preview').focus();
+      preview.focus();
       fireEvent(window, new Event('blur'));
       await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+      expect(preview).toHaveFocus();
     }
-  });
-
-  it('sends completion feedback once only on a running-to-complete transition', () => {
-    const notify = vi.fn();
-    vi.stubGlobal('Notification', Object.assign(notify, { permission: 'granted' }));
-    timer = { ...timer, state: { ...initial, status: 'running' } };
-    const { rerender } = render(<PomodoroTimer />);
-
-    timer = {
-      ...timer,
-      state: { ...initial, status: 'complete', completedFocusCount: 1, needsAttention: true },
-      remainingSeconds: 0,
-    };
-    rerender(<PomodoroTimer />);
-    rerender(<PomodoroTimer />);
-
-    expect(loadNotificationSettings).toHaveBeenCalledOnce();
-    expect(playSound).toHaveBeenCalledOnce();
-    expect(notify).toHaveBeenCalledOnce();
-    expect(notify).toHaveBeenCalledWith('Focus complete', { body: 'Ready for a short break' });
-    vi.unstubAllGlobals();
   });
 });

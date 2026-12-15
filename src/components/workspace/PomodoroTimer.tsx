@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCommands } from '../../commands/useCommands';
 import { useClickOutside } from '../../hooks/useClickOutside';
 import {
   formatPomodoroTime,
+  getPomodoroCompletionMessage,
   type PomodoroPhase,
   type PomodoroSettings,
   usePomodoroTimer,
 } from '../../hooks/usePomodoroTimer';
-import { loadNotificationSettings, playSound } from '../../lib/sounds';
 import { TimerIcon } from '@/components/icons';
 import { Button } from '../primitives/Button';
 
@@ -28,13 +29,8 @@ function makeDraft(settings: PomodoroSettings): SettingsDraft {
 }
 
 function clampDraft(value: string, maximum: number): number {
-  const parsed = Number.parseInt(value, 10);
-  return Number.isFinite(parsed) ? Math.min(maximum, Math.max(1, parsed)) : 1;
-}
-
-function completionBody(phase: PomodoroPhase, completed: number, cycleLength: number): string {
-  if (phase !== 'focus') return 'Ready for the next focus session';
-  return completed >= cycleLength ? 'Ready for a long break' : 'Ready for a short break';
+  const parsed = Number(value);
+  return Number.isInteger(parsed) ? Math.min(maximum, Math.max(1, parsed)) : 1;
 }
 
 export function PomodoroTimer() {
@@ -54,7 +50,6 @@ export function PomodoroTimer() {
   const wrapperRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
-  const previousStatus = useRef(state.status);
 
   const close = useCallback(() => {
     setIsOpen(false);
@@ -79,41 +74,12 @@ export function PomodoroTimer() {
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, [close, isOpen]);
 
-  useEffect(() => {
-    const justCompleted = previousStatus.current === 'running' && state.status === 'complete';
-    previousStatus.current = state.status;
-    if (!justCompleted) return;
-
-    const settings = loadNotificationSettings();
-    if (settings.enabled) void playSound(settings.sound);
-
-    if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-      const title = state.phase === 'focus' ? 'Focus complete' : 'Break complete';
-      new Notification(title, {
-        body: completionBody(
-          state.phase,
-          state.completedFocusCount,
-          state.settings.sessionsBeforeLongBreak
-        ),
-      });
-    }
-  }, [
-    state.completedFocusCount,
-    state.phase,
-    state.settings.sessionsBeforeLongBreak,
-    state.status,
-  ]);
-
-  const openTimer = () => {
-    if (isOpen) {
-      close();
-      return;
-    }
+  const openTimer = useCallback(() => {
     setDraft(makeDraft(state.settings));
     setIsEditingSettings(false);
     setIsOpen(true);
     acknowledgeAttention();
-  };
+  }, [state.settings, acknowledgeAttention]);
 
   const openSettings = () => {
     setDraft(makeDraft(state.settings));
@@ -142,6 +108,56 @@ export function PomodoroTimer() {
     ? 'pomodoro-trigger needs-attention'
     : 'pomodoro-trigger';
 
+  useCommands(
+    () => [
+      {
+        id: 'pomodoro.open',
+        title: 'Open Pomodoro timer',
+        icon: <TimerIcon />,
+        category: 'action',
+        when: 'project',
+        run: openTimer,
+      },
+      {
+        id: 'pomodoro.start',
+        title: `${idleAction} (Pomodoro)`,
+        category: 'action',
+        when: ({ kind }) => kind === 'project' && state.status === 'idle',
+        run: start,
+      },
+      {
+        id: 'pomodoro.pause',
+        title: 'Pause Pomodoro timer',
+        category: 'action',
+        when: ({ kind }) => kind === 'project' && state.status === 'running',
+        run: pause,
+      },
+      {
+        id: 'pomodoro.resume',
+        title: 'Resume Pomodoro timer',
+        category: 'action',
+        when: ({ kind }) => kind === 'project' && state.status === 'paused',
+        run: start,
+      },
+      {
+        id: 'pomodoro.startNext',
+        title: `${completeAction} (Pomodoro)`,
+        category: 'action',
+        when: ({ kind }) => kind === 'project' && state.status === 'complete',
+        run: startNext,
+      },
+      {
+        id: 'pomodoro.reset',
+        title: 'Reset Pomodoro timer',
+        category: 'action',
+        when: ({ kind }) =>
+          kind === 'project' && (state.status === 'running' || state.status === 'paused'),
+        run: reset,
+      },
+    ],
+    [state.status, idleAction, completeAction, openTimer, start, pause, startNext, reset]
+  );
+
   return (
     <div className="pomodoro" ref={wrapperRef}>
       <Button
@@ -152,7 +168,7 @@ export function PomodoroTimer() {
         aria-haspopup="dialog"
         title="Pomodoro timer"
         leftIcon={<TimerIcon />}
-        onClick={openTimer}
+        onClick={isOpen ? close : openTimer}
       >
         {state.status === 'running' && (
           <span className="pomodoro-trigger-time">{formatPomodoroTime(remainingSeconds)}</span>
@@ -223,13 +239,7 @@ export function PomodoroTimer() {
                 Session {Math.max(1, sessionNumber)} of {state.settings.sessionsBeforeLongBreak}
               </p>
               {state.status === 'complete' && (
-                <p className="pomodoro-completion-copy">
-                  {completionBody(
-                    state.phase,
-                    state.completedFocusCount,
-                    state.settings.sessionsBeforeLongBreak
-                  )}
-                </p>
+                <p className="pomodoro-completion-copy">{getPomodoroCompletionMessage(state)}</p>
               )}
               <div className="pomodoro-actions">
                 {state.status === 'idle' && (

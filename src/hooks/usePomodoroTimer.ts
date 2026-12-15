@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useReducer, useState } from 'react';
+import { loadNotificationSettings, playSound } from '../lib/sounds';
 
 export type PomodoroPhase = 'focus' | 'shortBreak' | 'longBreak';
 export type PomodoroStatus = 'idle' | 'running' | 'paused' | 'complete';
@@ -218,6 +219,17 @@ export function formatPomodoroTime(seconds: number): string {
   return `${String(minutes).padStart(2, '0')}:${String(remainder).padStart(2, '0')}`;
 }
 
+export function getPomodoroCompletionMessage({
+  phase,
+  completedFocusCount,
+  settings,
+}: PomodoroState): string {
+  if (phase !== 'focus') return 'Ready for the next focus session';
+  return completedFocusCount >= settings.sessionsBeforeLongBreak
+    ? 'Ready for a long break'
+    : 'Ready for a short break';
+}
+
 export function usePomodoroTimer() {
   const [currentTime, setCurrentTime] = useState(() => Date.now());
   const [state, dispatch] = useReducer(pomodoroReducer, undefined, () => {
@@ -232,6 +244,8 @@ export function usePomodoroTimer() {
   });
 
   useEffect(() => {
+    // The window's last live state also covers intervals that expired between mounts.
+    const completedLiveInterval = sessionState?.status === 'running' && state.status === 'complete';
     sessionState = state;
     // Persist a paused checkpoint so time spent outside the app is never deducted.
     // This also works when the OS terminates the process without an unload event.
@@ -241,6 +255,14 @@ export function usePomodoroTimer() {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(checkpoint));
     } catch {
       // Storage may be blocked or full; sessionState keeps the timer usable across remounts.
+    }
+
+    if (!completedLiveInterval) return;
+    const notificationSettings = loadNotificationSettings();
+    if (notificationSettings.enabled) void playSound(notificationSettings.sound);
+    if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      const title = state.phase === 'focus' ? 'Focus complete' : 'Break complete';
+      new Notification(title, { body: getPomodoroCompletionMessage(state) });
     }
   }, [state]);
 
