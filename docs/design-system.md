@@ -26,7 +26,7 @@ registry:
 | --- | --- |
 | An action | `Button`, `IconButton`, `TextButton`, `ToggleButton`, or `MenuButton` |
 | A choice | `SegmentedControl`, `PropertyField`, or `ValueField` |
-| A field | `TextField` or `ValueField` |
+| A field | `SearchField`, `TextField`, or `ValueField` |
 | A panel | `DockablePanel`, `EmptyState`, or `PanelResizeHandle` |
 | Status or notification | `Spinner`, `EmptyState`, or `ToastList` |
 | An overlay or menu | `ModalFrame`, `Dropdown`, or `Tooltip` |
@@ -36,6 +36,9 @@ registry:
 Use the generated inventory for the exact props, states, accessibility contract, stylesheet owner,
 example, tests, and lifecycle status. Add a new row to the registry when a new public primitive
 source file is introduced.
+
+`SearchField` is the shared search control for file browsing and the CSS cascade. It wraps `TextField`
+with a leading search icon and a labelled clear action; use its compact density in dense toolbars.
 
 ## Icons and SVG graphics
 
@@ -171,7 +174,7 @@ value, consume a semantic role or an owner-appropriate component token.
 | Spacing | `--space-*` primitives plus `--spacing-3xs` … `--spacing-2xl` semantic scale | Product CSS uses `--spacing-*`. Add a semantic spacing role when the existing scale does not express the intent; do not use `--space-*` directly in a selector. |
 | Radius | `--radius-control`, `--radius-card`, `--radius-4/6/8/12/999` | Controls use 6px, cards 8px, and pills/circles use the 999px/full roles. |
 | Z-index tiers | `--z-dropdown` (100) → `--z-preview-fullscreen` (900) → `--z-modal-overlay/-modal` (1000/1001) → `--z-tooltip` (1100) → `--z-notification` (1200) → `--z-app-*` / `--z-toast*` (9999–10010) | Pick the tier, not a number: floating menus < fullscreen preview < modals < tooltips < toasts < global app overlays. (`--z-changelog-sentinel` is the deliberate ceiling.) |
-| Layout dims | `--editor-panel-w`, `--preview-toolbar-h`, `--tree-panel-w` | Shared panel dimensions that must agree across files (and with `PANEL_WIDTH` in `VisualEditorPanel.tsx`). |
+| Layout dims | `--editor-panel-w`, `--preview-toolbar-h` | Shared panel dimensions that must agree across files. Docked panel widths are not here — they are per-project state in `PANEL_META` (`src/lib/workspaceLayout.ts`); see [Flexible panels](flexible-panels.md). |
 | Shadows | `--shadow-sm` / `--shadow` / `--shadow-md` / `--shadow-lg` | Elevation: small popovers → dropdowns → modals → fullscreen layers. |
 | Transitions | `--transition-fast` (0.1s) / `--transition` (0.15s) / `--transition-slow` (0.3s) | Duration + easing bundled: `transition: background var(--transition)`. |
 | Type scale | Numeric `--font-size-*` primitives, semantic `--font-size-h1/hero/heading/subhead/body-*/control/label/button/menu-item/badge`, `--font-ui`, `--font-code`, `--font-symbol` | Define each numeric size once in the core scale. Every rendered text kind uses a semantic role that references that scale; Geist is for UI, Geist Mono for code/editor styling, and JetBrains Nerd Font for terminal/symbol glyph coverage. |
@@ -276,6 +279,12 @@ example, tests, and lifecycle. The hand-authored registry source is
 
 Hooks that pair with them: `useModalState`,
 `useInvoke` / `useAsyncState`, `useCopyToClipboard`, `usePolling` (see CLAUDE.md).
+
+### SearchField — [SearchField.tsx](../src/components/primitives/SearchField.tsx)
+
+`SearchField` is a controlled, labelled search input for shared browsing and filtering. It wraps
+`TextField` with a search icon and a clear action that appears when the value is non-empty. Use
+`density="compact"` in toolbars; the clear button follows the input's disabled state.
 
 ### TextField — [TextField.tsx](../src/components/primitives/TextField.tsx)
 
@@ -481,13 +490,16 @@ own implementation contracts, while a product catalog would document or expose u
 
 ### Dropdown — [Dropdown.tsx](../src/components/primitives/Dropdown.tsx)
 
-Menu with open/close state, click-outside, ESC, alignment, and optional portal positioning.
+Menu with open/close state, click-outside, ESC, alignment, and optional portal positioning. Use
+`presentation="popover"` for rich anchored content with dialog semantics and ordinary tab navigation.
 Exports `Dropdown`, `DropdownItem`, `DropdownDivider`.
 
 | Prop (Dropdown) | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `trigger` | `(props: DropdownTriggerProps) => ReactNode` | — | Spread the props onto your button — they wire toggle, anchor ref, and aria state. |
 | `align` | `'left' \| 'right'` | `'left'` | Which trigger edge the menu aligns to. |
+| `presentation` | `'menu' \| 'popover'` | `'menu'` | `popover` uses a named dialog surface and focuses its first interactive child; menu keeps roving menu-item keys. |
+| `ariaLabel` | `string` for `presentation="popover"` | — | Required accessible name for a `presentation="popover"` surface. |
 | `portal` | `boolean` | `false` | Body portal + fixed positioning. **Use when an ancestor has `overflow: hidden`** (terminal panes, editor panels) that would clip the menu; re-anchors on scroll/resize. |
 | `menuClassName` | `string?` | — | Width/feature tweaks on the menu. |
 | `onOpenChange` | `(open: boolean) => void?` | — | E.g. lazy-load menu data. |

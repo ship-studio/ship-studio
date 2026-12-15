@@ -78,6 +78,7 @@ export interface WorkspaceHeaderProps {
   // to the Cmd+K palette.
   onOpenAssetsPanel: () => void;
   assetsPanelVisible: boolean;
+  isFocusMode: boolean;
   elementTreeVisible: boolean;
   elementTreeAvailable: boolean;
   onToggleElementTree: () => void;
@@ -100,6 +101,8 @@ export interface WorkspaceHeaderProps {
    * has any other reason to know about.
    */
   teamPresence?: ReactNode;
+  /** The Layout menu — where the panels are, and how to change it. */
+  layoutMenu?: ReactNode;
 
   // Primary workspace modes (Preview/Focus/Code), rendered in the topbar
   // between the project location and repository/publishing actions.
@@ -122,7 +125,8 @@ export interface WorkspaceHeaderProps {
   isBranchSwitching: boolean;
   isRepositoryViewActive: boolean;
   onPullLatest: () => void;
-  onBranchSwitch: (branch: string) => void;
+  /** Performs the checkout (with its unsaved-changes and worktree handling). */
+  onSwitchBranch: (branch: string) => void;
   onViewBranches: () => void;
   onCreateBranch: () => void;
   onViewPRs: () => void;
@@ -274,6 +278,7 @@ export function WorkspaceTitlebar({ children }: WorkspaceTitlebarProps) {
   );
 }
 
+/** Arranges project navigation, workspace actions, team presence, and plugin controls. */
 export function WorkspaceHeader({
   projectPath,
   projectName,
@@ -286,6 +291,7 @@ export function WorkspaceHeader({
   compactWorkspaceToolbarEnabled,
   onOpenAssetsPanel,
   assetsPanelVisible,
+  isFocusMode,
   elementTreeVisible,
   elementTreeAvailable,
   onToggleElementTree,
@@ -296,6 +302,7 @@ export function WorkspaceHeader({
   onToggleVariablesPanel,
   headerExtras,
   teamPresence,
+  layoutMenu,
   modes,
   integrations,
   onGitHubStatusChange,
@@ -310,7 +317,7 @@ export function WorkspaceHeader({
   isBranchSwitching,
   isRepositoryViewActive,
   onPullLatest,
-  onBranchSwitch,
+  onSwitchBranch,
   onViewBranches,
   onCreateBranch,
   onViewPRs,
@@ -405,7 +412,7 @@ export function WorkspaceHeader({
         isOpen={openSourceMenu === 'branches'}
         onOpenChange={(open) => setOpenSourceMenu(open ? 'branches' : null)}
         onPullLatest={onPullLatest}
-        onBranchSwitch={onBranchSwitch}
+        onSwitchBranch={onSwitchBranch}
         onViewBranches={onViewBranches}
         onCreateBranch={onCreateBranch}
         onViewPRs={onViewPRs}
@@ -481,7 +488,13 @@ export function WorkspaceHeader({
         pressed={elementTreeVisible}
         onClick={onToggleElementTree}
         disabled={!elementTreeAvailable}
-        title={elementTreeAvailable ? 'Elements' : 'Elements are available in Preview'}
+        title={
+          elementTreeAvailable
+            ? 'Elements'
+            : isFocusMode
+              ? 'Elements are hidden in Focus mode'
+              : 'Elements are available in Preview'
+        }
         leftIcon={<ElementsIcon size={16} />}
         aria-label="Elements"
         data-workspace-panel="elements"
@@ -506,9 +519,9 @@ export function WorkspaceHeader({
         data-workspace-panel="assets"
         leftIcon={<ImageIcon size={16} />}
       />
+      {teamPresence}
       <PomodoroTimer />
       {headerExtras}
-      {teamPresence}
     </div>
   );
   const projectTitle = (
@@ -576,6 +589,7 @@ export function WorkspaceHeader({
             onToggleSidebar={onToggleSidebar}
           />
           {projectTitle}
+          <div className="workspace-titlebar-actions">{layoutMenu}</div>
         </WorkspaceTitlebar>
       ),
       toolbar: (
@@ -614,7 +628,10 @@ export function WorkspaceHeader({
         <div className="workspace-titlebar-center">
           <div className="workspace-titlebar-modes">{modes}</div>
         </div>
-        <div className="workspace-titlebar-actions">{publishingActions}</div>
+        <div className="workspace-titlebar-actions">
+          {publishingActions}
+          {layoutMenu}
+        </div>
       </WorkspaceTitlebar>
     ),
     toolbar: null,

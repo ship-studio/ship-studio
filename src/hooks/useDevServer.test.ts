@@ -8,7 +8,8 @@ vi.mock('../lib/project', () => ({
     pty: { kill: vi.fn() },
     stop: vi.fn().mockResolvedValue(undefined),
   }),
-  getCustomDevCommand: vi.fn().mockResolvedValue(null),
+  getGenericDevCommand: vi.fn().mockResolvedValue({ custom: null, packageScript: null }),
+  getPackageDevScriptCommand: vi.fn().mockResolvedValue(null),
   setCustomDevCommand: vi.fn().mockResolvedValue(undefined),
   getForceStaticServe: vi.fn().mockResolvedValue(false),
   getWorkspaceSubpath: vi.fn().mockResolvedValue(null),
@@ -40,6 +41,13 @@ vi.mock('../lib/window', () => ({
   getWindowLabel: vi.fn().mockReturnValue('main'),
 }));
 
+// Stable across renders, like the real no-op fallback: `showToast` is a
+// dependency of the hook's callbacks.
+const toast = vi.hoisted(() => ({ showToast: vi.fn() }));
+vi.mock('../contexts/ToastContext', () => ({
+  useOptionalToast: () => toast,
+}));
+
 vi.mock('../lib/logger', () => ({
   logger: {
     error: vi.fn(),
@@ -52,14 +60,17 @@ vi.mock('../lib/logger', () => ({
 describe('useDevServer', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
-    // clearAllMocks wipes the mockResolvedValue defaults from the factory, so
-    // re-apply the ones that the production code awaits unconditionally.
+    // Clear call history, then re-apply defaults for mocks used by most tests.
     const project = await import('../lib/project');
     vi.mocked(project.startDevServer).mockResolvedValue({
       pty: { kill: vi.fn() } as never,
       stop: vi.fn().mockResolvedValue(undefined),
     } as never);
-    vi.mocked(project.getCustomDevCommand).mockResolvedValue(null);
+    vi.mocked(project.getGenericDevCommand).mockResolvedValue({
+      custom: null,
+      packageScript: null,
+    });
+    vi.mocked(project.getPackageDevScriptCommand).mockResolvedValue(null);
     vi.mocked(project.getForceStaticServe).mockResolvedValue(false);
     vi.mocked(project.getWorkspaceSubpath).mockResolvedValue(null);
     vi.mocked(project.checkDependenciesInstalled).mockResolvedValue({
@@ -162,6 +173,8 @@ describe('useDevServer', () => {
       current: ReturnType<typeof useDevServer>;
     }): Promise<(data: string) => void> {
       const project = await import('../lib/project');
+      const staticServer = await import('../lib/static-server');
+      vi.mocked(staticServer.detectProjectType).mockResolvedValue('nextjs');
       let onOutput: ((data: string) => void) | undefined;
       vi.mocked(project.startDevServer).mockImplementation((_cwd, _port, _label, out) => {
         onOutput = out;
@@ -266,7 +279,11 @@ describe('useDevServer', () => {
       expect(detectedType).toBe('statichtml');
       expect(result.current.projectType).toBe('statichtml');
       expect(result.current.devServerPort).toBe(9090);
-      expect(startStaticServer).toHaveBeenCalledWith('main', '/path/to/project');
+      expect(startStaticServer).toHaveBeenCalledWith(
+        'main',
+        '/path/to/project',
+        '/path/to/project'
+      );
     });
 
     it('serves a generic project statically when force_static_serve is set', async () => {
@@ -292,7 +309,11 @@ describe('useDevServer', () => {
 
       expect(detectedType).toBe('statichtml');
       expect(result.current.projectType).toBe('statichtml');
-      expect(startStaticServer).toHaveBeenCalledWith('main', '/path/to/project');
+      expect(startStaticServer).toHaveBeenCalledWith(
+        'main',
+        '/path/to/project',
+        '/path/to/project'
+      );
       // It must NOT fall into the generic/no-command branch that starts nothing.
       expect(startDevServer).not.toHaveBeenCalled();
     });
@@ -313,6 +334,148 @@ describe('useDevServer', () => {
       expect(startStaticServer).not.toHaveBeenCalled();
     });
 
+    it("runs a generic project's package.json dev script when no custom command is set (#1105)", async () => {
+      // A pnpm/Turborepo root: package.json with `"dev": "turbo run dev"` but
+      // no framework config, so it detects as `generic`.
+      const { detectProjectType } = await import('../lib/static-server');
+      const { getGenericDevCommand, startDevServer } = await import('../lib/project');
+      vi.mocked(detectProjectType).mockResolvedValue('generic');
+      vi.mocked(getGenericDevCommand).mockResolvedValue({
+        custom: null,
+        packageScript: 'pnpm run dev',
+      });
+
+      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      await act(async () => {
+        await result.current.startServerForProject('/path/to/project', 'my-project', 3000, 'main');
+      });
+
+      expect(getGenericDevCommand).toHaveBeenCalledWith('/path/to/project', '/path/to/project');
+      expect(startDevServer).toHaveBeenCalledWith(
+        '/path/to/project',
+        3000,
+        'main',
+        expect.any(Function),
+        'pnpm run dev'
+      );
+      expect(result.current.customDevCommand).toBeNull();
+      expect(result.current.genericDevCommand).toBe('pnpm run dev');
+    });
+
+    it('prefers a configured custom command over the dev script for generic projects', async () => {
+      const { detectProjectType } = await import('../lib/static-server');
+      const { getGenericDevCommand, startDevServer } = await import('../lib/project');
+      vi.mocked(detectProjectType).mockResolvedValue('generic');
+      vi.mocked(getGenericDevCommand).mockResolvedValue({
+        custom: 'nx serve web',
+        packageScript: null,
+      });
+
+      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      await act(async () => {
+        await result.current.startServerForProject('/path/to/project', 'my-project', 3000, 'main');
+      });
+
+      expect(startDevServer).toHaveBeenCalledWith(
+        '/path/to/project',
+        3000,
+        'main',
+        expect.any(Function),
+        'nx serve web'
+      );
+      expect(result.current.customDevCommand).toBe('nx serve web');
+      expect(result.current.genericDevCommand).toBe('nx serve web');
+    });
+
+    it('starts nothing for a generic project with neither a custom command nor a dev script', async () => {
+      const { detectProjectType } = await import('../lib/static-server');
+      const { startDevServer } = await import('../lib/project');
+      vi.mocked(detectProjectType).mockResolvedValue('generic');
+
+      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      await act(async () => {
+        await result.current.startServerForProject('/path/to/project', 'my-project', 3000, 'main');
+      });
+
+      expect(startDevServer).not.toHaveBeenCalled();
+      expect(result.current.genericDevCommand).toBeNull();
+    });
+
+    it('reads the dev script from the picked workspace, not the repo root', async () => {
+      const { detectProjectType } = await import('../lib/static-server');
+      const { getGenericDevCommand, getWorkspaceSubpath } = await import('../lib/project');
+      vi.mocked(detectProjectType).mockResolvedValue('generic');
+      vi.mocked(getWorkspaceSubpath).mockResolvedValue('packages/server');
+
+      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      await act(async () => {
+        await result.current.startServerForProject('/path/to/project', 'my-project', 3000, 'main');
+      });
+
+      expect(getGenericDevCommand).toHaveBeenCalledWith(
+        '/path/to/project',
+        '/path/to/project/packages/server'
+      );
+    });
+
+    it('warns instead of reporting when the project folder is gone (issue #1075)', async () => {
+      const { detectProjectType } = await import('../lib/static-server');
+      const { getWorkspaceSubpath } = await import('../lib/project');
+      const { logger } = await import('../lib/logger');
+      vi.mocked(detectProjectType).mockResolvedValue('generic');
+      vi.mocked(getWorkspaceSubpath).mockRejectedValue({
+        type: 'Other',
+        message:
+          "The folder '<redacted>' no longer exists — it may have been moved, renamed, or deleted outside Ship Studio",
+        expected: true,
+      });
+
+      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      await act(async () => {
+        await result.current.startServerForProject('/path/to/project', 'my-project', 3000, 'main');
+      });
+
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- inspecting the logger mock's calls, not invoking it bound
+      expect(logger.warn).toHaveBeenCalledWith(
+        '[DevServer] getWorkspaceSubpath failed; using repo root as cwd',
+        expect.objectContaining({ projectPath: '/path/to/project' })
+      );
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- inspecting the logger mock's calls, not invoking it bound
+      expect(logger.error).not.toHaveBeenCalledWith(
+        '[DevServer] getWorkspaceSubpath failed; using repo root as cwd',
+        expect.anything()
+      );
+    });
+
+    it('falls back to the dev script when a generic custom command is cleared', async () => {
+      const { detectProjectType } = await import('../lib/static-server');
+      const { getGenericDevCommand, getPackageDevScriptCommand, startDevServer } =
+        await import('../lib/project');
+      vi.mocked(detectProjectType).mockResolvedValue('generic');
+      vi.mocked(getGenericDevCommand).mockResolvedValue({
+        custom: 'make serve',
+        packageScript: null,
+      });
+      vi.mocked(getPackageDevScriptCommand).mockResolvedValue('pnpm run dev');
+
+      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      await act(async () => {
+        await result.current.startServerForProject('/path/to/project', 'my-project', 3000, 'main');
+      });
+      vi.mocked(startDevServer).mockClear();
+
+      await act(async () => {
+        await result.current.saveCustomDevCommand('/path/to/project', null);
+      });
+
+      expect(startDevServer).toHaveBeenCalledTimes(1);
+      const call = vi.mocked(startDevServer).mock.calls[0];
+      expect(call[0]).toBe('/path/to/project');
+      expect(call[4]).toBe('pnpm run dev');
+      expect(result.current.customDevCommand).toBeNull();
+      expect(result.current.genericDevCommand).toBe('pnpm run dev');
+    });
+
     it('starts dev server for non-static projects', async () => {
       const { detectProjectType } = await import('../lib/static-server');
       const { startDevServer } = await import('../lib/project');
@@ -331,6 +494,33 @@ describe('useDevServer', () => {
         'main',
         expect.any(Function)
       );
+    });
+
+    it('ends the starting lifecycle when dependencies are missing', async () => {
+      const { detectProjectType } = await import('../lib/static-server');
+      const { startDevServer, checkDependenciesInstalled } = await import('../lib/project');
+      vi.mocked(detectProjectType).mockResolvedValue('nextjs');
+      vi.mocked(checkDependenciesInstalled).mockResolvedValue({
+        installed: false,
+        hasPackageJson: true,
+        workspaceHasPackageJson: true,
+      });
+
+      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const versionBefore = result.current.serverLifecycleVersion;
+
+      await act(async () => {
+        await result.current.startServerForProject('/path/to/project', 'my-project', 3000, 'main');
+      });
+
+      expect(startDevServer).not.toHaveBeenCalled();
+      expect(result.current.getProjectDevServerSnapshot('/path/to/project').status).toBe(
+        'not-running'
+      );
+      expect(result.current.isServerStarting('/path/to/project')).toBe(false);
+      // One bump entering 'starting', one leaving it — memoized consumers
+      // (the sidebar row) only re-read the snapshot when this changes.
+      expect(result.current.serverLifecycleVersion).toBe(versionBefore + 2);
     });
 
     it('skips the dev server when a framework config exists but no package.json (issue #593)', async () => {
@@ -543,7 +733,136 @@ describe('useDevServer', () => {
     });
   });
 
+  describe('restart that outruns its spawn budget (issue #906)', () => {
+    it('says so, and stops the server if the spawn lands after all', async () => {
+      const project = await import('../lib/project');
+      let resolveSpawn!: (handle: never) => void;
+      vi.mocked(project.startDevServer).mockImplementationOnce(
+        () =>
+          new Promise<never>((resolve) => {
+            resolveSpawn = resolve;
+          })
+      );
+      const stopLate = vi.fn().mockResolvedValue(undefined);
+      const path = '/path/to/project';
+      const { result } = renderHook(() => useDevServer(path));
+
+      vi.useFakeTimers();
+      try {
+        let restart!: Promise<void>;
+        await act(async () => {
+          restart = result.current.handleRestartDevServer(path);
+          await vi.waitFor(() => expect(project.startDevServer).toHaveBeenCalledOnce());
+          await vi.advanceTimersByTimeAsync(30_000);
+          await restart;
+        });
+
+        expect(toast.showToast).toHaveBeenCalledWith(
+          expect.stringContaining("didn't come back"),
+          'error'
+        );
+        expect(result.current.isServerRunning(path)).toBe(false);
+
+        // The PTY finally comes up. Nothing owns it, so it must not be left
+        // running on the port behind a preview that says it's stopped.
+        await act(async () => {
+          resolveSpawn({ pty: { kill: vi.fn() }, stop: stopLate } as never);
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(stopLate).toHaveBeenCalledOnce();
+        expect(result.current.isServerRunning(path)).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   describe('stopServer', () => {
+    it('stops a process whose start resolves after Stop was clicked', async () => {
+      const project = await import('../lib/project');
+      const { detectProjectType } = await import('../lib/static-server');
+      vi.mocked(detectProjectType).mockResolvedValue('nextjs');
+
+      let resolveStart!: (handle: never) => void;
+      const pendingStart = new Promise<never>((resolve) => {
+        resolveStart = resolve;
+      });
+      vi.mocked(project.startDevServer).mockImplementationOnce(() => pendingStart);
+
+      const stopHandle = vi.fn().mockResolvedValue(undefined);
+      const handle = {
+        pty: { kill: vi.fn() },
+        stop: stopHandle,
+      } as never;
+      const path = '/path/to/project';
+      const { result } = renderHook(() => useDevServer(path));
+
+      let startPromise!: Promise<unknown>;
+      await act(async () => {
+        startPromise = result.current.startServerForProject(path, 'project', 3000, 'main');
+        await vi.waitFor(() => expect(project.startDevServer).toHaveBeenCalledOnce());
+      });
+
+      let stopPromise!: Promise<void>;
+      act(() => {
+        stopPromise = result.current.stopServer(path);
+      });
+      let processStopFinished = false;
+      void stopPromise.then(() => {
+        processStopFinished = true;
+      });
+      await Promise.resolve();
+      expect(processStopFinished).toBe(false);
+
+      await act(async () => {
+        resolveStart(handle);
+        await Promise.all([startPromise, stopPromise]);
+      });
+
+      expect(stopHandle).toHaveBeenCalledOnce();
+      expect(result.current.isServerRunning(path)).toBe(false);
+    });
+
+    it('stops a static server whose start resolves after Stop was clicked', async () => {
+      const { detectProjectType, startStaticServer, stopStaticServer } =
+        await import('../lib/static-server');
+      vi.mocked(detectProjectType).mockResolvedValue('statichtml');
+
+      let resolveStart!: (port: number) => void;
+      const pendingStart = new Promise<number>((resolve) => {
+        resolveStart = resolve;
+      });
+      vi.mocked(startStaticServer).mockImplementationOnce(() => pendingStart);
+
+      const path = '/path/to/static-project';
+      const { result } = renderHook(() => useDevServer(path));
+
+      let startPromise!: Promise<unknown>;
+      await act(async () => {
+        startPromise = result.current.startServerForProject(path, 'project', 3000, 'main');
+        await vi.waitFor(() => expect(startStaticServer).toHaveBeenCalledOnce());
+      });
+
+      let stopPromise!: Promise<void>;
+      act(() => {
+        stopPromise = result.current.stopServer(path);
+      });
+      let staticStopFinished = false;
+      void stopPromise.then(() => {
+        staticStopFinished = true;
+      });
+      await Promise.resolve();
+      expect(staticStopFinished).toBe(false);
+
+      await act(async () => {
+        resolveStart(9090);
+        await Promise.all([startPromise, stopPromise]);
+      });
+
+      expect(stopStaticServer).toHaveBeenCalledWith('main', path);
+      expect(result.current.isServerRunning(path)).toBe(false);
+    });
+
     it('keeps the last-known project type so the Preview tab survives a stop', async () => {
       const { result } = renderHook(() => useDevServer('/path/to/project'));
 

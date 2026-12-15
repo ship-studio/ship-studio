@@ -26,6 +26,109 @@ interface ChangelogEntry {
 // Keep ~15 most recent versions for the sidebar
 const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '1.7.0', // v1.7.0
+    items: [
+      'CSS Editor: rules and variables show which stylesheet they come from, and one click opens that file at the right line in Code view — including styles inside Astro components (Martin Crandon)',
+      'CSS Editor: edit or split shared selectors, and review safe merges of duplicate rules before anything changes (Martin Crandon)',
+      'CSS Editor: edit scoped CSS variables where they live, with the colour picker for colours — ambiguous values are refused rather than guessed (Martin Crandon)',
+      'CSS Editor: value fields, animation headers and Add step stay put when you start editing (Martin Crandon)',
+      'Focus mode opens Agent and Preview side by side at 50/50, remembers your split, and no longer leaves panels floating over the agent (Martin Crandon)',
+      'The workspace sidebar shows a single status light per project (error, then waiting, working, then dev server) instead of two side by side, and every status dot now has the same look (Martin Crandon)',
+      'Fixed: a Windows crash (os error 1450) in long sessions',
+      'Fixed: a stuck full-window spinner after leaving a project mid-open',
+      'Fixed: “too many open files” when checking out a pull request',
+      'Fixed: the animation name chip in the Animate tab no longer cuts off at “@keyfra”',
+      'Fixed: deleting a shared rule or a rule inside a media query now asks first',
+      'Fixed: clearer details when the app fails to start',
+    ],
+  },
+  {
+    version: '1.6.5', // v1.6.5
+    items: [
+      'Remote access now reports back: when you message an agent from your phone, your assistant waits and tells you when it’s finished (with its reply, the files it changed and a screenshot), or asks you when the agent needs a decision — instead of stopping at “sent”',
+      'Remote access can tell you whether a push went live on Vercel, Cloudflare Pages or Netlify, with the address or the build error',
+      'Remote access marks which tools only read, so assistants can ask you to approve fewer steps',
+    ],
+  },
+  {
+    version: '1.6.4', // v1.6.4
+    items: [
+      'You can now change the colour of your Default workspace (Martin Crandon)',
+      'Fixed: Focus mode now actually hides the preview and every panel except the agent',
+      'Fixed: picking a branch from the Branches menu now checks it out',
+      'Fixed: monorepo projects opened at a workspace subpath now list their pages',
+      'Fixed: the finish sound plays again with Claude Code 2.1',
+      'Fixed: a restarted dev server could be left running after a timeout',
+      'Clearer messages for dozens of git, GitHub, install, clipboard, screenshot and agent failures — including locked worktrees, rate limits, missing simulators and folders that were moved or deleted',
+    ],
+  },
+  {
+    version: '1.6.3', // v1.6.3
+    items: [
+      'Security updates: Ship Studio’s own dependencies are patched against the latest advisories, and every starter template now begins on patched versions — including the October Next.js and Astro fixes',
+    ],
+  },
+  {
+    version: '1.6.2', // v1.6.2
+    items: [
+      'Remote access can now create a new project for you — ask your assistant for “a new Next.js project called bakery” and it’s made, shared for remote access and opened, ready for an agent to build in',
+      'Remote access can switch between your shared projects, and screenshots of a project that isn’t showing now open it and wait for its preview instead of asking you to switch over',
+    ],
+  },
+  {
+    version: '1.6.1', // v1.6.1
+    items: [
+      'Fixed: remote access could say “Not reachable” and never finish setting up when Tailscale was installed from its website or the App Store',
+    ],
+  },
+  {
+    version: '1.6.0', // v1.6.0
+    items: [
+      'New: Remote access — keep your agents going from your phone. Connect any AI assistant that supports MCP connectors (Grok, Claude, ChatGPT, Cursor…) and it can continue the conversations already running in your agent tabs, start or close agents, and send back sharp screenshots of what you’re building. It all happens on this computer, in the same tabs, so it’s waiting for you when you’re back. Cmd+K → Remote access, or the new item at the foot of the sidebar',
+      'Remote access is built to be safe to leave on: only the projects you tick are reachable, nothing runs in a plain shell, pushing needs a PIN your assistant never sees, every action is listed in Recent activity, and the link travels over your own Tailscale account — never through Ship Studio’s servers',
+      'Because this computer does the work, setup starts with what keeps it reachable: it stays awake while remote access is on, can keep running with the lid closed (plug it in), and can reopen Ship Studio after a restart. The sidebar turns amber if it’s running on battery',
+      'The CSS Editor’s Animate tab gets cascade controls, the selected element’s settings preview as you change them, and text settings only appear for elements that hold text',
+      'Fixed: editing text that comes from data or code could start, then throw away what you typed. Read-only text now says so before you start, and an edit can no longer lose track of its element mid-save',
+      'Fixed: a monorepo opened at its root (pnpm + Turborepo and friends) now runs its own dev script and shows a preview, instead of never starting a server',
+      'Fixed: logging in to Claude inside an agent tab no longer makes the tab restart itself with "Session ID is already in use"',
+      'Fixed: large results from the preview tools (screenshots, big page dumps) could fail to reach your agent on macOS',
+      'Fixed on Windows: the preview no longer fails with a 502 when the system briefly runs out of local network ports',
+    ],
+  },
+  {
+    version: '1.5.0', // v1.5.0
+    items: [
+      'New: report a bug or suggest a feature without leaving the app. The Settings & Help menu, on the dashboard and in the workspace, opens a guided form that becomes a GitHub issue. You see and can edit the exact text before anything is posted, drafts are saved as you go, and nothing is filed until you press Submit',
+      "Dev servers stay warm while you switch projects or views, so coming back to Preview is instant and lands on the page you left. On by default; turn it off in Settings → Experimental if you'd rather hidden projects stop their servers",
+      'New: a WCAG contrast checker in the colour picker shows whether a colour passes AA and AAA against its background, and which values would. The picker also gains a Variables tab and a row of recent colours',
+      'The Elements panel can show tag names or tag icons, a mono font, colour-coding or plain grey, and expand or collapse the whole tree in one click',
+      'A clearer Team panel: redesigned People and comment cards, counts and "Mark everything as read" in What\'s New, and icons for merged work, branches and worktrees',
+      'Drag projects between Pinned and Active in the sidebar to pin or unpin them, dropping them exactly where you want',
+      "Type a URL into the preview's page switcher: add query params or a #hash, or paste a localhost address. The pencil fills in the current URL so you can change one param instead of retyping it",
+      'Fixed: restarting a dev server sent Preview back to the home page',
+    ],
+  },
+  {
+    version: '1.4.0', // v1.4.0
+    items: [
+      'New: flexible panels — Agent, Team, Variables, Edit and Elements go anywhere in the workspace. Either side of the preview, stacked above or below another panel in the same column, or floated as a window. Drag a panel by its header and drop it at the seam you want; drop it away from the rail and it floats. Nothing reloads when it moves, so the preview keeps its page and the terminal keeps its scrollback',
+      'Your arrangement is remembered per project, so each one opens the way you left it. Save any arrangement as the default new projects start from, or reset a project back to following it. Four starting points — Default, Focus, Design and Review — and everything the drag can do is also a named control in the Layout menu, so nothing is reachable only by pointer',
+      'Reorder by dragging: elements in the navigator, CSS variables, and your pinned projects in the sidebar. Moving an element in the navigator moves it in your source, not just in the view',
+      "Fixed: closing a project took more than one click. The X on a pinned project was two buttons wearing the same glyph in the same place — it closed the session, then silently became Unpin, so the close looked like nothing had happened and the obvious second click did something you didn't ask for. The X means one thing now, a closed pin reads as closed, and unpinning lives in the row's right-click menu",
+      'The dashboard cards fold away: Workspace accounts and Preferences collapse and expand like Tools on this Mac already did, and each remembers whether you left it open',
+    ],
+  },
+  {
+    version: '1.3.1', // v1.3.1
+    items: [
+      'Fixed: the app could quit on its own, with no warning and no error — most often when you switched away from a project or closed the app. It was killing itself: the first dev server of each session was tracked under an id that meant "every process in this app" to the operating system, so cleaning it up took the whole app down. Nothing was lost when it happened, but nothing explained it either',
+      'Dev servers left running after that are cleaned up properly now — previously they survived every one of those exits and kept holding their ports, which is why a project could come back on a different port than the one you set',
+      'A crash now leaves a record behind in ~/Library/Logs/ShipStudio/ship-studio-crash.log instead of the log simply stopping mid-sentence',
+      'Fixed: a missing Claude transcript could spin the terminal forever instead of starting a session',
+      'The Team tab strip matches the height of the toolbar beside it, and a Spotify poll that times out no longer raises a toast',
+    ],
+  },
+  {
     version: '1.3.0', // v1.3.0
     items: [
       'New: Team — see what your teammates actually did and why, who is on which branch, and the comments left on the project, without leaving the workspace. It reads your own repository rather than a server: no account, no sign-up, and it works on first launch even if nobody else on the team uses Ship Studio',

@@ -62,10 +62,15 @@ import {
 } from '../../lib/containerVisibility';
 import { getTerminalGpuEnabled } from '../../lib/settings';
 import { attachedLibraryDirs } from '../../lib/attached-libraries';
-import { sanitizeTerminalTitle } from '../../lib/terminalTitle';
+import {
+  agentStatusFromTitle,
+  isFocusReport,
+  sanitizeTerminalTitle,
+} from '../../lib/terminalTitle';
 import {
   decideStartupTimeoutAction,
   RESPAWN_GRACE_MS,
+  shouldArmStartupWatchdog,
   STARTUP_TIMEOUT_MS,
 } from './startupWatchdog';
 import { createTerminalOptions } from './terminalTheme';
@@ -470,10 +475,8 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
       textarea.addEventListener('blur', onTextareaBlur);
     }
 
-    // Listen for terminal title changes to detect agent's status
-    // Claude Code updates the terminal title with icons:
-    // - Dot (· char ~10242/10256) when thinking/processing
-    // - Star (* char ~10035) when done/waiting for input
+    // Listen for terminal title changes to detect the agent's status from
+    // the leading glyph Claude Code puts in its title (see lib/terminalTitle).
     term.onTitleChange((title) => {
       // Forward the display title (strip leading status icon if present)
       const displayTitle = sanitizeTerminalTitle(title);
@@ -486,31 +489,7 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
       }
 
       if (agent.supportsStatusDetection) {
-        let status: AgentStatus = 'idle';
-
-        // Check first character code to detect status
-        const firstCharCode = title.charCodeAt(0);
-
-        // Dot variants (thinking/processing) - char codes around 10242, 10256, or literal dot
-        if (
-          firstCharCode === 10242 ||
-          firstCharCode === 10256 ||
-          firstCharCode === 183 ||
-          title.startsWith('·') ||
-          title.startsWith('•')
-        ) {
-          status = 'thinking';
-        }
-        // Star variants (done/waiting) - char code 10035 or asterisk-like
-        else if (
-          firstCharCode === 10035 ||
-          title.startsWith('*') ||
-          title.startsWith('✳') ||
-          title.startsWith('✱') ||
-          title.startsWith('✲')
-        ) {
-          status = 'waiting';
-        }
+        const status: AgentStatus = agentStatusFromTitle(title);
 
         // Only fire callback if status actually changed
         if (status !== lastStatusRef.current) {
@@ -814,6 +793,7 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
           cols: Math.max(term.cols, 2),
           rows: Math.max(term.rows, 2),
           projectPath,
+          agentId: agent.id,
         });
 
         if (!mounted) {
@@ -841,8 +821,10 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
 
         // Set once any live PTY event arrives for this spawn — the process
         // demonstrably produced output even if the chunk itself is dropped
-        // as snapshot-covered. (The replayed attach snapshot does NOT count
-        // as output, matching the pre-gate behavior.)
+        // as snapshot-covered. A non-empty attach snapshot counts too (set
+        // below): those bytes are output the process produced, and ignoring
+        // them is what made a re-attached agent idling on its login screen
+        // look silent (issue #1074).
         let receivedOutput = false;
         // Startup watchdog handle — armed after the snapshot replay below.
         let startupTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -1034,7 +1016,18 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
         // kill the silent session and respawn once with the same config. Only
         // if the respawn is also silent do we surface the error text. Policy
         // and timings are shared with the onboarding terminal (startupWatchdog.ts).
-        startupTimeout = setTimeout(() => {
+        //
+        // Armed ONLY for a genuine spawn that has not printed yet (issue
+        // #1074). A remount re-attaches to the process the backend already
+        // owns; that process is past startup (it may be waiting on a login
+        // screen), and killing it to "respawn" under the same session id
+        // collided with itself: "Session ID … is already in use".
+        if (attach.endOffset > 0) receivedOutput = true;
+        const armWatchdog = shouldArmStartupWatchdog({
+          spawned: opened.spawned,
+          outputBytesAtAttach: attach.endOffset,
+        });
+        const onStartupTimeout = () => {
           const action = decideStartupTimeoutAction({ receivedOutput, mounted, autoRespawnUsed });
           if (action === 'none') return;
 
@@ -1083,8 +1076,18 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
             `\r\n\x1b[31m${agent.displayName} did not produce any output after 10 seconds.\x1b[0m\r\n` +
               `\x1b[33mThe process may have failed to start. Check that "${agent.binaryName}" is installed and accessible.\x1b[0m\r\n`
           );
-        }, STARTUP_TIMEOUT_MS);
-        startupTimer = startupTimeout;
+        };
+        if (armWatchdog) {
+          startupTimeout = setTimeout(onStartupTimeout, STARTUP_TIMEOUT_MS);
+          startupTimer = startupTimeout;
+        } else {
+          logger.info('[Terminal] Startup watchdog not armed (re-attach or output already seen)', {
+            agent: agent.id,
+            sessionId: backendSessionId,
+            spawned: opened.spawned,
+            outputBytesAtAttach: attach.endOffset,
+          });
+        }
 
         if (pendingExit !== null) {
           // The process exited while the snapshot was in flight — run the
@@ -1110,6 +1113,8 @@ export const Terminal = forwardRef<TerminalHandle, TerminalProps>(function Termi
             }
             return;
           }
+          // Keep the agent's title honest: see isFocusReport.
+          if (agent.supportsStatusDetection && isFocusReport(data)) return;
           const sid = ptyRef.current?.sessionId;
           if (sid) writePtySessionLogged(sid, data);
           // When user sends input to an agent without title-based status detection,

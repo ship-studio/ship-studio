@@ -6,11 +6,9 @@
  */
 
 .ss-decl--ghost {
-  display: block;
-  /* Separate the Tab affordance from the "+ Add" control and last declaration. */
+  /* Separate the suggestion from the last declaration. */
   margin-top: var(--spacing-sm);
   padding-top: var(--control-height-compact);
-  padding-left: var(--spacing-sm);
   opacity: 0.5;
   font-style: italic;
 }
@@ -23,15 +21,23 @@
   cursor: pointer;
   box-sizing: border-box;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
   align-items: baseline;
   column-gap: var(--spacing-xs);
   min-width: 0;
   width: 100%;
 }
 
+.ss-decl__ghost-property {
+  min-width: 0;
+  padding: var(--spacing-2xs) var(--spacing-tight);
+}
+
 .ss-decl--ghost .ss-decl__value {
   width: 100%;
+  padding: var(--spacing-2xs) var(--spacing-tight);
+  box-sizing: border-box;
 }
 
 /* The "ghost" hint is a single-line suggestion under the value. */
@@ -41,14 +47,14 @@
   font-style: normal;
 }
 
-/* The Tab button */
+/* The inline Tab affordance */
 .ss-decl__ghost-kbd {
   position: absolute;
-  top: var(--space-02);
-  left: var(--space-04);
+  left: var(--spacing-tight);
+  top: 0;
   display: inline-flex;
-  padding: 0 8px; /* css-ok: kbd chip */
-  margin-bottom: var(--space-02);
+  padding: 0 var(--space-04);
+  margin: 0;
   border: 1px solid var(--border-default);
   border-radius: var(--radius-sm);
   background: var(--surface-control);

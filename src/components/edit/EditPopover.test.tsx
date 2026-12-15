@@ -43,6 +43,22 @@ function renderInlineEditor(initial: string) {
 }
 
 describe('EditPopover', () => {
+  it('keeps unresolved spacing variables in the text editor', () => {
+    const anchor = document.createElement('span');
+    document.body.appendChild(anchor);
+    render(
+      <EditPopover
+        anchor={anchor}
+        initial="var(--space-panel)"
+        onCommit={() => undefined}
+        onClose={() => undefined}
+      />
+    );
+
+    expect(document.querySelector('.ss-value-pop')).toBeInTheDocument();
+    expect(document.querySelector('.ss-color-picker')).not.toBeInTheDocument();
+  });
+
   it('keeps the body-portalled editor out of document flow', () => {
     const { input } = renderPopover('12px');
     expect(input.closest('.ss-value-pop')).toHaveStyle({ position: 'fixed' });
@@ -54,6 +70,20 @@ describe('EditPopover', () => {
     fireEvent.keyDown(input, { key: 'Enter' });
     expect(onCommit).toHaveBeenCalledWith('20px');
     expect(onClose).toHaveBeenCalled();
+  });
+
+  it('commits typed text on Enter when suggestions are visible but not selected', () => {
+    const typed = 'var(--site';
+    const { input, onCommit } = renderPopover(typed, [
+      'var(--site-color-primary)',
+      'var(--site-page-background)',
+    ]);
+
+    expect(input).toHaveAttribute('aria-expanded', 'true');
+    expect(input).not.toHaveAttribute('aria-activedescendant');
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    expect(onCommit).toHaveBeenCalledWith(typed);
   });
 
   it('renders in the value column and commits when focus leaves', () => {
@@ -117,11 +147,26 @@ describe('EditPopover', () => {
   it('keeps navigating the suggestion menu with arrows while it is open', () => {
     const { input, onCommit } = renderPopover('', ['auto', 'inherit']);
     expect(input).toHaveAttribute('aria-expanded', 'true');
+    expect(input).not.toHaveAttribute('aria-activedescendant');
     fireEvent.keyDown(input, { key: 'ArrowDown' });
-    // The arrow moved the active option — it did not step or apply a value.
+    expect(input).toHaveAttribute('aria-activedescendant', expect.stringMatching(/-opt-0$/));
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    // The second arrow moved to the next option without applying a value.
     expect(input).toHaveAttribute('aria-activedescendant', expect.stringMatching(/-opt-1$/));
     expect(input.value).toBe('');
     expect(onCommit).not.toHaveBeenCalled();
+  });
+
+  it('commits the arrow-selected suggestion on Enter', () => {
+    const { input, onCommit } = renderPopover('var(--site', [
+      'var(--site-color-primary)',
+      'var(--site-page-background)',
+    ]);
+
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    expect(onCommit).toHaveBeenCalledWith('var(--site-color-primary)');
   });
 
   it('leaves keyword values untouched on arrow keys', () => {

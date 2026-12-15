@@ -6,6 +6,8 @@
   --size-control-large: 36px;
   --size-control-medium: 24px;
   --size-control-compact: 20px;
+  --workspace-layout-menu-width: 360px;
+  --workspace-layout-menu-row-height: 40px;
   --size-boot-progress: 180px;
 
   --size-titlebar-project-path: 30ch;
@@ -20,6 +22,15 @@
   --size-sidebar-project-row: 46px;
   --size-sidebar-section-row: 22px;
   --size-sidebar-shortcut: 21px;
+
+  /* Workspace sidebar status dots share one size and glow profile across
+     states; current-project rows use the stronger static glow. */
+  --size-sidebar-status-indicator: var(--space-06);
+  --size-sidebar-server-glow-rest-inner-radius: var(--space-02);
+  --size-sidebar-server-glow-rest-outer-radius: var(--space-06);
+  --size-sidebar-server-glow-current-inner-radius: var(--space-04);
+  --size-sidebar-server-glow-current-outer-radius: var(--space-12);
+  --duration-sidebar-server-glow: var(--duration-loader-isolated);
 
   /* Spotify widget (workspace sidebar) — the playback-progress fill drawn
    * over the panel's own bottom border. */
@@ -94,7 +105,12 @@
 
   --size-color-picker-width: 320px;
   --size-color-picker-height: 510px;
+  --size-color-picker-hit-area: 40px;
+  --size-color-picker-swatch: 22px;
+  --size-color-picker-hue-pointer: var(--space-06);
   --size-color-picker-header: var(--panel-header-h);
+  --z-color-picker-contrast: calc(var(--z-dropdown) + 1);
+  --z-color-picker-controls: calc(var(--z-dropdown) + 2);
 
   --size-source-control-popover: 320px;
   --size-source-control-branch: 140px;
@@ -124,8 +140,8 @@
 
   --tag-surface: color-mix(in oklch, var(--color-green-700) 15%);
   --tag-text: var(--color-green-400);
-  --tag-chip-surface: var(--tag-text);
-  --tag-chip-surface-hover: var(--color-green-600);
+  --tag-chip-surface: var(--color-green-800);
+  --tag-chip-surface-hover: var(--color-green-700);
   --tag-chip-text: var(--text-inverse);
 
   --variable-surface: var(--color-purple-700);
@@ -140,7 +156,12 @@
   --function-text: var(--color-red-400);
   --media-surface: var(--color-pink-600);
   --media-surface-hover: var(--color-pink-500);
-  --media-text: var(--color-pink-400);
+  --media-text: color-mix(in srgb, var(--color-pink-400) 40%, var(--text-inverse));
+
+  /* CSS Cascade editor metadata and media-query chip alignment metrics. */
+  --cascade-metadata-size: var(--font-size-11);
+  --cascade-chip-row-min-height: calc(var(--cascade-metadata-size) + (2 * var(--space-06)));
+  --cascade-selector-chip-min-width: 21px;
 
   --button-surface-default: var(--surface-control);
   --button-surface-hover: var(--surface-control-hover);
@@ -168,6 +189,9 @@
      idle gradient, and opaque: dimming with `opacity` let whatever sat
      behind the button show through it. */
   --button-primary-busy: var(--color-green-800);
+  --button-success-border: color-mix(in srgb, var(--accent-success) 30%, transparent);
+  --button-success-surface-hover: color-mix(in srgb, var(--accent-success) 10%, transparent);
+  --button-success-text: var(--accent-success);
   --button-surface-busy: var(--color-gray-900);
   --button-variable-surface: var(--color-purple-700);
   --button-variable-hover: var(--color-purple-600);
@@ -188,7 +212,6 @@
   --control-checkbox-size: 14px;
   /* The Team panel when pinned. Matches its floating width, so pinning is a
      change of position rather than a resize. */
-  --team-panel-docked-w: 420px;
 
   --text-field-height: var(--size-control-medium);
   --text-field-height-compact: var(--size-control-compact);
@@ -285,7 +308,29 @@
   /* Header popovers must paint above preview error/status overlays. */
   --z-workspace-header: 200;
   --z-preview-fullscreen: 900;
+  /* Dock drop indicators sit above pinned/fixed workspace surfaces, including
+     the fullscreen rail, but below floating panels. */
+  --z-dock-drop-indicator: 940;
   --z-floating-panel: 950;
+  /* The overlay must paint above portaled menus while remaining below
+     notifications and app-level surfaces. */
+  --z-drag-sort-overlay: 1110;
+  /* The projected destination stays below the dragged overlay so its full
+     slot remains visible without covering the item being moved. */
+  --z-drag-sort-placeholder: 1109;
+
+  /* Drag-sort owns the interaction surface but follows the global visual
+     language. The transition includes the exact settle easing from the
+     frozen drag-sort contract. */
+  --drag-sort-overlay-shadow: var(--shadow-md);
+  --drag-sort-overlay-opacity: 1;
+  --drag-sort-placeholder-opacity: 0.5;
+  --drag-sort-source-opacity: 0;
+  --drag-sort-overlay-border-width: var(--stroke-1);
+  --drag-sort-target-indicator: var(--accent-active);
+  --drag-sort-target-indicator-width: var(--stroke-2);
+  --drag-sort-reorder-transition: var(--transition-interaction);
+  --drag-sort-settle-transition: var(--duration-sortable-settle) cubic-bezier(0.25, 1, 0.5, 1);
 
   --editor-panel-w: 300px;
   --editor-panel-visual-w: 240px;
@@ -328,8 +373,6 @@
   --z-editor-spacing-field: 3;
   --panel-header-h: 47px;
   --preview-toolbar-h: var(--panel-header-h);
-  --tree-panel-w: 240px;
-  --tree-code-w: 420px;
   --hint-card-max-w: 720px;
   --z-modal-overlay: 1000;
   --z-modal: 1001;

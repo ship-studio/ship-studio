@@ -45,9 +45,21 @@
       "reason": "Transitional migration-alias consumer; replace with the canonical semantic role."
     },
     {
-      "path": "src/styles/components/dockable-panel.css",
-      "token": "--stroke-1",
-      "count": 3,
+      "path": "src/styles/components/drag-sort.css",
+      "token": "--duration-slow",
+      "count": 1,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/components/drag-sort.css",
+      "token": "--ease-icon-swap",
+      "count": 1,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/components/drag-sort.css",
+      "token": "--space-04",
+      "count": 1,
       "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
     },
     {
@@ -579,6 +591,66 @@
       "reason": "Transitional migration-alias consumer; replace with the canonical semantic role."
     },
     {
+      "path": "src/styles/features/css-cascade/cards.css",
+      "token": "--font-weight-regular",
+      "count": 1,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/css-cascade/cards.css",
+      "token": "--radius-4",
+      "count": 2,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/css-cascade/cards.css",
+      "token": "--space-02",
+      "count": 3,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/css-cascade/cards.css",
+      "token": "--space-04",
+      "count": 1,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/css-cascade/cards.css",
+      "token": "--space-08",
+      "count": 1,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/css-cascade/cards.css",
+      "token": "--space-16",
+      "count": 2,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/css-cascade/cards.css",
+      "token": "--space-24",
+      "count": 1,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/css-cascade/cards.css",
+      "token": "--stroke-1",
+      "count": 8,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/css-cascade/cards.css",
+      "token": "--transition",
+      "count": 1,
+      "reason": "Transitional migration-alias consumer; replace with the canonical semantic role."
+    },
+    {
+      "path": "src/styles/features/css-cascade/cards.css",
+      "token": "--transition-fast",
+      "count": 8,
+      "reason": "Transitional migration-alias consumer; replace with the canonical semantic role."
+    },
+    {
       "path": "src/styles/features/css-cascade/chips.css",
       "token": "--font-size-11",
       "count": 1,
@@ -628,14 +700,26 @@
     },
     {
       "path": "src/styles/features/css-cascade/declarations.css",
+      "token": "--color-black-o38",
+      "count": 1,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/css-cascade/declarations.css",
+      "token": "--color-white-o15",
+      "count": 1,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/css-cascade/declarations.css",
       "token": "--space-02",
-      "count": 3,
+      "count": 2,
       "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
     },
     {
       "path": "src/styles/features/css-cascade/declarations.css",
       "token": "--space-06",
-      "count": 3,
+      "count": 1,
       "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
     },
     {
@@ -647,7 +731,7 @@
     {
       "path": "src/styles/features/css-cascade/declarations.css",
       "token": "--stroke-1",
-      "count": 2,
+      "count": 4,
       "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
     },
     {
@@ -664,69 +748,15 @@
     },
     {
       "path": "src/styles/features/css-cascade/main.css",
-      "token": "--font-size-11",
-      "count": 1,
-      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
-    },
-    {
-      "path": "src/styles/features/css-cascade/main.css",
-      "token": "--font-weight-regular",
-      "count": 1,
-      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
-    },
-    {
-      "path": "src/styles/features/css-cascade/main.css",
-      "token": "--radius-4",
-      "count": 1,
-      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
-    },
-    {
-      "path": "src/styles/features/css-cascade/main.css",
       "token": "--space-02",
-      "count": 4,
+      "count": 1,
       "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
     },
     {
       "path": "src/styles/features/css-cascade/main.css",
       "token": "--space-04",
-      "count": 2,
-      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
-    },
-    {
-      "path": "src/styles/features/css-cascade/main.css",
-      "token": "--space-06",
       "count": 1,
       "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
-    },
-    {
-      "path": "src/styles/features/css-cascade/main.css",
-      "token": "--space-16",
-      "count": 2,
-      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
-    },
-    {
-      "path": "src/styles/features/css-cascade/main.css",
-      "token": "--space-24",
-      "count": 1,
-      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
-    },
-    {
-      "path": "src/styles/features/css-cascade/main.css",
-      "token": "--stroke-1",
-      "count": 4,
-      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
-    },
-    {
-      "path": "src/styles/features/css-cascade/main.css",
-      "token": "--transition",
-      "count": 1,
-      "reason": "Transitional migration-alias consumer; replace with the canonical semantic role."
-    },
-    {
-      "path": "src/styles/features/css-cascade/main.css",
-      "token": "--transition-fast",
-      "count": 7,
-      "reason": "Transitional migration-alias consumer; replace with the canonical semantic role."
     },
     {
       "path": "src/styles/features/css-cascade/popovers.css",
@@ -748,12 +778,6 @@
     },
     {
       "path": "src/styles/features/css-globals.css",
-      "token": "--space-02",
-      "count": 2,
-      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
-    },
-    {
-      "path": "src/styles/features/css-globals.css",
       "token": "--stroke-1",
       "count": 3,
       "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
@@ -767,7 +791,7 @@
     {
       "path": "src/styles/features/css-predict.css",
       "token": "--space-02",
-      "count": 4,
+      "count": 2,
       "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
     },
     {
@@ -869,19 +893,13 @@
     {
       "path": "src/styles/features/dashboard/projects.css",
       "token": "--space-04",
-      "count": 2,
-      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
-    },
-    {
-      "path": "src/styles/features/dashboard/projects.css",
-      "token": "--stroke-2",
       "count": 1,
       "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
     },
     {
       "path": "src/styles/features/dashboard/projects.css",
       "token": "--transition",
-      "count": 11,
+      "count": 8,
       "reason": "Transitional migration-alias consumer; replace with the canonical semantic role."
     },
     {
@@ -1389,8 +1407,8 @@
       "reason": "Transitional migration-alias consumer; replace with the canonical semantic role."
     },
     {
-      "path": "src/styles/features/team/threads.css",
-      "token": "--space-06",
+      "path": "src/styles/features/team/base.css",
+      "token": "--space-08",
       "count": 1,
       "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
     },
@@ -1403,7 +1421,7 @@
     {
       "path": "src/styles/features/team/workspace.css",
       "token": "--stroke-1",
-      "count": 4,
+      "count": 1,
       "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
     },
     {
@@ -1510,32 +1528,14 @@
     },
     {
       "path": "src/styles/features/visual-editor/controls.css",
-      "token": "--font-size-12",
-      "count": 2,
-      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
-    },
-    {
-      "path": "src/styles/features/visual-editor/controls.css",
       "token": "--font-size-13",
       "count": 3,
       "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
     },
     {
       "path": "src/styles/features/visual-editor/controls.css",
-      "token": "--font-weight-medium",
-      "count": 1,
-      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
-    },
-    {
-      "path": "src/styles/features/visual-editor/controls.css",
       "token": "--radius-2",
       "count": 1,
-      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
-    },
-    {
-      "path": "src/styles/features/visual-editor/controls.css",
-      "token": "--radius-4",
-      "count": 2,
       "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
     },
     {
@@ -1558,56 +1558,8 @@
     },
     {
       "path": "src/styles/features/visual-editor/controls.css",
-      "token": "--space-02",
-      "count": 2,
-      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
-    },
-    {
-      "path": "src/styles/features/visual-editor/controls.css",
-      "token": "--space-04",
-      "count": 10,
-      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
-    },
-    {
-      "path": "src/styles/features/visual-editor/controls.css",
-      "token": "--space-06",
-      "count": 1,
-      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
-    },
-    {
-      "path": "src/styles/features/visual-editor/controls.css",
-      "token": "--space-08",
-      "count": 8,
-      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
-    },
-    {
-      "path": "src/styles/features/visual-editor/controls.css",
-      "token": "--space-12",
-      "count": 7,
-      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
-    },
-    {
-      "path": "src/styles/features/visual-editor/controls.css",
-      "token": "--space-16",
-      "count": 4,
-      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
-    },
-    {
-      "path": "src/styles/features/visual-editor/controls.css",
-      "token": "--space-32",
-      "count": 9,
-      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
-    },
-    {
-      "path": "src/styles/features/visual-editor/controls.css",
       "token": "--stroke-1",
-      "count": 7,
-      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
-    },
-    {
-      "path": "src/styles/features/visual-editor/controls.css",
-      "token": "--stroke-2",
-      "count": 7,
+      "count": 1,
       "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
     },
     {
@@ -1749,6 +1701,12 @@
       "reason": "Transitional migration-alias consumer; replace with the canonical semantic role."
     },
     {
+      "path": "src/styles/features/workspace/dock.css",
+      "token": "--space-04",
+      "count": 1,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
       "path": "src/styles/features/workspace/main.css",
       "token": "--space-04",
       "count": 2,
@@ -1779,6 +1737,54 @@
       "reason": "Transitional migration-alias consumer; replace with the canonical semantic role."
     },
     {
+      "path": "src/styles/features/workspace/sidebar-footer.css",
+      "token": "--space-08",
+      "count": 6,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/workspace/sidebar-rows.css",
+      "token": "--font-size-12",
+      "count": 1,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/workspace/sidebar-rows.css",
+      "token": "--radius-4",
+      "count": 1,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/workspace/sidebar-rows.css",
+      "token": "--radius-full",
+      "count": 1,
+      "reason": "Transitional migration-alias consumer; replace with the canonical semantic role."
+    },
+    {
+      "path": "src/styles/features/workspace/sidebar-rows.css",
+      "token": "--space-06",
+      "count": 3,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/workspace/sidebar-rows.css",
+      "token": "--space-08",
+      "count": 1,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/workspace/sidebar-rows.css",
+      "token": "--transition",
+      "count": 2,
+      "reason": "Transitional migration-alias consumer; replace with the canonical semantic role."
+    },
+    {
+      "path": "src/styles/features/workspace/sidebar-rows.css",
+      "token": "--transition-fast",
+      "count": 1,
+      "reason": "Transitional migration-alias consumer; replace with the canonical semantic role."
+    },
+    {
       "path": "src/styles/features/workspace/sidebar.css",
       "token": "--font-size-11",
       "count": 7,
@@ -1787,7 +1793,7 @@
     {
       "path": "src/styles/features/workspace/sidebar.css",
       "token": "--font-size-12",
-      "count": 3,
+      "count": 2,
       "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
     },
     {
@@ -1817,31 +1823,25 @@
     {
       "path": "src/styles/features/workspace/sidebar.css",
       "token": "--radius-4",
+      "count": 1,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/workspace/sidebar.css",
+      "token": "--space-04",
       "count": 2,
       "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
     },
     {
       "path": "src/styles/features/workspace/sidebar.css",
-      "token": "--radius-full",
-      "count": 1,
-      "reason": "Transitional migration-alias consumer; replace with the canonical semantic role."
-    },
-    {
-      "path": "src/styles/features/workspace/sidebar.css",
-      "token": "--space-04",
-      "count": 1,
-      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
-    },
-    {
-      "path": "src/styles/features/workspace/sidebar.css",
       "token": "--space-06",
-      "count": 9,
+      "count": 7,
       "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
     },
     {
       "path": "src/styles/features/workspace/sidebar.css",
       "token": "--space-08",
-      "count": 27,
+      "count": 20,
       "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
     },
     {
@@ -1876,14 +1876,8 @@
     },
     {
       "path": "src/styles/features/workspace/sidebar.css",
-      "token": "--transition",
-      "count": 2,
-      "reason": "Transitional migration-alias consumer; replace with the canonical semantic role."
-    },
-    {
-      "path": "src/styles/features/workspace/sidebar.css",
       "token": "--transition-fast",
-      "count": 12,
+      "count": 11,
       "reason": "Transitional migration-alias consumer; replace with the canonical semantic role."
     },
     {

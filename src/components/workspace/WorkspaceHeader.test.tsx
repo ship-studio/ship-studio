@@ -25,6 +25,7 @@ function headerProps(): WorkspaceHeaderProps {
     compactWorkspaceToolbarEnabled: true,
     onOpenAssetsPanel: vi.fn(),
     assetsPanelVisible: false,
+    isFocusMode: false,
     elementTreeVisible: false,
     elementTreeAvailable: true,
     onToggleElementTree: vi.fn(),
@@ -50,7 +51,7 @@ function headerProps(): WorkspaceHeaderProps {
     isBranchSwitching: false,
     isRepositoryViewActive: false,
     onPullLatest: vi.fn(),
-    onBranchSwitch: vi.fn(),
+    onSwitchBranch: vi.fn(),
     onViewBranches: vi.fn(),
     onCreateBranch: vi.fn(),
     onViewPRs: vi.fn(),
@@ -164,6 +165,33 @@ describe('WorkspaceHeader title bar', () => {
     expect(startDragging).not.toHaveBeenCalled();
   });
 
+  it.each([
+    {
+      mode: 'classic',
+      compactWorkspaceToolbarEnabled: false,
+      leftSelector: '.workspace-titlebar-navigation',
+      rightSelector: '.workspace-titlebar-actions',
+    },
+    {
+      mode: 'compact',
+      compactWorkspaceToolbarEnabled: true,
+      leftSelector: '.workspace-titlebar-tools',
+      rightSelector: '.workspace-titlebar-actions',
+    },
+  ])('places the panel layout action in the top-right $mode action cluster', (scenario) => {
+    const props = headerProps();
+    props.layoutMenu = <button type="button">Panel layout</button>;
+    props.compactWorkspaceToolbarEnabled = scenario.compactWorkspaceToolbarEnabled;
+    const { container } = render(<HeaderHarness props={props} />);
+
+    const layout = screen.getByRole('button', { name: 'Panel layout' });
+    const left = container.querySelector(scenario.leftSelector);
+    const right = container.querySelector(scenario.rightSelector);
+
+    expect(left).not.toContainElement(layout);
+    expect(right).toContainElement(layout);
+  });
+
   it('starts dragging from non-interactive middle sections of the titlebar', () => {
     const { container } = render(
       <WorkspaceTitlebar>
@@ -215,6 +243,17 @@ describe('WorkspaceHeader title bar', () => {
     expect(screen.getByRole('button', { name: 'Assets' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Branches' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Push' })).toBeDisabled();
+  });
+
+  it('explains that Elements is intentionally hidden while in Focus mode', () => {
+    const props = headerProps();
+    props.isFocusMode = true;
+    props.elementTreeAvailable = false;
+    render(<TitlebarHarness props={props} />);
+
+    const elements = screen.getByRole('button', { name: 'Elements' });
+    expect(elements).toBeDisabled();
+    expect(elements).toHaveAttribute('title', 'Elements are hidden in Focus mode');
   });
 
   it('places the mode switcher between workspace tools and source controls', () => {

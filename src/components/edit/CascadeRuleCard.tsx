@@ -23,7 +23,14 @@ import { isKeyframesSelector } from '../../lib/cssStructures';
 import { KeyframesNameChip, keyframesName } from './KeyframesNameChip';
 import { NestedSelectorInput } from './NestedSelectorInput';
 import { RuleContextChips } from './RuleContextChips';
-import { SelectorChip, SelectorDisplay } from './SelectorChip';
+import { SelectorChip, SelectorListDisplay } from './SelectorChip';
+import { TextButton } from '../primitives/TextButton';
+import { Button } from '../primitives/Button';
+import { Dropdown, DropdownDivider, DropdownItem } from '../primitives/Dropdown';
+import { MenuButton } from '../primitives/MenuButton';
+import { ModalFrame } from '../primitives/ModalFrame';
+import { cascadeSourceFileLabel, nestedRuleCollapseKey } from '../../lib/cascadePresentation';
+import { searchRuleBody } from '../../lib/cascadeSearch';
 import {
   declarations,
   nestedRules,
@@ -35,9 +42,12 @@ import {
   type Decl,
   type RuleBody,
 } from '../../lib/cssBody';
+import type { ColorContrastContexts, ColorVariableDefinition } from '../../lib/colorContrast';
 
 interface CommonHeader {
   selector: string;
+  /** Full source/CSSOM selector-list prelude when available. */
+  selectorList?: string;
   file?: string;
   line?: number;
   /** Candidate source files when the selector is defined by multiple rules. */
@@ -62,6 +72,24 @@ interface CommonHeader {
    *  across element switches); otherwise it manages collapse locally. */
   collapsed?: boolean;
   onToggleCollapse?: () => void;
+  /** Resolved project token values for color display and variable authoring. */
+  colorVariables?: readonly ColorVariableDefinition[];
+  /** Stable identity used by the panel-wide collapse control for nested rules. */
+  collapseKey?: string;
+  collapseControl?: {
+    collapsedKeys: ReadonlySet<string>;
+    searchCollapsedOverrides: ReadonlyMap<string, boolean>;
+    toggle: (key: string) => void;
+    toggleSearch: (key: string, collapsed: boolean) => void;
+  };
+  /** Search terms are presentation-only: edits still target the original body indices. */
+  searchTerm?: string;
+  /** A matching root selector or enclosing condition reveals the whole card body. */
+  searchMatchesAll?: boolean;
+  /** A query-scoped collapse toggle. Undefined means matching cards start expanded. */
+  searchCollapseOverride?: boolean;
+  /** This whole card is an unmatched item exposed by its parent's Show all action. */
+  searchDimmed?: boolean;
 }
 
 interface EditableCard extends CommonHeader {
@@ -76,6 +104,17 @@ interface EditableCard extends CommonHeader {
   onWrap?: (atPrelude: string) => void;
   /** Present for top-level editable rules — delete the whole rule (🗑). */
   onDelete?: () => void;
+  /** Present when the source rule is a selector list and this member is shared. */
+  sharedSelectors?: string[];
+  /** Whether the backend proved every member can be split without changing specificity. */
+  selectorListSplitSafe?: boolean;
+  /** Request the card's selector field to open from the command palette. */
+  selectorEditRequestId?: number;
+  onSelectorEditRequestHandled?: (requestId: number) => void;
+  /** Remove only this card's matched selector-list member. */
+  onRemoveSelector?: () => void;
+  /** Split every member into its own adjacent source rule with the same body/context. */
+  onSplitSelectorList?: () => void;
   /** Present for top-level editable rules — click-to-edit the selector (any selector). */
   onRename?: (newSelector: string) => void;
   /** Present for a `@keyframes` rule — click-to-rename the animation name. */
@@ -88,9 +127,13 @@ interface EditableCard extends CommonHeader {
   variables?: string[];
   /** Project `@keyframes` names, suggested as `animation` values. */
   animations?: string[];
+  projectPath?: string;
+  colorContrast?: ColorContrastContexts;
   /** A not-yet-created rule (one of the element's own selectors) — shown dashed with a
    *  "new" chip; the rule is written to source on the first property. */
   draft?: boolean;
+  /** Whether this draft has a verified destination stylesheet for its first write. */
+  draftTargetKnown?: boolean;
   /** A local selector waiting for its enclosing construct to become writable. */
   pendingReason?: string;
   /** This created rule's selector doesn't match the selected element — show a note so it
@@ -108,22 +151,58 @@ interface ReadonlyCard extends CommonHeader {
 
 type Props = EditableCard | ReadonlyCard;
 
-const basename = (path: string) => path.split('/').pop() ?? path;
-/** A readable file-chip label. Embedded `<style>` blocks are addressed as
- *  `Foo.astro?style=0`; show them as `Foo.astro › style` rather than the raw query. */
-const fileLabel = (path: string) => {
-  const [file, query] = path.split('?style=');
-  const name = basename(file);
-  return query ? `${name} › style` : name;
-};
-
 export function CascadeRuleCard(props: Props) {
   // Controlled by the panel (persists across element switches) when `onToggleCollapse`
   // is supplied; otherwise local (nested cards, where per-instance state is fine).
   const [localCollapsed, setLocalCollapsed] = useState(false);
   const controlled = props.onToggleCollapse != null;
-  const collapsed = controlled ? (props.collapsed ?? false) : localCollapsed;
-  const toggleCollapse = controlled ? props.onToggleCollapse! : () => setLocalCollapsed((c) => !c);
+  const storedCollapsed = controlled ? (props.collapsed ?? false) : localCollapsed;
+  const searchTerm = props.searchTerm?.trim() ?? '';
+  const normalizedSearch = searchTerm.toLocaleLowerCase();
+  const searchActive = normalizedSearch.length > 0;
+  const selectorMatches = Boolean(
+    searchActive &&
+    (props.searchMatchesAll || props.selector.toLocaleLowerCase().includes(normalizedSearch))
+  );
+  const editableBody = props.editable ? props.body : null;
+  const bodySearch = useMemo(
+    () => (editableBody && searchActive ? searchRuleBody(editableBody, normalizedSearch) : null),
+    [editableBody, normalizedSearch, searchActive]
+  );
+  const readonlyHasMatch =
+    !props.editable &&
+    searchActive &&
+    props.decls.some(
+      (decl) =>
+        decl.prop.toLocaleLowerCase().includes(normalizedSearch) ||
+        decl.value.toLocaleLowerCase().includes(normalizedSearch) ||
+        (decl.important && '!important'.includes(normalizedSearch))
+    );
+  const cardHasSearchMatch = selectorMatches || Boolean(bodySearch?.hasMatch) || readonlyHasMatch;
+  const [showAllState, setShowAllState] = useState<{ query: string; visible: boolean } | null>(
+    null
+  );
+  const showAll = Boolean(
+    searchActive && showAllState?.query === normalizedSearch && showAllState.visible
+  );
+  const [localSearchCollapse, setLocalSearchCollapse] = useState<{
+    query: string;
+    collapsed: boolean;
+  } | null>(null);
+  const searchCollapseOverride =
+    props.searchCollapseOverride ??
+    (localSearchCollapse?.query === normalizedSearch ? localSearchCollapse.collapsed : undefined);
+  const collapsed =
+    searchActive && cardHasSearchMatch ? (searchCollapseOverride ?? false) : storedCollapsed;
+  const toggleCollapse = () => {
+    if (controlled) {
+      props.onToggleCollapse?.();
+    } else if (searchActive && cardHasSearchMatch) {
+      setLocalSearchCollapse({ query: normalizedSearch, collapsed: !collapsed });
+    } else {
+      setLocalCollapsed((value) => !value);
+    }
+  };
   // Editing-flow: the property just added via "+ Add" — its row auto-opens the value
   // input so the user types the value immediately (no second click).
   const [autoEditProp, setAutoEditProp] = useState<string | null>(null);
@@ -140,8 +219,11 @@ export function CascadeRuleCard(props: Props) {
   const onRenameAtRule = props.editable ? props.onRenameAtRule : undefined;
   const sourcePaths = props.file ? [props.file] : Array.from(new Set(props.sourceFiles ?? []));
   const sourceTitle = props.file ? `${props.file}:${props.line}` : sourcePaths.join('\n');
-  const sourceLabel = sourcePaths.map(fileLabel).join(', ');
+  const sourceLabel = sourcePaths.map(cascadeSourceFileLabel).join(', ');
   const propertyCount = props.editable ? declarations(props.body).length : props.decls.length;
+  const sharedSelectors = props.editable ? (props.sharedSelectors ?? []) : [];
+  const selectorList = props.selectorList ?? props.selector;
+  const [confirmSharedDelete, setConfirmSharedDelete] = useState(false);
 
   // Focus management after a destructive action (#14): the focused button unmounts, so
   // without intervention focus falls to <body>. Capture a stable target *before* mutating,
@@ -242,52 +324,121 @@ export function CascadeRuleCard(props: Props) {
         >
           <ChevronIcon size={12} />
         </button>
-        {props.editable && isKeyframes && props.onRenameKeyframes ? (
-          <KeyframesNameChip
-            name={keyframesName(props.selector)}
-            onCommit={props.onRenameKeyframes}
-          />
-        ) : editable && props.onSelectorChange ? (
-          <NestedSelectorInput
-            value={props.selector}
-            suggestions={props.selectorSuggestions ?? []}
-            vocab={isStep ? 'keyframe' : 'nesting'}
-            onChange={(sel) => props.onSelectorChange?.(sel)}
-          />
-        ) : props.editable && props.onRename ? (
-          <SelectorChip
-            selector={props.selector}
-            suggestions={props.selectorSuggestions ?? []}
-            onCommit={props.onRename}
-            onWrap={props.onWrap}
-          />
-        ) : (
-          <SelectorDisplay selector={props.selector} />
-        )}
-        <span className="ss-cascade-card__head-spacer" />
-        {!editable && (
-          <span className="ss-cascade-card__src ss-cascade-card__src--ro">read-only</span>
-        )}
-        {editable && props.onDelete && (!props.draft || props.pendingReason) && (
-          <button
-            type="button"
-            className="ss-cascade-card__trash"
-            title="Delete rule"
-            aria-label="Delete rule"
-            onClick={() => {
-              focusAfterCardDelete();
-              props.onDelete?.();
-            }}
-          >
-            <TrashIcon size={12} />
-          </button>
-        )}
-        {sourcePaths.length > 0 && (
-          <span className="ss-cascade-card__src-chip" title={sourceTitle}>
-            <FileTextIcon size={11} />
-            {sourceLabel}
-          </span>
-        )}
+        <div className="ss-cascade-card__selector-main">
+          <div className="ss-cascade-card__selector-field">
+            {props.editable && isKeyframes && props.onRenameKeyframes ? (
+              <KeyframesNameChip
+                name={keyframesName(props.selector)}
+                onCommit={props.onRenameKeyframes}
+              />
+            ) : editable && props.onSelectorChange ? (
+              <NestedSelectorInput
+                value={props.selector}
+                suggestions={props.selectorSuggestions ?? []}
+                vocab={isStep ? 'keyframe' : 'nesting'}
+                onChange={(sel) => props.onSelectorChange?.(sel)}
+              />
+            ) : props.editable && props.onRename ? (
+              <SelectorChip
+                key={props.selectorEditRequestId ?? 'manual'}
+                selector={props.selector}
+                selectorList={selectorList}
+                suggestions={props.selectorSuggestions ?? []}
+                onCommit={props.onRename}
+                onWrap={props.onWrap}
+                editRequestId={props.selectorEditRequestId}
+                onEditRequestHandled={props.onSelectorEditRequestHandled}
+              />
+            ) : (
+              <SelectorListDisplay selectorList={selectorList} />
+            )}
+          </div>
+          {editable &&
+            sharedSelectors.length > 0 &&
+            props.selectorListSplitSafe &&
+            props.onSplitSelectorList && (
+              <TextButton
+                className="ss-cascade-card__split"
+                title={`Split all ${sharedSelectors.length + 1} selectors into adjacent rules with the same declarations`}
+                aria-label={`Split all ${sharedSelectors.length + 1} selectors into individual rules`}
+                onClick={props.onSplitSelectorList}
+              >
+                Split
+              </TextButton>
+            )}
+          {props.editable && props.draft && !props.pendingReason && (
+            <span
+              className="ss-cascade-card__draft-status"
+              title={
+                props.draftTargetKnown === false
+                  ? 'No verified stylesheet destination is known for this selector yet'
+                  : 'No rules applied — add a property to create this selector in your stylesheet'
+              }
+            >
+              No rules applied
+            </span>
+          )}
+          {!editable && (
+            <span className="ss-cascade-card__src ss-cascade-card__src--ro">read-only</span>
+          )}
+          {sourcePaths.length > 0 && (
+            <span className="ss-cascade-card__src-chip" title={sourceTitle}>
+              <FileTextIcon size={11} />
+              <span className="ss-cascade-card__src-label">{sourceLabel}</span>
+            </span>
+          )}
+        </div>
+        {editable &&
+          props.onDelete &&
+          (!props.draft || props.pendingReason) &&
+          (sharedSelectors.length > 0 && props.onRemoveSelector ? (
+            <Dropdown
+              align="right"
+              className="ss-cascade-card__trash-menu"
+              trigger={(triggerProps) => (
+                <MenuButton
+                  {...triggerProps}
+                  variant="ghost"
+                  size="compact"
+                  className="ss-cascade-card__trash"
+                  title="Rule actions"
+                  aria-label="Rule actions"
+                  expanded={triggerProps['aria-expanded']}
+                >
+                  <TrashIcon size={12} />
+                </MenuButton>
+              )}
+            >
+              <DropdownItem
+                icon={<TrashIcon size={13} />}
+                onSelect={() => {
+                  focusAfterCardDelete();
+                  props.onRemoveSelector?.();
+                }}
+              >
+                Remove {props.selector} from this rule
+              </DropdownItem>
+              <DropdownDivider />
+              <DropdownItem variant="danger" onSelect={() => setConfirmSharedDelete(true)}>
+                Delete entire shared rule…
+              </DropdownItem>
+            </Dropdown>
+          ) : (
+            <div className="ss-cascade-card__trash-menu">
+              <button
+                type="button"
+                className="ss-cascade-card__trash"
+                title="Delete rule"
+                aria-label="Delete rule"
+                onClick={() => {
+                  focusAfterCardDelete();
+                  props.onDelete?.();
+                }}
+              >
+                <TrashIcon size={12} />
+              </button>
+            </div>
+          ))}
       </div>
       {collapsed && (
         <span className="ss-cascade-card__collapsed-summary">
@@ -298,23 +449,55 @@ export function CascadeRuleCard(props: Props) {
   );
 
   if (!editable) {
+    const indexedDecls = props.decls.map((decl, index) => ({ decl, index }));
+    const matchesDeclaration = (decl: Decl) =>
+      decl.prop.toLocaleLowerCase().includes(normalizedSearch) ||
+      decl.value.toLocaleLowerCase().includes(normalizedSearch) ||
+      (decl.important && '!important'.includes(normalizedSearch));
+    const hasHiddenDeclarations =
+      searchActive &&
+      !selectorMatches &&
+      indexedDecls.some(({ decl }) => !matchesDeclaration(decl));
+    const visibleDecls = indexedDecls.filter(
+      ({ decl }) => !searchActive || selectorMatches || showAll || matchesDeclaration(decl)
+    );
     return (
       <section
-        className={`ss-cascade-card is-readonly${depth ? ' is-nested' : ''}${collapsed ? ' is-collapsed' : ''}${inactive ? ' is-inactive' : ''}`}
+        className={`ss-cascade-card is-readonly${depth ? ' is-nested' : ''}${collapsed ? ' is-collapsed' : ''}${inactive ? ' is-inactive' : ''}${props.searchDimmed ? ' is-search-dimmed' : ''}`}
         data-testid="cascade-card"
       >
         <header className="ss-cascade-card__head">{headerContent}</header>
         {!collapsed && (
           <div className="ss-cascade-card__body">
-            {props.decls.map((d, i) => (
-              <DeclarationRow
-                key={`${d.prop}-${i}`}
-                editable={false}
-                decl={d}
-                overridden={props.overridden.has(d.prop.toLowerCase())}
-                overriddenBy={props.overridden.get(d.prop.toLowerCase())}
-              />
-            ))}
+            {visibleDecls.map(({ decl, index }) => {
+              const dimmed = showAll && !selectorMatches && !matchesDeclaration(decl);
+              return (
+                <div
+                  key={`${decl.prop}-${index}`}
+                  className={`ss-cascade-filtered${dimmed ? ' is-dimmed' : ''}`}
+                >
+                  <DeclarationRow
+                    editable={false}
+                    decl={decl}
+                    overridden={props.overridden.has(decl.prop.toLowerCase())}
+                    overriddenBy={props.overridden.get(decl.prop.toLowerCase())}
+                    colorVariables={props.colorVariables}
+                    variableSelector={
+                      (props.depth ?? 0) === 0 && !props.isStep ? props.selector : undefined
+                    }
+                  />
+                </div>
+              );
+            })}
+            {hasHiddenDeclarations && (
+              <div className="ss-cascade-card__search-actions ss-cascade-card__search-actions--readonly">
+                <TextButton
+                  onClick={() => setShowAllState({ query: normalizedSearch, visible: !showAll })}
+                >
+                  {showAll ? 'Show matching properties' : 'Show all properties'}
+                </TextButton>
+              </div>
+            )}
             {props.readonlyReason && (
               <p className="ss-cascade-card__note">{props.readonlyReason}</p>
             )}
@@ -327,6 +510,36 @@ export function CascadeRuleCard(props: Props) {
   const { body, onChange, overridden } = props;
   const decls = declarations(body);
   const nested = nestedRules(body);
+  const directMatches = (index: number) =>
+    selectorMatches || Boolean(bodySearch?.declarationIndexes.has(index));
+  const nestedMatches = (index: number, selector: string) =>
+    selectorMatches ||
+    selector.toLocaleLowerCase().includes(normalizedSearch) ||
+    Boolean(bodySearch?.nestedRuleIndexes.has(index));
+  const hasHiddenContent =
+    searchActive &&
+    !selectorMatches &&
+    (decls.some((decl) => !directMatches(decl.index)) ||
+      nested.some((rule) => !nestedMatches(rule.index, rule.selector)));
+  const visibleDecls = decls.filter(
+    (decl) => !searchActive || selectorMatches || showAll || directMatches(decl.index)
+  );
+  const visibleNested = nested.filter(
+    (rule) =>
+      !searchActive || selectorMatches || showAll || nestedMatches(rule.index, rule.selector)
+  );
+  const nestedCollapseKeys = new Map<number, string>();
+  if (props.collapseKey) {
+    const occurrences = new Map<string, number>();
+    for (const rule of nested) {
+      const occurrence = occurrences.get(rule.selector) ?? 0;
+      occurrences.set(rule.selector, occurrence + 1);
+      nestedCollapseKeys.set(
+        rule.index,
+        nestedRuleCollapseKey(props.collapseKey, rule.selector, occurrence)
+      );
+    }
+  }
 
   // Accept the ghost prediction: add it (with its suggested value) — the next prediction
   // then appears, so Tab-Tab-Tab fills in companions. Dismiss just hides this one.
@@ -339,11 +552,10 @@ export function CascadeRuleCard(props: Props) {
   const dismissPrediction = () => {
     if (prediction) setDismissedPreds((s) => new Set(s).add(prediction.prop.toLowerCase()));
   };
-
   return (
     <section
       ref={sectionRef}
-      className={`ss-cascade-card${depth ? ' is-nested' : ''}${isStep ? ' is-keyframe-step' : ''}${collapsed ? ' is-collapsed' : ''}${inactive ? ' is-inactive' : ''}${props.draft ? ' is-draft' : ''}${props.unmatched ? ' is-unmatched' : ''}`}
+      className={`ss-cascade-card${depth ? ' is-nested' : ''}${isStep ? ' is-keyframe-step' : ''}${collapsed ? ' is-collapsed' : ''}${inactive ? ' is-inactive' : ''}${props.draft ? ' is-draft' : ''}${props.unmatched ? ' is-unmatched' : ''}${props.searchDimmed ? ' is-search-dimmed' : ''}`}
       data-testid="cascade-card"
       onKeyDown={(e) => {
         // Tab accepts the ghost; Esc dismisses it. Portaled popovers (add-menu, value
@@ -362,18 +574,52 @@ export function CascadeRuleCard(props: Props) {
     >
       <header className="ss-cascade-card__head">{headerContent}</header>
 
+      {sharedSelectors.length > 0 && (
+        <ModalFrame
+          isOpen={confirmSharedDelete}
+          onClose={() => setConfirmSharedDelete(false)}
+          title="Delete entire shared rule?"
+          showCloseButton
+          className="ss-cascade-shared-delete-modal"
+        >
+          <div className="ss-cascade-shared-delete-modal__body">
+            <p>
+              This removes the rule and its properties for <code>{props.selector}</code> and every
+              selector listed here:
+            </p>
+            <p className="ss-cascade-shared-delete-modal__selectors">
+              {sharedSelectors.map((selector, index) => (
+                <code key={`${selector}-${index}`}>{selector}</code>
+              ))}
+            </p>
+            <div className="modal-actions">
+              <Button variant="secondary" onClick={() => setConfirmSharedDelete(false)}>
+                Cancel
+              </Button>
+              <Button
+                variant="danger"
+                onClick={() => {
+                  setConfirmSharedDelete(false);
+                  focusAfterCardDelete();
+                  props.onDelete?.();
+                }}
+              >
+                Delete entire rule
+              </Button>
+            </div>
+          </div>
+        </ModalFrame>
+      )}
+
       {!collapsed && (
         <div className="ss-cascade-card__body">
-          {props.draft && (
+          {props.draft && props.pendingReason && (
             <div className="ss-cascade-card__draft-row">
               <span
                 className="ss-cascade-card__chip ss-cascade-card__chip--new"
-                title={
-                  props.pendingReason ??
-                  'No rules applied — add a property to create this selector in your stylesheet'
-                }
+                title={props.pendingReason}
               >
-                {props.pendingReason ? 'Pending selector' : 'No rules applied'}
+                Pending selector
               </span>
             </div>
           )}
@@ -388,36 +634,45 @@ export function CascadeRuleCard(props: Props) {
               — add the class in Settings, or rename it to one of the element&apos;s selectors.
             </p>
           )}
-          {decls.map((d) => (
-            <DeclarationRow
-              key={d.index}
-              editable
-              decl={{ prop: d.prop, value: d.value, important: d.important }}
-              overridden={overridden.has(d.prop.toLowerCase())}
-              overriddenBy={overridden.get(d.prop.toLowerCase())}
-              nestTargets={nested.map((r) => r.selector)}
-              variables={props.variables}
-              animations={props.animations}
-              autoEditValue={autoEditProp === d.prop}
-              onChange={(next) => onChange(replaceItem(body, d.index, { kind: 'decl', ...next }))}
-              onRemove={(rowEl) => {
-                focusWithinCard(rowEl);
-                onChange(removeItem(body, d.index));
-              }}
-              onNest={(sel) => onChange(moveDeclIntoNested(body, d.index, sel))}
-            />
-          ))}
+          {visibleDecls.map((d) => {
+            const dimmed = showAll && !directMatches(d.index);
+            return (
+              <div key={d.index} className={`ss-cascade-filtered${dimmed ? ' is-dimmed' : ''}`}>
+                <DeclarationRow
+                  editable
+                  decl={{ prop: d.prop, value: d.value, important: d.important }}
+                  overridden={overridden.has(d.prop.toLowerCase())}
+                  overriddenBy={overridden.get(d.prop.toLowerCase())}
+                  nestTargets={nested.map((r) => r.selector)}
+                  variables={props.variables}
+                  colorVariables={props.colorVariables}
+                  variableSelector={
+                    (props.depth ?? 0) === 0 && !props.isStep ? props.selector : undefined
+                  }
+                  projectPath={props.projectPath}
+                  colorContrast={props.colorContrast}
+                  animations={props.animations}
+                  autoEditValue={autoEditProp === d.prop}
+                  onChange={(next) =>
+                    onChange(replaceItem(body, d.index, { kind: 'decl', ...next }))
+                  }
+                  onRemove={(rowEl) => {
+                    focusWithinCard(rowEl);
+                    onChange(removeItem(body, d.index));
+                  }}
+                  onNest={(sel) => onChange(moveDeclIntoNested(body, d.index, sel))}
+                />
+              </div>
+            );
+          })}
 
-          {!props.pendingReason && (
-            <div className="ss-cascade-card__add-row">
-              <AddMenu
-                mode={isKeyframes ? 'keyframes' : isStep ? 'props' : 'full'}
-                onAddProperty={(prop) => {
-                  onChange(addDeclaration(body, { prop, value: '', important: false }));
-                  setAutoEditProp(prop); // → the new row opens its value input
-                }}
-                onNest={(sel) => onChange(addNestedRule(body, sel))}
-              />
+          {hasHiddenContent && (
+            <div className="ss-cascade-card__search-actions">
+              <TextButton
+                onClick={() => setShowAllState({ query: normalizedSearch, visible: !showAll })}
+              >
+                {showAll ? 'Show matching properties' : 'Show all properties'}
+              </TextButton>
             </div>
           )}
 
@@ -432,7 +687,10 @@ export function CascadeRuleCard(props: Props) {
                 onClick={acceptPrediction}
                 aria-label={`Add ${prediction.prop}: ${prediction.value}`}
               >
-                <span className="ss-decl__prop">{prediction.prop}</span>
+                <span className="ss-decl__ghost-property">
+                  <kbd className="ss-decl__ghost-kbd">Tab</kbd>
+                  <span className="ss-decl__prop">{prediction.prop}</span>
+                </span>
                 <span className="ss-decl__colon">:</span>
                 <span className="ss-decl__value">
                   <CssValueText value={prediction.value} />
@@ -441,7 +699,6 @@ export function CascadeRuleCard(props: Props) {
                   )}
                 </span>
               </button>
-              <kbd className="ss-decl__ghost-kbd">Tab</kbd>
               <button
                 type="button"
                 className="ss-decl__ghost-dismiss"
@@ -459,34 +716,100 @@ export function CascadeRuleCard(props: Props) {
             </div>
           )}
 
-          {nested.map((r) => (
-            <CascadeRuleCard
-              key={r.index}
-              editable
-              depth={depth + 1}
-              isStep={isKeyframes}
-              selector={r.selector}
-              overridden={new Map()}
-              body={r.body}
-              variables={props.variables}
-              animations={props.animations}
-              selectorSuggestions={props.selectorSuggestions}
-              onChange={(nextBody) =>
-                onChange(
-                  replaceItem(body, r.index, { kind: 'rule', selector: r.selector, body: nextBody })
-                )
-              }
-              onSelectorChange={
-                isKeyframes
-                  ? undefined
-                  : (sel) =>
-                      onChange(
-                        replaceItem(body, r.index, { kind: 'rule', selector: sel, body: r.body })
-                      )
-              }
-              onDelete={() => onChange(removeItem(body, r.index))}
-            />
-          ))}
+          {!props.pendingReason && !isKeyframes && (
+            <div className="ss-cascade-card__add-row">
+              <AddMenu
+                mode={isKeyframes ? 'keyframes' : isStep ? 'props' : 'full'}
+                onAddProperty={(prop) => {
+                  onChange(addDeclaration(body, { prop, value: '', important: false }));
+                  setAutoEditProp(prop); // → the new row opens its value input
+                }}
+                onNest={(sel) => onChange(addNestedRule(body, sel))}
+              />
+            </div>
+          )}
+
+          {visibleNested.map((r) => {
+            const collapseKey = nestedCollapseKeys.get(r.index);
+            const nestedSearchMatch = nestedMatches(r.index, r.selector);
+            const nestedSearchAll = Boolean(props.searchMatchesAll || selectorMatches || showAll);
+            const nestedCollapsed =
+              searchActive && (nestedSearchMatch || nestedSearchAll)
+                ? (props.collapseControl?.searchCollapsedOverrides.get(collapseKey ?? '') ?? false)
+                : (props.collapseControl?.collapsedKeys.has(collapseKey ?? '') ?? false);
+            return (
+              <div
+                key={r.index}
+                className={`ss-cascade-filtered${showAll && !nestedSearchMatch ? ' is-dimmed' : ''}`}
+              >
+                <CascadeRuleCard
+                  editable
+                  depth={depth + 1}
+                  isStep={isKeyframes}
+                  selector={r.selector}
+                  overridden={new Map()}
+                  body={r.body}
+                  variables={props.variables}
+                  colorVariables={props.colorVariables}
+                  projectPath={props.projectPath}
+                  animations={props.animations}
+                  selectorSuggestions={props.selectorSuggestions}
+                  collapseKey={collapseKey}
+                  collapseControl={props.collapseControl}
+                  collapsed={nestedCollapsed}
+                  searchCollapseOverride={nestedCollapsed}
+                  onToggleCollapse={
+                    collapseKey && props.collapseControl
+                      ? () => {
+                          if (searchActive && (nestedSearchMatch || nestedSearchAll)) {
+                            props.collapseControl?.toggleSearch(collapseKey, !nestedCollapsed);
+                          } else {
+                            props.collapseControl?.toggle(collapseKey);
+                          }
+                        }
+                      : undefined
+                  }
+                  searchTerm={searchTerm}
+                  searchMatchesAll={nestedSearchAll}
+                  onChange={(nextBody) =>
+                    onChange(
+                      replaceItem(body, r.index, {
+                        kind: 'rule',
+                        selector: r.selector,
+                        body: nextBody,
+                      })
+                    )
+                  }
+                  onSelectorChange={
+                    isKeyframes
+                      ? undefined
+                      : (sel) =>
+                          onChange(
+                            replaceItem(body, r.index, {
+                              kind: 'rule',
+                              selector: sel,
+                              body: r.body,
+                            })
+                          )
+                  }
+                  onDelete={() => onChange(removeItem(body, r.index))}
+                />
+              </div>
+            );
+          })}
+
+          {!props.pendingReason && isKeyframes && (
+            <div className="ss-cascade-card__add-row ss-cascade-card__add-row--keyframes">
+              <AddMenu
+                mode="keyframes"
+                onAddProperty={(prop) => {
+                  onChange(addDeclaration(body, { prop, value: '', important: false }));
+                  setAutoEditProp(prop);
+                }}
+                onNest={(sel) => onChange(addNestedRule(body, sel))}
+              />
+            </div>
+          )}
         </div>
       )}
     </section>

@@ -25,6 +25,7 @@
 @import './components/progress.css';
 @import './components/pixel-loader.css';
 @import './components/text-field.css';
+@import './components/search-field.css';
 @import './components/checkbox.css';
 @import './components/modal.css';
 @import './components/command-palette.css';
@@ -39,6 +40,7 @@
 @import './components/value-field.css';
 @import './components/error-boundary.css';
 @import './components/breadcrumb.css';
+@import './components/drag-sort.css';
 
 /* Features */
 @import './features/setup.css';
@@ -50,10 +52,14 @@
 @import './features/import-picker.css';
 @import './features/migration.css';
 @import './features/workspace/main.css';
-@import './features/workspace/split-pane.css';
+@import './features/workspace/dock.css';
+@import './features/workspace/terminal-pane.css';
 @import './features/workspace/tabs.css';
 @import './features/workspace/terminal.css';
 @import './features/workspace/sidebar.css';
+@import './features/workspace/sidebar-rows.css';
+@import './features/workspace/sidebar-footer.css';
+@import './features/workspace/sidebar-project-drag.css';
 @import './features/workspace/spotify-widget.css';
 @import './features/workspace/account-switcher.css';
 @import './features/workspace/connect-overlay.css';
@@ -73,6 +79,7 @@
 @import './features/visual-editor-image.css';
 @import './features/visual-editor-classes.css';
 @import './features/css-cascade/main.css';
+@import './features/css-cascade/cards.css';
 @import './features/css-cascade/chips.css';
 @import './features/css-cascade/popovers.css';
 @import './features/css-cascade/declarations.css';
@@ -118,6 +125,7 @@
 @import './features/settings.css';
 @import './features/settings-forms.css';
 @import './features/attached-libraries.css';
+@import './features/remote-access.css';
 @import './features/project-rail.css';
 @import './features/shopify.css';
 @import './features/workflows.css';

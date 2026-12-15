@@ -15,7 +15,12 @@ import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { homeDir } from '@tauri-apps/api/path';
 import { logger } from './logger';
 import { readProjectFile } from './code';
-import { asCommandError, formatCommandError, isProjectFolderGoneError } from './errors';
+import {
+  asCommandError,
+  formatCommandError,
+  isExpectedCommandError,
+  isProjectFolderGoneError,
+} from './errors';
 import { trackError } from './analytics';
 import { isWindows } from './setup';
 import { detectPackageManager } from './github';
@@ -470,6 +475,13 @@ export async function startDevServer(
         logger.warn('[DevServer] Project folder is gone; falling back to script runner', {
           projectPath,
         });
+      } else if (isExpectedCommandError(e)) {
+        // Any other state the backend classified Expected — chiefly a macOS
+        // Full Disk Access denial on a project under ~/Desktop (issue #945).
+        logger.warn('[DevServer] package.json unreadable here; falling back to script runner', {
+          error: errorMessage,
+          projectPath,
+        });
       } else {
         trackError('devserver_package_json', e, 'Workspace');
         logger.error(
@@ -564,6 +576,17 @@ export async function startDevServer(
   // Track whether we've registered the PTY (to avoid double registration)
   let ptyRegistered = false;
 
+  // Track whether the child has already exited. Resolving its OS pid is an
+  // async round-trip to the backend, and a dev server that dies immediately
+  // (a bad port, a broken install) can exit inside that gap — after `onExit`
+  // has already unregistered, so a late registration would put a dead pid
+  // back in the registry. The OS reuses pids, so the next teardown would then
+  // SIGKILL whatever process inherited it. Killing an unrelated process is
+  // the exact failure this whole change exists to remove, so the window is
+  // closed on both sides: skip registering after an exit, and unregister
+  // again if the exit lands while the registration is still in flight.
+  let ptyExited = false;
+
   // Function to register the PTY once we have a PID
   const registerPty = (pid: number) => {
     if (ptyRegistered) return;
@@ -583,6 +606,13 @@ export async function startDevServer(
           windowLabel,
           projectPath,
         });
+        if (ptyExited) {
+          logger.info('[DevServer] PTY exited while registering; unregistering', {
+            ptyId,
+            pid,
+          });
+          invoke('unregister_external_pty', { ptyId }).catch(() => {});
+        }
       })
       .catch((e) => {
         logger.warn('[DevServer] Failed to register PTY with backend', { error: e });
@@ -598,14 +628,37 @@ export async function startDevServer(
   const ptyInit = (pty as any)._init as Promise<unknown> | undefined;
   if (ptyInit) {
     ptyInit
-      .then(() => {
-        const pid = pty.pid;
-        if (typeof pid === 'number') {
-          logger.info('[DevServer] PID available via _init', { pid, ptyId });
-          registerPty(pid);
-        } else {
-          logger.warn('[DevServer] _init resolved without a PID', { ptyId });
+      .then(async () => {
+        // `pty.pid` is NOT an OS process ID, despite tauri-pty's own type
+        // saying so: it is the plugin's session handler, an AtomicU32 counter
+        // that starts at 0 on every app launch. Registering it for cleanup
+        // meant the backend later ran `kill -TERM <handler>` — and handler 0,
+        // which the session's first dev server always gets, means "every
+        // process in my own process group" to kill(2). Ship Studio SIGKILLed
+        // itself: no crash report, no exit hook, the log just stopped. Ask the
+        // plugin for the child's real PID instead.
+        const handle = pty.pid;
+        if (typeof handle !== 'number') {
+          logger.warn('[DevServer] _init resolved without a PTY handle', { ptyId });
+          return;
         }
+        const pid = await invoke<number | null>('plugin:pty|process_id', { pid: handle });
+        if (typeof pid !== 'number') {
+          logger.warn('[DevServer] No OS pid for PTY handle; skipping registration', {
+            ptyId,
+            handle,
+          });
+          return;
+        }
+        if (ptyExited) {
+          logger.info('[DevServer] PTY exited before its pid resolved; not registering', {
+            ptyId,
+            handle,
+          });
+          return;
+        }
+        logger.info('[DevServer] OS pid resolved for PTY', { pid, handle, ptyId });
+        registerPty(pid);
       })
       .catch((e) => {
         logger.warn('[DevServer] _init rejected', { ptyId, error: String(e) });
@@ -614,6 +667,7 @@ export async function startDevServer(
 
   // Unregister when PTY exits (if it exits normally before window close)
   pty.onExit((e) => {
+    ptyExited = true;
     logger.info('[DevServer] PTY exited', { ptyId, exitCode: e.exitCode, signal: e.signal });
     invoke('unregister_external_pty', { ptyId }).catch(() => {
       // Ignore - might already be cleaned up by window close
@@ -751,6 +805,85 @@ async function startDevServerWindows(
  */
 export async function getCustomDevCommand(projectPath: string): Promise<string | null> {
   return invoke<string | null>('get_custom_dev_command', { projectPath });
+}
+
+/**
+ * The command that runs a `generic` project's own `dev` script, verbatim,
+ * through its package manager — or null when package.json declares none.
+ *
+ * A pnpm/Turborepo monorepo root has a package.json but no framework config,
+ * so it detects as `generic`; its `dev` script is typically `turbo run dev`
+ * (issue #1105). Unlike framework projects, the script is run as-is through
+ * `<pm> run dev` rather than parsed: we don't know that a generic script's
+ * binary accepts `--port` (turbo rejects it), so nothing is appended or
+ * rewritten. `PORT` is still set in the environment, and the preview adopts
+ * whatever port the server announces in its output.
+ *
+ * Only a non-empty string `scripts.dev` counts — never a guessed fallback.
+ *
+ * @param packageJsonContent - Raw package.json text
+ * @param pm - The project's package manager
+ * @returns e.g. "pnpm run dev", or null
+ */
+export function packageDevScriptCommand(
+  packageJsonContent: string,
+  pm: PackageManager
+): string | null {
+  if (hasMergeConflictMarkers(packageJsonContent)) return null;
+  let pkg: unknown;
+  try {
+    pkg = JSON.parse(packageJsonContent);
+  } catch {
+    return null;
+  }
+  if (!pkg || typeof pkg !== 'object') return null;
+  const scripts = (pkg as { scripts?: unknown }).scripts;
+  if (!scripts || typeof scripts !== 'object') return null;
+  const dev = (scripts as Record<string, unknown>).dev;
+  if (typeof dev !== 'string' || dev.trim() === '') return null;
+  return `${pm} run dev`;
+}
+
+/**
+ * Read the package.json at `cwd` (the dev-server cwd — the picked workspace
+ * for monorepos) and return the command that runs its `dev` script, or null
+ * when there is no package.json or no `dev` script.
+ *
+ * @param cwd - Absolute path of the directory the dev server spawns in
+ */
+export async function getPackageDevScriptCommand(cwd: string): Promise<string | null> {
+  let content: string;
+  try {
+    content = (await readProjectFile(cwd, 'package.json')).content;
+  } catch {
+    return null;
+  }
+  let packageManager: PackageManager = 'npm';
+  try {
+    packageManager = normalizePackageManager(await detectPackageManager(cwd));
+  } catch (e) {
+    logger.warn('[DevServer] detectPackageManager failed; assuming npm', {
+      cwd,
+      error: formatCommandError(asCommandError(e)),
+    });
+  }
+  return packageDevScriptCommand(content, packageManager);
+}
+
+/**
+ * The dev command a `generic` project runs: the user's configured custom
+ * command when there is one, otherwise its package.json `dev` script.
+ *
+ * @param projectPath - Project root (where `.shipstudio/project.json` lives)
+ * @param cwd - Dev-server cwd (workspace subpath for monorepos)
+ */
+export async function getGenericDevCommand(
+  projectPath: string,
+  cwd: string
+): Promise<{ custom: string | null; packageScript: string | null }> {
+  const custom = await getCustomDevCommand(projectPath).catch(() => null);
+  if (custom && custom.trim() !== '') return { custom, packageScript: null };
+  return { custom: null, packageScript: await getPackageDevScriptCommand(cwd) };
 }
 
 /**

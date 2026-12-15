@@ -6,7 +6,7 @@
  * the two Tauri-backed calls (resolve + write-back) are mocked.
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 
 vi.mock('../lib/edit', async (importActual) => {
@@ -101,16 +101,26 @@ const advance = (ms: number) =>
 async function select(
   className: string,
   source: MessageEventSource,
-  extras: Partial<{ direction: 'ltr' | 'rtl'; writingMode: string; spacingUnit: string }> = {}
+  extras: Partial<{
+    direction: 'ltr' | 'rtl';
+    writingMode: string;
+    spacingUnit: string;
+    domPath: string;
+    contrastSnapshot: unknown;
+    selectionId: string;
+    count: number;
+  }> = {}
 ) {
+  const { selectionId, count = 1, ...signatureExtras } = extras;
   await act(async () => {
     window.dispatchEvent(
       new MessageEvent('message', {
         source,
         data: {
           type: 'ss:select',
-          signature: { className, tagName: 'div', ancestorClasses: [], ...extras },
-          count: 1,
+          selectionId,
+          signature: { className, tagName: 'div', ancestorClasses: [], ...signatureExtras },
+          count,
         },
       })
     );
@@ -131,7 +141,7 @@ beforeEach(() => {
   (listCustomClasses as ReturnType<typeof vi.fn>).mockResolvedValue([]);
   (classifyApplyTokens as ReturnType<typeof vi.fn>).mockResolvedValue([]);
   vi.useFakeTimers({ shouldAdvanceTime: true });
-  (resolveClassnameSource as ReturnType<typeof vi.fn>).mockImplementation(
+  (resolveClassnameSource as Mock<typeof resolveClassnameSource>).mockImplementation(
     (_p: string, sig: { className: string }) =>
       Promise.resolve({
         status: 'resolved',
@@ -151,6 +161,192 @@ afterEach(() => {
 });
 
 describe('useVisualEditor selection', () => {
+  it('keeps a newer contrast snapshot when source resolution finishes later', async () => {
+    const { result, iframeRef } = setup();
+    act(() => result.current.toggleEditMode());
+    const source = iframeRef.current!.contentWindow!;
+    const domPath = '/html[1]/body[1]/p[1]';
+    const selectionId = 'document-a:41';
+    const snapshot = {
+      layers: [
+        {
+          backgroundColor: 'rgba(0, 0, 0, 0)',
+          hasBackgroundImage: false,
+          opacity: 1,
+          mixBlendMode: 'normal',
+          backgroundBlendMode: 'normal',
+          hasFilter: false,
+        },
+        {
+          backgroundColor: 'rgb(0, 0, 0)',
+          hasBackgroundImage: false,
+          opacity: 1,
+          mixBlendMode: 'normal',
+          backgroundBlendMode: 'normal',
+          hasFilter: false,
+        },
+      ],
+      truncated: false,
+      fontSizePx: 16,
+      fontWeight: 400,
+      hasText: true,
+      groupCount: 1,
+    };
+    let finishResolution!: (value: Awaited<ReturnType<typeof resolveClassnameSource>>) => void;
+    vi.mocked(resolveClassnameSource).mockReturnValue(
+      new Promise((resolve) => {
+        finishResolution = resolve;
+      })
+    );
+    const dispatch = async (data: Record<string, unknown>) =>
+      await act(async () => {
+        window.dispatchEvent(new MessageEvent('message', { source, data }));
+        await Promise.resolve();
+      });
+
+    await dispatch({
+      type: 'ss:select',
+      selectionId,
+      signature: { className: 'text-red-500', tagName: 'p', domPath, ancestorClasses: [] },
+    });
+    await dispatch({ type: 'ss:contrastDirty', selectionId, domPath });
+    await dispatch({
+      type: 'ss:contrastSnapshot',
+      requestId: 1,
+      selectionId,
+      domPath,
+      contrastSnapshot: snapshot,
+    });
+
+    expect(result.current.selection?.signature.contrastSnapshot?.layers[1]?.backgroundColor).toBe(
+      'rgb(0, 0, 0)'
+    );
+
+    await act(async () => {
+      finishResolution({ status: 'no_class' });
+      await Promise.resolve();
+    });
+
+    expect(result.current.selection?.resolution).toEqual({ status: 'no_class' });
+    expect(result.current.selection?.signature.contrastSnapshot?.layers[1]?.backgroundColor).toBe(
+      'rgb(0, 0, 0)'
+    );
+  });
+
+  it('keeps contrast refresh protocol responses tied to the current selection and request', async () => {
+    const { result, iframeRef } = setup();
+    act(() => result.current.toggleEditMode());
+    const source = iframeRef.current!.contentWindow!;
+    const domPath = '/html[1]/body[1]/p[1]';
+    const snapshot = (backgroundColor: string) => ({
+      layers: [
+        {
+          backgroundColor: 'rgba(0, 0, 0, 0)',
+          hasBackgroundImage: false,
+          opacity: 1,
+          mixBlendMode: 'normal',
+          backgroundBlendMode: 'normal',
+          hasFilter: false,
+        },
+        {
+          backgroundColor,
+          hasBackgroundImage: false,
+          opacity: 1,
+          mixBlendMode: 'normal',
+          backgroundBlendMode: 'normal',
+          hasFilter: false,
+        },
+      ],
+      truncated: false,
+      fontSizePx: 16,
+      fontWeight: 400,
+      hasText: true,
+      groupCount: 1,
+    });
+
+    await select('text-red-500', source, {
+      domPath,
+      selectionId: 'document-a:41',
+      contrastSnapshot: snapshot('rgb(255, 255, 255)'),
+    });
+
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- inspecting the postMessage mock's calls, not invoking it bound
+    const postMessage = iframeRef.current!.contentWindow!.postMessage as Fn;
+    const requests = () =>
+      (postMessage.mock.calls as Array<[Record<string, unknown>]>).reduce<
+        Array<Record<string, unknown>>
+      >((matches, [message]) => {
+        if (message.type === 'ss:requestContrastSnapshot') matches.push(message);
+        return matches;
+      }, []);
+    const dispatch = async (data: Record<string, unknown>) =>
+      await act(async () => {
+        window.dispatchEvent(new MessageEvent('message', { source, data }));
+        await Promise.resolve();
+      });
+
+    await dispatch({ type: 'ss:contrastDirty', selectionId: 'document-old:40', domPath });
+    await dispatch({
+      type: 'ss:contrastDirty',
+      selectionId: 'document-a:41',
+      domPath: '/html[1]/body[1]/div[1]',
+    });
+    expect(requests()).toHaveLength(0);
+
+    await dispatch({ type: 'ss:contrastDirty', selectionId: 'document-a:41', domPath });
+    await select('text-blue-500', source, {
+      domPath,
+      selectionId: 'document-b:41',
+      contrastSnapshot: snapshot('rgb(0, 255, 0)'),
+    });
+
+    await dispatch({
+      type: 'ss:contrastSnapshot',
+      requestId: 1,
+      selectionId: 'document-a:41',
+      domPath,
+      contrastSnapshot: snapshot('rgb(0, 0, 0)'),
+    });
+    expect(result.current.selection?.signature.contrastSnapshot?.layers[1]?.backgroundColor).toBe(
+      'rgb(0, 255, 0)'
+    );
+
+    await dispatch({ type: 'ss:contrastDirty', selectionId: 'document-a:41', domPath });
+    await dispatch({
+      type: 'ss:contrastDirty',
+      selectionId: 'document-b:41',
+      domPath: '/html[1]/body[1]/div[1]',
+    });
+    await dispatch({ type: 'ss:contrastDirty', selectionId: 'document-b:41', domPath });
+    await dispatch({ type: 'ss:contrastDirty', selectionId: 'document-b:41', domPath });
+    expect(requests().map((message) => message.requestId)).toEqual([1, 2, 3]);
+
+    await dispatch({
+      type: 'ss:contrastSnapshot',
+      requestId: 2,
+      selectionId: 'document-b:41',
+      domPath,
+      contrastSnapshot: snapshot('rgb(0, 0, 0)'),
+    });
+    expect(result.current.selection?.signature.contrastSnapshot?.layers[1]?.backgroundColor).toBe(
+      'rgb(0, 255, 0)'
+    );
+
+    await dispatch({
+      type: 'ss:contrastSnapshot',
+      requestId: 3,
+      selectionId: 'document-b:41',
+      domPath,
+      contrastSnapshot: snapshot('rgb(0, 0, 0)'),
+      computedColor: 'rgb(255, 0, 0)',
+      computedBackgroundColor: 'rgb(0, 0, 0)',
+    });
+    expect(result.current.selection?.signature.contrastSnapshot?.layers[1]?.backgroundColor).toBe(
+      'rgb(0, 0, 0)'
+    );
+    expect(result.current.selection?.signature.computedBackgroundColor).toBe('rgb(0, 0, 0)');
+  });
+
   it('lets the selection go when the frame reports it was dropped', async () => {
     // Clicking the canvas background deselects. Edit mode stays ON — that is
     // the whole point of it — so the panel has to stop describing an element
@@ -352,19 +548,20 @@ describe('useVisualEditor addFirstClass (class-less elements)', () => {
   it('inserts the first class, then re-resolves so the panel gains full controls', async () => {
     // Mirror the backend: an empty className resolves to `no_class`; once a class
     // exists, it resolves normally.
-    (resolveClassnameSource as Fn).mockImplementation((_p: string, sig: { className: string }) =>
-      Promise.resolve(
-        sig.className.trim() === ''
-          ? { status: 'no_class' }
-          : {
-              status: 'resolved',
-              file: 'app/page.tsx',
-              line: 1,
-              column: 1,
-              class_name: sig.className,
-              confidence: 'unique',
-            }
-      )
+    (resolveClassnameSource as Mock<typeof resolveClassnameSource>).mockImplementation(
+      (_p: string, sig: { className: string }) =>
+        Promise.resolve(
+          sig.className.trim() === ''
+            ? { status: 'no_class' }
+            : {
+                status: 'resolved',
+                file: 'app/page.tsx',
+                line: 1,
+                column: 1,
+                class_name: sig.className,
+                confidence: 'unique',
+              }
+        )
     );
     (insertClassAttr as Fn).mockResolvedValue({ file: 'app/page.tsx', line: 1, column: 6 });
     const { result, iframeRef } = setup();
@@ -842,6 +1039,22 @@ describe('useVisualEditor class gestures (apply / unapply / extract / delete)', 
     ];
     expect(call[4]).toBe('animate-fade hero');
     expect(result.current.editTarget).toMatchObject({ kind: 'class', name: 'hero' });
+  });
+
+  it('createClassFromStyles with no movable utilities is an info refusal, not a reported error', async () => {
+    // Issue #1071: every token is a plain custom class.
+    (classifyApplyTokens as Fn).mockResolvedValue(['animate-fade']);
+    const { result, onToast } = await withSelection([], 'animate-fade');
+
+    await act(async () => {
+      await result.current.createClassFromStyles('hero');
+    });
+
+    expect(onToast).toHaveBeenCalledWith(
+      'This element has no Tailwind utilities to extract into a class.',
+      'info'
+    );
+    expect(createCustomClass).not.toHaveBeenCalled();
   });
 
   it('applyClass honors a single-occurrence multiTarget for a multi-location element', async () => {

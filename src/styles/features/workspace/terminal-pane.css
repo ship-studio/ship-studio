@@ -1,0 +1,104 @@
+/* The agent terminal pane. It used to be the left half of a two-pane split;
+   it is a column of the workspace rail now, so the split-pane rules that
+   sized it are gone — see features/workspace/dock.css. */
+
+.terminal-pane {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--surface-app);
+  display: flex;
+  flex-direction: column;
+  /* Container query context for the screenshot footer below — lets
+     it swap long labels ("Full Screenshot") for short ones ("Full")
+     purely in CSS when the terminal pane is narrow. */
+  container-type: inline-size;
+  container-name: terminal-pane;
+}
+
+.dockable-panel__surface--floating.dockable-panel__surface--agent .terminal-pane {
+  border-radius: inherit;
+}
+
+/* One floating control row over the bottom of both the split Agents pane and
+   full-width Terminal view. The transparent, borderless panel lets the controls
+   sit directly over the terminal surface. */
+.terminal-pane-footer {
+  position: absolute;
+  right: var(--spacing-sm);
+  bottom: var(--spacing-sm);
+  left: var(--spacing-sm);
+  z-index: var(--z-dropdown);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-md);
+  pointer-events: none;
+}
+
+.terminal-pane-footer-left,
+.terminal-pane-footer-center,
+.terminal-pane-footer-right {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-xs);
+  pointer-events: auto;
+}
+
+.terminal-pane-footer-center {
+  flex-shrink: 1;
+  min-width: 0;
+}
+
+.terminal-pane-footer-right {
+  flex-shrink: 0;
+}
+
+/* Focus mode gives the agent the whole workspace, so keep every terminal
+   control in one predictable left-aligned action group. */
+.terminal-pane-footer--focus {
+  justify-content: flex-start;
+}
+
+/* Preserve the actions as the pane narrows: screenshot labels yield first,
+   followed by their shortcut hints, leaving the recognizable icons. */
+@container terminal-pane (max-width: 580px) {
+  .terminal-pane-footer .capture-label-full {
+    display: none;
+  }
+}
+
+@container terminal-pane (max-width: 460px) {
+  .terminal-pane-footer .capture-shortcut {
+    display: none;
+  }
+}
+
+/* Floating Agent panels can be narrower than the app window that contains
+   them. Drop the settings label before the footer controls run out of room;
+   the trigger's title still provides its accessible name and tooltip. */
+@container terminal-pane (max-width: 320px) {
+  .terminal-pane-footer .toolbar-btn-label {
+    display: none;
+  }
+}
+
+.terminal-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 10px;
+  min-height: 48px;
+  background: var(--surface-panel);
+  border-bottom: 1px solid var(--border-default);
+  flex-shrink: 0;
+}
+
+.terminal-title {
+  font-size: var(--font-size-body-md);
+  color: var(--text-muted);
+  font-weight: 500;
+}

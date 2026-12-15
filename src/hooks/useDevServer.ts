@@ -1,7 +1,6 @@
 /**
  * Hook for dev server lifecycle management — owns one dev-server handle per
- * project path so hot (pinned) projects keep their servers running across
- * project switches.
+ * project path so a retained project can reuse its server after a switch.
  *
  * `startServerForProject` phases: resolve workspace cwd (monorepo subpath) →
  * detect project type → dependency gate (`node_modules` missing sets
@@ -38,7 +37,8 @@ import { useState, useRef, useCallback, useMemo } from 'react';
 import {
   startDevServer,
   DevServerHandle,
-  getCustomDevCommand,
+  getGenericDevCommand,
+  getPackageDevScriptCommand,
   setCustomDevCommand as setCustomDevCommandApi,
   getWorkspaceSubpath,
   resolveWorkspacePath,
@@ -56,10 +56,15 @@ async function resolveDevServerCwd(projectPath: string): Promise<string> {
     const subpath = await getWorkspaceSubpath(projectPath);
     return resolveWorkspacePath(projectPath, subpath);
   } catch (err) {
-    logger.error('[DevServer] getWorkspaceSubpath failed; using repo root as cwd', {
-      projectPath,
-      error: formatCommandError(asCommandError(err)),
-    });
+    // A project folder that vanished while its session stayed open is a
+    // by-design Expected state (canonicalize_tagged), not a bug — warn
+    // instead of auto-filing a report (issue #1075).
+    const context = { projectPath, error: formatCommandError(asCommandError(err)) };
+    if (isProjectFolderGoneError(err)) {
+      logger.warn('[DevServer] getWorkspaceSubpath failed; using repo root as cwd', context);
+    } else {
+      logger.error('[DevServer] getWorkspaceSubpath failed; using repo root as cwd', context);
+    }
     return projectPath;
   }
 }
@@ -84,7 +89,7 @@ import { getWindowLabel } from '../lib/window';
 import type { HealthTabPanelRef } from '../components/code/HealthTabPanel';
 import { stripAnsi } from '../lib/ansi';
 import { extractAnnouncedPort } from '../lib/ports';
-import { asCommandError, formatCommandError } from '../lib/errors';
+import { asCommandError, formatCommandError, isProjectFolderGoneError } from '../lib/errors';
 import { useOptionalToast } from '../contexts/ToastContext';
 
 /**
@@ -110,9 +115,27 @@ export interface DevServerUnexpectedExit {
   at: number;
 }
 
+export type ProjectDevServerStatus = 'starting' | 'ready' | 'stopped' | 'not-running';
+
+/** Read-only lifecycle information for project rows and warm-preview reuse. */
+export interface ProjectDevServerSnapshot {
+  status: ProjectDevServerStatus;
+  /** Host and port only, and only when this project's port is known. */
+  address: string | null;
+  /** Unique for each successful server start; null when no process is live. */
+  instanceId: number | null;
+}
+
 /** All the per-project server state we track in the map. */
 interface ProjectServerState {
   handle: DevServerHandle | null;
+  serverInstanceId: number | null;
+  /** Invalidates in-flight detection/spawn work when Stop is clicked. */
+  startGeneration: number;
+  starting: boolean;
+  inFlightStart: Promise<unknown> | null;
+  /** Static server is live only after its bind command resolves. */
+  staticStarted: boolean;
   port: number;
   /** False until `port` holds a value that affirmatively belongs to THIS
    *  project — a reservation, a static-server bind, or a port the server
@@ -127,6 +150,11 @@ interface ProjectServerState {
    *  still in flight without treating an unpreviewable project as a web app. */
   projectTypeResolved: boolean;
   customCommand: string | null;
+  /** `generic` projects only: the command that runs the dev-server cwd's own
+   *  package.json `dev` script (e.g. "pnpm run dev" at a Turborepo root,
+   *  issue #1105). Used when no custom command is configured; null when the
+   *  package.json declares no `dev` script. */
+  packageDevCommand: string | null;
   outputBuffer: string;
   healthBuffer: string;
   outputVersion: number;
@@ -188,11 +216,17 @@ function safePtyResize(handle: DevServerHandle | null, cols: number, rows: numbe
 function makeState(): ProjectServerState {
   return {
     handle: null,
+    serverInstanceId: null,
+    startGeneration: 0,
+    starting: false,
+    inFlightStart: null,
+    staticStarted: false,
     port: DEFAULT_PORT,
     portKnown: false,
     type: 'unknown',
     projectTypeResolved: false,
     customCommand: null,
+    packageDevCommand: null,
     outputBuffer: '',
     healthBuffer: '',
     outputVersion: 0,
@@ -269,12 +303,21 @@ export function useDevServer(currentProjectPath: string | null) {
   // app it always resolves to the app-root provider.
   const { showToast } = useOptionalToast();
   const statesRef = useRef<Map<string, ProjectServerState>>(new Map());
+  const stopPromisesRef = useRef<Map<string, Promise<void>>>(new Map());
   // Last-known capability info per project path. `stopServer` drops a
   // project's live state entirely (by design), but the Preview tab must stay
   // visible while nothing is running — so we keep the detected type and any
   // custom dev command here and fall back to them in the scalar views below.
   const lastKnownRef = useRef<
-    Map<string, { type: ProjectType; projectTypeResolved: boolean; customCommand: string | null }>
+    Map<
+      string,
+      {
+        type: ProjectType;
+        projectTypeResolved: boolean;
+        customCommand: string | null;
+        packageDevCommand: string | null;
+      }
+    >
   >(new Map());
   // Sync the ref synchronously during render so handlers that fire between
   // a `setCurrentProject(...)` state update and the next committed render
@@ -288,6 +331,13 @@ export function useDevServer(currentProjectPath: string | null) {
   // to re-read. Output from non-current projects accumulates silently.
   const [renderKey, setRenderKey] = useState(0);
   const bump = useCallback(() => setRenderKey((v) => v + 1), []);
+  const [serverLifecycleVersion, setServerLifecycleVersion] = useState(0);
+  const bumpServerLifecycle = useCallback(() => setServerLifecycleVersion((v) => v + 1), []);
+  const nextServerInstanceIdRef = useRef(0);
+  const markServerStarted = useCallback((s: ProjectServerState) => {
+    nextServerInstanceIdRef.current += 1;
+    s.serverInstanceId = nextServerInstanceIdRef.current;
+  }, []);
 
   const healthPanelRef = useRef<HealthTabPanelRef>(null);
 
@@ -325,6 +375,14 @@ export function useDevServer(currentProjectPath: string | null) {
   const projectTypeResolved =
     activeState?.projectTypeResolved ?? lastKnown?.projectTypeResolved ?? false;
   const customDevCommand = activeState?.customCommand ?? lastKnown?.customCommand ?? null;
+  // What a `generic` project actually runs: the configured custom command, or
+  // else its own package.json `dev` script (issue #1105). Gates the Preview.
+  const genericDevCommand =
+    customDevCommand ?? activeState?.packageDevCommand ?? lastKnown?.packageDevCommand ?? null;
+  const devCommands = useMemo(
+    () => ({ custom: customDevCommand, generic: genericDevCommand }),
+    [customDevCommand, genericDevCommand]
+  );
   const needsInstall = activeState?.needsInstall ?? null;
   const devServerOutputVersion = activeState?.outputVersion ?? 0;
   const healthOutputVersion = activeState?.healthVersion ?? 0;
@@ -474,6 +532,7 @@ export function useDevServer(currentProjectPath: string | null) {
             exitCode: exitCode ?? null,
           });
           current.handle = null;
+          current.serverInstanceId = null;
           // Only exits Ship Studio did NOT initiate reach this point:
           // stopServer deletes the map entry and restart paths null the
           // handle before their kill lands, so `current.handle !== handle`
@@ -481,12 +540,13 @@ export function useDevServer(currentProjectPath: string | null) {
           // a real process restart instead of a poll-only Retry.
           current.unexpectedExit = { exitCode: exitCode ?? null, at: Date.now() };
           bump();
+          bumpServerLifecycle();
         });
       } catch (e) {
         logger.warn('[useDevServer] failed to attach exit watcher', { error: String(e) });
       }
     },
-    [bump]
+    [bump, bumpServerLifecycle]
   );
 
   const createOutputHandler = useCallback(
@@ -588,7 +648,15 @@ export function useDevServer(currentProjectPath: string | null) {
 
   const startServerForProject = useCallback(
     async (projectPath: string, projectName: string, port: number, windowLabel: string) => {
+      await stopPromisesRef.current.get(projectPath);
       const s = getOrCreateState(projectPath);
+      if (s.starting || s.handle) return s.type;
+      const generation = ++s.startGeneration;
+      const isCurrentStart = () =>
+        statesRef.current.get(projectPath) === s && s.startGeneration === generation;
+      s.starting = true;
+      s.serverInstanceId = null;
+      bumpServerLifecycle();
       // Re-enable output handling for the (possibly new) server on this path.
       s.suppressed = false;
       s.port = port;
@@ -601,6 +669,7 @@ export function useDevServer(currentProjectPath: string | null) {
       // For monorepo projects, dev server / project-type detection should run
       // against the picked workspace subdir. Git/PR ops still use the repo root.
       const cwd = await resolveDevServerCwd(projectPath);
+      if (!isCurrentStart()) return s.type;
       if (cwd !== projectPath) {
         logger.info('[OpenProject] Using workspace subpath as dev server cwd', {
           projectPath,
@@ -617,6 +686,7 @@ export function useDevServer(currentProjectPath: string | null) {
       } catch {
         logger.warn('[OpenProject] Failed to detect project type, defaulting to unknown');
       }
+      if (!isCurrentStart()) return s.type;
 
       // A plain static site that carries a root `package.json` only for build
       // tooling (PostCSS, autoprefixer, a CSS minifier) is detected as `generic`
@@ -633,6 +703,7 @@ export function useDevServer(currentProjectPath: string | null) {
       } catch {
         /* default: respect detection */
       }
+      if (!isCurrentStart()) return s.type;
       if (forceStatic && (detectedType === 'generic' || detectedType === 'unknown')) {
         logger.info('[OpenProject] force_static_serve set; serving as static HTML', {
           projectPath,
@@ -668,6 +739,7 @@ export function useDevServer(currentProjectPath: string | null) {
           detectedType === 'shopifytheme' || forceStatic
             ? { installed: true, hasPackageJson: false, workspaceHasPackageJson: false }
             : await checkDependenciesInstalled(projectPath);
+        if (!isCurrentStart()) return s.type;
         if (detectedType !== 'shopifytheme' && !forceStatic) {
           hasPackageJson = depStatus.hasPackageJson;
           // Older backends predate the field; keep null (= unknown) then.
@@ -681,6 +753,7 @@ export function useDevServer(currentProjectPath: string | null) {
             );
             return 'npm';
           });
+          if (!isCurrentStart()) return s.type;
           s.needsInstall = { packageManager };
           bump();
           logger.info('[OpenProject] Dependencies missing; deferring dev server', {
@@ -688,6 +761,11 @@ export function useDevServer(currentProjectPath: string | null) {
             packageManager,
             projectType: detectedType,
           });
+          s.starting = false;
+          s.inFlightStart = null;
+          // The sidebar row is memoized on the lifecycle version; without
+          // this bump it keeps showing "starting" next to the install CTA.
+          bumpServerLifecycle();
           return detectedType;
         }
       } catch (err) {
@@ -700,13 +778,15 @@ export function useDevServer(currentProjectPath: string | null) {
       logger.info(`[OpenProject] Detected project type: ${detectedType}`);
 
       if (detectedType === 'generic') {
-        let cmd: string | null = null;
-        try {
-          cmd = await getCustomDevCommand(projectPath);
-        } catch {
-          /* no custom command configured */
-        }
-        s.customCommand = cmd;
+        // A configured custom command wins; otherwise run the package.json's
+        // own `dev` script (a pnpm/Turborepo root's `turbo run dev`, issue
+        // #1105). A generic project with neither (script collections, Rust
+        // CLIs, …) still starts nothing and keeps the Preview hidden.
+        const { custom, packageScript } = await getGenericDevCommand(projectPath, cwd);
+        if (!isCurrentStart()) return s.type;
+        s.customCommand = custom;
+        s.packageDevCommand = packageScript;
+        const cmd = custom ?? packageScript;
         bump();
 
         if (cmd) {
@@ -722,26 +802,56 @@ export function useDevServer(currentProjectPath: string | null) {
               project_name: projectName,
               $screen_name: 'Workspace',
             });
-            s.handle = await startDevServer(
+            const startPromise = startDevServer(
               cwd,
               port,
               windowLabel,
               createOutputHandler(projectPath),
               cmd
             );
-            wireExitWatcher(projectPath, s);
-            logger.info('[OpenProject] Generic project dev server started with custom command', {
+            const startTask = startPromise.then(async (handle) => {
+              if (!isCurrentStart()) {
+                await handle.stop().catch(() => undefined);
+                return null;
+              }
+              s.handle = handle;
+              markServerStarted(s);
+              wireExitWatcher(projectPath, s);
+              return handle;
+            });
+            s.inFlightStart = startTask;
+            const handle = await startTask;
+            if (!handle) return s.type;
+            s.inFlightStart = null;
+            bumpServerLifecycle();
+            logger.info('[OpenProject] Generic project dev server started', {
               command: cmd,
+              source: custom ? 'custom' : 'package.json dev script',
             });
           } catch (error) {
             logger.error('Failed to start custom dev server for generic project', { error });
           }
         } else {
-          logger.info('[OpenProject] Generic project detected, no custom dev command configured');
+          logger.info(
+            '[OpenProject] Generic project detected, no custom dev command or dev script'
+          );
         }
       } else if (detectedType === 'statichtml') {
         try {
-          const staticPort = await startStaticServer(windowLabel, cwd);
+          const startPromise = startStaticServer(windowLabel, projectPath, cwd);
+          const startTask = startPromise.then(async (staticPort) => {
+            if (!isCurrentStart()) {
+              await stopStaticServer(windowLabel, projectPath).catch(() => undefined);
+              return null;
+            }
+            return staticPort;
+          });
+          s.inFlightStart = startTask;
+          const staticPort = await startTask;
+          if (staticPort === null) return s.type;
+          s.inFlightStart = null;
+          s.staticStarted = true;
+          markServerStarted(s);
           s.port = staticPort;
           s.portKnown = true;
           bump();
@@ -751,6 +861,7 @@ export function useDevServer(currentProjectPath: string | null) {
             project_name: projectName,
             $screen_name: 'Workspace',
           });
+          bumpServerLifecycle();
           logger.info(`[OpenProject] Static server started on port ${staticPort}`);
         } catch (error) {
           logger.error('Failed to start static server', { error });
@@ -775,6 +886,7 @@ export function useDevServer(currentProjectPath: string | null) {
         } catch {
           /* not connected yet */
         }
+        if (!isCurrentStart()) return s.type;
         if (store) {
           try {
             s.outputBuffer = '';
@@ -795,14 +907,29 @@ export function useDevServer(currentProjectPath: string | null) {
             // Reap prompt-stuck leftovers first: they hold a dev session that
             // would make this run stall on a "proceed?" confirm.
             await killStaleThemeDev(store).catch(() => undefined);
-            s.handle = await startDevServer(
+            if (!isCurrentStart()) return s.type;
+            const startPromise = startDevServer(
               cwd,
               port,
               windowLabel,
               createOutputHandler(projectPath),
               shopifyThemeDevCommand(store, port)
             );
-            wireExitWatcher(projectPath, s);
+            const startTask = startPromise.then(async (handle) => {
+              if (!isCurrentStart()) {
+                await handle.stop().catch(() => undefined);
+                return null;
+              }
+              s.handle = handle;
+              markServerStarted(s);
+              wireExitWatcher(projectPath, s);
+              return handle;
+            });
+            s.inFlightStart = startTask;
+            const handle = await startTask;
+            if (!handle) return s.type;
+            s.inFlightStart = null;
+            bumpServerLifecycle();
             logger.info('[OpenProject] Shopify theme dev server started', { store, port });
           } catch (error) {
             logger.error('Failed to start Shopify theme dev server', { error });
@@ -856,8 +983,27 @@ export function useDevServer(currentProjectPath: string | null) {
             project_name: projectName,
             $screen_name: 'Workspace',
           });
-          s.handle = await startDevServer(cwd, port, windowLabel, createOutputHandler(projectPath));
-          wireExitWatcher(projectPath, s);
+          const startPromise = startDevServer(
+            cwd,
+            port,
+            windowLabel,
+            createOutputHandler(projectPath)
+          );
+          const startTask = startPromise.then(async (handle) => {
+            if (!isCurrentStart()) {
+              await handle.stop().catch(() => undefined);
+              return null;
+            }
+            s.handle = handle;
+            markServerStarted(s);
+            wireExitWatcher(projectPath, s);
+            return handle;
+          });
+          s.inFlightStart = startTask;
+          const handle = await startTask;
+          if (!handle) return s.type;
+          s.inFlightStart = null;
+          bumpServerLifecycle();
         } catch (error) {
           logger.error('Failed to start dev server', { error });
         }
@@ -870,19 +1016,44 @@ export function useDevServer(currentProjectPath: string | null) {
         });
       }
 
+      if (isCurrentStart()) {
+        s.starting = false;
+        s.inFlightStart = null;
+        bumpServerLifecycle();
+      }
       return detectedType;
     },
-    [bump, createOutputHandler, getOrCreateState, wireExitWatcher]
+    [
+      bump,
+      bumpServerLifecycle,
+      createOutputHandler,
+      getOrCreateState,
+      markServerStarted,
+      wireExitWatcher,
+    ]
   );
 
   // Stop the dev/static server for a specific project (or the current project
   // if no path given). Safe to call when nothing is running.
   const stopServer = useCallback(
-    async (projectPath?: string) => {
+    (projectPath?: string): Promise<void> => {
       const targetPath = projectPath ?? currentPathRef.current;
-      if (!targetPath) return;
+      if (!targetPath) return Promise.resolve();
+      const existingStop = stopPromisesRef.current.get(targetPath);
+      if (existingStop) return existingStop;
       const s = statesRef.current.get(targetPath);
-      if (!s) return;
+      if (!s) return Promise.resolve();
+
+      // Invalidate pending detection/spawn work synchronously. A restart for
+      // this path waits on the stop promise below, so it cannot race teardown.
+      s.startGeneration += 1;
+      s.starting = false;
+      const inFlightStart = s.inFlightStart;
+      s.inFlightStart = null;
+      const handleToStop = s.handle;
+      s.handle = null;
+      s.serverInstanceId = null;
+      s.staticStarted = false;
 
       // Suppress output BEFORE stopping — prevents leaked PTY onData listeners
       // from appending to a buffer that consumers think is "cleared."
@@ -899,37 +1070,63 @@ export function useDevServer(currentProjectPath: string | null) {
       }
       s.healthPending = false;
 
-      if (s.handle) {
-        try {
-          await s.handle.stop();
-        } catch (e) {
-          logger.warn('[stopServer] handle.stop threw', { error: String(e), path: targetPath });
+      const stopPromise = (async () => {
+        // The pending start observes the invalidated generation and stops a
+        // process it created. Wait for that cleanup before releasing this path.
+        await Promise.resolve(inFlightStart).catch(() => undefined);
+        if (handleToStop) {
+          try {
+            await handleToStop.stop();
+          } catch (e) {
+            logger.warn('[stopServer] handle.stop threw', { error: String(e), path: targetPath });
+          }
         }
-        s.handle = null;
-      }
 
-      // Static server runs per-window, not per-project. If the stopped path
-      // had a running static server, stopping it is correct. If it didn't,
-      // this is a no-op and safely swallowed.
-      try {
-        await stopStaticServer(getWindowLabel());
-      } catch {
-        /* not started / already stopped */
-      }
+        try {
+          await stopStaticServer(getWindowLabel(), targetPath);
+        } catch {
+          /* not started / already stopped */
+        }
+        try {
+          await invoke('stop_preview_proxy', {
+            windowLabel: getWindowLabel(),
+            projectPath: targetPath,
+          });
+        } catch {
+          /* no preview proxy for this project */
+        }
 
-      // Keep the last-known type/custom command for the Preview tab (see
-      // lastKnownRef), then drop the live entry so the map doesn't leak for
-      // closed projects. (Pinned-project guards in useProjectLifecycle make
-      // sure we don't call stopServer for hot projects we intend to keep.)
-      lastKnownRef.current.set(targetPath, {
-        type: s.type,
-        projectTypeResolved: s.projectTypeResolved,
-        customCommand: s.customCommand,
+        lastKnownRef.current.set(targetPath, {
+          type: s.type,
+          projectTypeResolved: s.projectTypeResolved,
+          customCommand: s.customCommand,
+          packageDevCommand: s.packageDevCommand,
+        });
+        if (statesRef.current.get(targetPath) === s) statesRef.current.delete(targetPath);
+        bumpServerLifecycle();
+        bump();
+      })();
+      stopPromisesRef.current.set(targetPath, stopPromise);
+      void stopPromise.finally(() => {
+        if (stopPromisesRef.current.get(targetPath) === stopPromise) {
+          stopPromisesRef.current.delete(targetPath);
+        }
       });
-      statesRef.current.delete(targetPath);
-      bump();
+      return stopPromise;
     },
-    [bump]
+    [bump, bumpServerLifecycle]
+  );
+
+  // Stop every running dev/static server except the one currently visible in
+  // Preview. Used when background persistence is disabled.
+  const stopAllServersExcept = useCallback(
+    async (projectPathToKeep: string | null) => {
+      const paths = Array.from(statesRef.current.keys()).filter(
+        (path) => path !== projectPathToKeep
+      );
+      await Promise.allSettled(paths.map((path) => stopServer(path)));
+    },
+    [stopServer]
   );
 
   // Stop every running dev/static server. Used by beforeunload so no PTYs
@@ -944,8 +1141,36 @@ export function useDevServer(currentProjectPath: string | null) {
   // pipeline on re-entering a pinned project whose server is still alive.
   const isServerRunning = useCallback((projectPath: string): boolean => {
     const s = statesRef.current.get(projectPath);
-    return !!s && s.handle !== null;
+    // Static servers are backend-owned rather than PTY-backed. Their project
+    // state and known port are the frontend's live handle until explicit stop.
+    return !!s && (s.handle !== null || (s.type === 'statichtml' && s.staticStarted));
   }, []);
+
+  const getProjectDevServerSnapshot = useCallback(
+    (projectPath: string): ProjectDevServerSnapshot => {
+      const s = statesRef.current.get(projectPath);
+      if (!s) return { status: 'not-running', address: null, instanceId: null };
+
+      const isRunning = s.handle !== null || (s.type === 'statichtml' && s.staticStarted);
+      return {
+        status: s.starting
+          ? 'starting'
+          : isRunning
+            ? 'ready'
+            : s.unexpectedExit
+              ? 'stopped'
+              : 'not-running',
+        address: s.portKnown ? `localhost:${s.port}` : null,
+        instanceId: isRunning ? s.serverInstanceId : null,
+      };
+    },
+    []
+  );
+
+  const isServerStarting = useCallback(
+    (projectPath: string): boolean => statesRef.current.get(projectPath)?.starting ?? false,
+    []
+  );
 
   // Read-only accessor for the tracked project type of any project, current
   // or not. Returns 'unknown' when the project has no state.
@@ -959,21 +1184,39 @@ export function useDevServer(currentProjectPath: string | null) {
   const handleRestartDevServer = useCallback(
     async (projectPath: string, portOverride?: number) => {
       setIsRestartingDevServer(true);
+      await stopPromisesRef.current.get(projectPath);
       const s = getOrCreateState(projectPath);
+      if (s.starting) {
+        setIsRestartingDevServer(false);
+        return;
+      }
+      const generation = ++s.startGeneration;
+      const isCurrentRestart = () =>
+        statesRef.current.get(projectPath) === s && s.startGeneration === generation;
+      s.starting = true;
+      s.serverInstanceId = null;
+      bumpServerLifecycle();
       const effectivePort = portOverride ?? s.port ?? DEFAULT_PORT;
 
       const cwd = await resolveDevServerCwd(projectPath);
+      if (!isCurrentRestart()) {
+        setIsRestartingDevServer(false);
+        return;
+      }
 
       const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
       const stopAndRestart = async (customCmd?: string) => {
         if (s.handle) {
+          const handle = s.handle;
+          s.handle = null;
+          s.serverInstanceId = null;
           try {
-            await withTimeoutFallback(s.handle.stop(), 5000, undefined);
+            await withTimeoutFallback(handle.stop(), 5000, undefined);
           } catch (e) {
             logger.warn('Error stopping dev server, continuing with restart', { error: e });
           }
-          s.handle = null;
+          if (!isCurrentRestart()) return;
         }
         s.unexpectedExit = null;
         s.outputBuffer = '';
@@ -982,18 +1225,46 @@ export function useDevServer(currentProjectPath: string | null) {
         s.healthVersion = 0;
         bump();
         await delay(500);
-        s.handle = await withTimeoutFallback(
-          startDevServer(
-            cwd,
-            effectivePort,
-            getWindowLabel(),
-            createOutputHandler(projectPath),
-            customCmd
-          ),
+        if (!isCurrentRestart()) return;
+        const spawn = startDevServer(
+          cwd,
+          effectivePort,
+          getWindowLabel(),
+          createOutputHandler(projectPath),
+          customCmd
+        );
+        const startPromise = withTimeoutFallback(
+          spawn,
           RESTART_SPAWN_TIMEOUT_MS,
           null as unknown as DevServerHandle
         );
-        if (!s.handle) {
+        const startTask = Promise.resolve(startPromise).then(async (handle) => {
+          if (!handle) {
+            // Timed out — but the spawn is still going. If it finishes after
+            // all, nothing holds its handle: the server would run on, holding
+            // the port, under a preview that says it's stopped and a Stop
+            // button that can't reach it (issue #906). Stop it when it lands.
+            void Promise.resolve(spawn)
+              .then((late) => late?.stop())
+              .catch(() => undefined);
+            return null;
+          }
+          if (!isCurrentRestart()) {
+            await handle.stop().catch(() => undefined);
+            return null;
+          }
+          s.handle = handle;
+          markServerStarted(s);
+          s.port = effectivePort;
+          s.portKnown = true;
+          wireExitWatcher(projectPath, s);
+          return handle;
+        });
+        s.inFlightStart = startTask;
+        const handle = await startTask;
+        if (!isCurrentRestart()) return;
+        s.inFlightStart = null;
+        if (!handle) {
           // Say so. The only trace this left was a context-free log line, so
           // the restart button finished, the preview stayed dark, and nothing
           // told the user why (issue #906).
@@ -1009,16 +1280,15 @@ export function useDevServer(currentProjectPath: string | null) {
             'error'
           );
         } else {
-          s.port = effectivePort;
-          s.portKnown = true;
-          wireExitWatcher(projectPath, s);
+          bumpServerLifecycle();
         }
       };
 
       try {
         if (s.type === 'generic') {
-          if (!s.customCommand) return;
-          await stopAndRestart(s.customCommand);
+          const genericCmd = s.customCommand ?? s.packageDevCommand;
+          if (!genericCmd) return;
+          await stopAndRestart(genericCmd);
         } else if (s.type === 'shopifytheme') {
           // Themes restart through `shopify theme dev`, never the package.json
           // fallback (`npm run dev` is meaningless in a theme repo). No store
@@ -1029,6 +1299,7 @@ export function useDevServer(currentProjectPath: string | null) {
           } catch {
             /* not connected yet */
           }
+          if (!isCurrentRestart()) return;
           if (!store) {
             logger.warn('[DevServer] Restart skipped: Shopify theme has no connected store');
             return;
@@ -1042,25 +1313,44 @@ export function useDevServer(currentProjectPath: string | null) {
           } catch {
             /* Ignore if nothing to kill */
           }
+          if (!isCurrentRestart()) return;
           // Reap prompt-stuck leftovers (they never bind the port, so
           // kill_port can't see them, and their stale dev session makes the
           // new run stall on a "proceed?" confirm).
           await killStaleThemeDev(store).catch(() => undefined);
+          if (!isCurrentRestart()) return;
           s.shopifyLoginDetector = null;
           s.shopifyLoginNudgePending = false;
           await stopAndRestart(shopifyThemeDevCommand(store, effectivePort));
         } else if (s.type === 'statichtml') {
           const windowLabel = getWindowLabel();
           try {
-            await stopStaticServer(windowLabel);
+            await stopStaticServer(windowLabel, projectPath);
           } catch {
             /* Ignore */
           }
+          s.staticStarted = false;
+          if (!isCurrentRestart()) return;
           await delay(300);
-          const newPort = await startStaticServer(windowLabel, cwd);
+          if (!isCurrentRestart()) return;
+          const startPromise = startStaticServer(windowLabel, projectPath, cwd);
+          const startTask = startPromise.then(async (newPort) => {
+            if (!isCurrentRestart()) {
+              await stopStaticServer(windowLabel, projectPath).catch(() => undefined);
+              return null;
+            }
+            return newPort;
+          });
+          s.inFlightStart = startTask;
+          const newPort = await startTask;
+          if (newPort === null || !isCurrentRestart()) return;
+          s.inFlightStart = null;
+          s.staticStarted = true;
+          markServerStarted(s);
           s.port = newPort;
           s.portKnown = true;
           bump();
+          bumpServerLifecycle();
         } else {
           try {
             await withTimeoutFallback(
@@ -1071,6 +1361,7 @@ export function useDevServer(currentProjectPath: string | null) {
           } catch {
             /* Ignore if nothing to kill */
           }
+          if (!isCurrentRestart()) return;
           try {
             await withTimeoutFallback(
               invoke('clear_project_cache', { projectPath }),
@@ -1080,6 +1371,7 @@ export function useDevServer(currentProjectPath: string | null) {
           } catch {
             /* Non-critical */
           }
+          if (!isCurrentRestart()) return;
           await stopAndRestart();
         }
         void trackEvent('dev_server_restarted', {
@@ -1091,10 +1383,23 @@ export function useDevServer(currentProjectPath: string | null) {
           error: formatCommandError(asCommandError(error)),
         });
       } finally {
+        if (isCurrentRestart()) {
+          s.starting = false;
+          s.inFlightStart = null;
+          bumpServerLifecycle();
+        }
         setIsRestartingDevServer(false);
       }
     },
-    [bump, createOutputHandler, getOrCreateState, wireExitWatcher, showToast]
+    [
+      bump,
+      bumpServerLifecycle,
+      createOutputHandler,
+      getOrCreateState,
+      markServerStarted,
+      wireExitWatcher,
+      showToast,
+    ]
   );
 
   /** Type into the current project's dev-server PTY — lets the user answer
@@ -1118,12 +1423,21 @@ export function useDevServer(currentProjectPath: string | null) {
 
   const saveCustomDevCommand = useCallback(
     async (projectPath: string, command: string | null) => {
+      await stopPromisesRef.current.get(projectPath);
       const s = getOrCreateState(projectPath);
+      if (s.starting) return;
+      const generation = ++s.startGeneration;
+      const isCurrentSave = () =>
+        statesRef.current.get(projectPath) === s && s.startGeneration === generation;
+      s.starting = true;
+      s.serverInstanceId = null;
+      bumpServerLifecycle();
       try {
         await setCustomDevCommandApi(projectPath, command);
       } catch (e) {
         logger.error('Failed to save custom dev command', { error: e });
       }
+      if (!isCurrentSave()) return;
       s.customCommand = command;
       bump();
       void trackEvent('custom_dev_command_saved', {
@@ -1131,16 +1445,30 @@ export function useDevServer(currentProjectPath: string | null) {
         $screen_name: 'Workspace',
       });
 
-      if (s.handle) {
+      const handleToStop = s.handle;
+      s.handle = null;
+      s.serverInstanceId = null;
+      if (handleToStop) {
         try {
-          await s.handle.stop();
+          await handleToStop.stop();
         } catch {
           /* Ignore */
         }
-        s.handle = null;
       }
+      if (!isCurrentSave()) return;
 
-      if (command) {
+      const cwd = await resolveDevServerCwd(projectPath);
+      if (!isCurrentSave()) return;
+      // Clearing the custom command on a generic project falls back to its
+      // package.json `dev` script, exactly as a fresh open would (#1105).
+      if (s.type === 'generic') {
+        s.packageDevCommand = command ? null : await getPackageDevScriptCommand(cwd);
+        if (!isCurrentSave()) return;
+        bump();
+      }
+      const commandToRun = command ?? (s.type === 'generic' ? s.packageDevCommand : null);
+
+      if (commandToRun) {
         try {
           s.unexpectedExit = null;
           s.outputBuffer = '';
@@ -1148,21 +1476,46 @@ export function useDevServer(currentProjectPath: string | null) {
           s.outputVersion = 0;
           s.healthVersion = 0;
           bump();
-          const cwd = await resolveDevServerCwd(projectPath);
-          s.handle = await startDevServer(
+          const startPromise = startDevServer(
             cwd,
             s.port,
             getWindowLabel(),
             createOutputHandler(projectPath),
-            command
+            commandToRun
           );
-          wireExitWatcher(projectPath, s);
+          const startTask = startPromise.then(async (handle) => {
+            if (!isCurrentSave()) {
+              await handle.stop().catch(() => undefined);
+              return null;
+            }
+            s.handle = handle;
+            markServerStarted(s);
+            wireExitWatcher(projectPath, s);
+            return handle;
+          });
+          s.inFlightStart = startTask;
+          const handle = await startTask;
+          if (!handle || !isCurrentSave()) return;
+          s.inFlightStart = null;
+          bumpServerLifecycle();
         } catch (e) {
           logger.error('Failed to start custom dev server', { error: e });
         }
       }
+      if (isCurrentSave()) {
+        s.starting = false;
+        s.inFlightStart = null;
+        bumpServerLifecycle();
+      }
     },
-    [bump, createOutputHandler, getOrCreateState, wireExitWatcher]
+    [
+      bump,
+      bumpServerLifecycle,
+      createOutputHandler,
+      getOrCreateState,
+      markServerStarted,
+      wireExitWatcher,
+    ]
   );
 
   return {
@@ -1181,6 +1534,8 @@ export function useDevServer(currentProjectPath: string | null) {
     setProjectType,
     isRestartingDevServer,
     customDevCommand,
+    genericDevCommand,
+    devCommands,
     setCustomDevCommand,
     devServerOutputVersion,
     healthOutputVersion,
@@ -1191,9 +1546,13 @@ export function useDevServer(currentProjectPath: string | null) {
     handleHealthOutput,
     handleRestartDevServer,
     startServerForProject,
+    serverLifecycleVersion,
     stopServer,
+    stopAllServersExcept,
     stopAllServers,
     isServerRunning,
+    isServerStarting,
+    getProjectDevServerSnapshot,
     getProjectType,
     clearOutputBuffers,
     saveCustomDevCommand,

@@ -27,6 +27,8 @@ export type ModalId =
   | 'sidebarProjectRename'
   | 'notificationSettings'
   | 'settings'
+  | 'bugReport'
+  | 'featureRequest'
   | 'attachedLibraries'
   | 'changelog'
   | 'submitReview'
@@ -44,7 +46,8 @@ export type ModalId =
   | 'deployments'
   | 'worktreeCreate'
   | 'siteUrlImport'
-  | 'migrationFidelity';
+  | 'migrationFidelity'
+  | 'remoteAccess';
 
 interface ModalContextValue {
   isOpen: (id: ModalId) => boolean;

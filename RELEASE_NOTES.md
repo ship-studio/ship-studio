@@ -6,6 +6,91 @@ The latest entry is rendered inside the in-app update dialog, so write user-
 facing language — what changed, in plain English — not commit subjects.
 -->
 
+## What's New in v1.7.0
+
+- **CSS Editor: edit the CSS you actually wrote** - Rules and variables now show which stylesheet they come from, and one click opens that file at the right line in Code view, including styles inside Astro components. Edit or split shared selectors, and review safe merges of duplicate rules before anything is changed (Martin Crandon)
+- **CSS Editor: scoped variables** - Edit a CSS variable where it's scoped, not just at the root, with the colour picker for colours. Ship Studio refuses rather than guesses when a value could belong to more than one rule (Martin Crandon)
+- **CSS Editor: steadier controls** - Value fields, animation headers and Add step stay put when you start editing, across Style, Settings, Animate and Variables (Martin Crandon)
+- **Balanced Focus mode** - Focus now opens Agent and Preview (or Code) side by side at an even 50/50 split and remembers your split per project. Other panels no longer float over the Agent panel while you're focused (Martin Crandon)
+- **One status light per project** - The workspace sidebar shows a single status light per project (error, then waiting, working, then dev server) instead of two side by side, and every status dot now has the same look (Martin Crandon)
+- **Fixed** - On Windows, long sessions could crash with "os error 1450"
+- **Fixed** - Leaving a project while it was still opening could leave a full-window spinner stuck on screen
+- **Fixed** - Checking out a pull request could fail with a bare "too many open files"; it now retries, and explains the problem if it still can't
+- **Fixed** - The animation name chip in the Animate tab could be cut off at "@keyfra"; it now always shows "@keyframes" and the full name, shortening only very long names
+- **Fixed** - Deleting a shared rule or a rule inside a media query now asks first
+- **Fixed** - If the app fails to start, the error now says more about why
+
+## What's New in v1.6.5
+
+- **Remote access reports back** - Message an agent from your phone and your assistant now waits and tells you when it's finished (its reply, the files it changed and a screenshot), or asks you when the agent needs a decision, instead of stopping at "sent"
+- **Did it deploy?** - Remote access can tell you whether a push went live on Vercel, Cloudflare Pages or Netlify, with the address or the build error
+
+
+## What's New in v1.6.4
+
+- **Change your Default workspace colour** - The Default workspace's colour can now be changed like any other (Martin Crandon)
+- **Fixed** - Focus mode now actually hides the preview and every panel except the agent
+- **Fixed** - Picking a branch from the Branches menu now checks it out
+- **Fixed** - Monorepo projects opened at a workspace subpath now list their pages
+- **Fixed** - The finish sound plays again with Claude Code 2.1
+- **Clearer errors** - Dozens of git, GitHub, install, clipboard, screenshot and agent failures now explain what happened and what to do, instead of a generic error
+
+
+## What's New in v1.6.3
+
+- **Security updates** - Ship Studio's dependencies are patched against the latest advisories, and every starter template now starts on patched versions (including the October Next.js and Astro fixes)
+
+
+## What's New in v1.6.2
+
+- **Remote access: new projects and switching** - Your assistant can create a new project (shared and opened automatically), switch between shared projects, and screenshot a project that isn't showing without asking you to switch over
+
+
+## What's New in v1.6.1
+
+- **Fixed remote access with the Tailscale app** - Remote access could show "Not reachable" and never finish setting up when Tailscale was installed from its website or the App Store
+
+
+## What's New in v1.6.0
+
+- **Remote access** - Keep your agents going from your phone with any AI assistant that supports MCP connectors (Grok, Claude, ChatGPT, Cursor). It continues the conversations already in your agent tabs, starts and closes agents, and sends back sharp screenshots — all on your own computer, over your own Tailscale. Only the projects you choose are reachable, there's no raw shell, pushing needs a PIN your assistant never sees, and every action is logged
+- **CSS Editor** - Cascade controls in the Animate tab, live preview of the selected element's settings, and text settings only for elements that hold text (Martin Crandon)
+- **Fixed** - Editing text that comes from data or code could throw away what you typed; it now says up front that it's read-only
+- **Fixed** - A pnpm/Turborepo monorepo opened at its root now runs its dev script and shows a preview
+- **Fixed** - Logging in to Claude inside an agent tab no longer restarts the tab with "Session ID is already in use"
+- **Fixed** - Large preview-tool results (screenshots, page dumps) could fail to reach your agent on macOS
+- **Fixed** - Windows: the preview no longer fails with a 502 when local network ports briefly run out
+
+
+## What's New in v1.5.0
+
+- **Report a bug or suggest a feature from inside the app** - A new Settings & Help menu, on the dashboard and in the workspace, opens a guided form that becomes a GitHub issue. You see and can edit the exact text before anything is posted, drafts are saved as you go, and nothing is ever filed without you pressing Submit
+- **Dev servers stay warm while you switch** - Going to another project, back Home, or over to Code no longer means a cold start when you return: Preview comes straight back on the page you left. On by default; turn it off in Settings → Experimental if you'd rather hidden projects stop their servers
+- **A contrast checker in the colour picker** - See whether a colour passes WCAG AA and AAA against its background, and which values would. The picker also has a Variables tab, so you can pick a CSS variable instead of a literal, and remembers your recent colours
+- **More ways to read the Elements panel** - Tag names or tag icons, a mono font, colour-coding or plain grey, and one button to expand or collapse the whole tree
+- **A clearer Team panel** - Redesigned People and comment cards, counts and "Mark everything as read" in What's New, and icons for merged work, branches and worktrees
+- **Drag projects between Pinned and Active** - Drop a project in the other list to pin or unpin it, exactly where you want it
+- **Type a URL into the preview's page switcher** - Add query params or a #hash, or paste a localhost address. The pencil fills in the current URL so you can change one param instead of retyping it
+- **Fixed: restarting a dev server sent Preview back to the home page**
+
+
+## What's New in v1.4.0
+
+- **Put every panel where you want it** - Agent, Team, Variables, Edit and Elements can be dragged anywhere in the workspace: either side of the preview, stacked above or below another panel in the same column, or floated as a window. Drop a panel away from the rail and it floats. Nothing reloads when it moves — the preview keeps its page and the terminal keeps its scrollback
+- **The arrangement is remembered per project** - Each project opens the way you left it. Save any arrangement as the default new projects start from, or reset a project back to following it. Four starting points to work from — Default, Focus, Design and Review — and everything the drag can do is also in the Layout menu as a named control, so nothing is reachable only by pointer
+- **Reorder things by dragging them** - Elements in the navigator, CSS variables, and your pinned projects in the sidebar. Moving an element in the navigator moves it in your source, not just in the view
+- **Fixed: closing a project took more than one click** - The X on a pinned project was two different buttons wearing the same glyph in the same place: it closed the session, then silently became Unpin. Closing a pin looked like nothing had happened, so the obvious second click did something you didn't ask for. The X now means one thing — close this session — a closed pin reads as closed, and unpinning lives in the row's right-click menu
+- **The dashboard cards fold away** - Workspace accounts and Preferences collapse and expand like Tools on this Mac already did, and each remembers whether you left it open
+
+
+## What's New in v1.3.1
+
+- **Fixed: the app quitting on its own** - Most often when switching away from a project or closing the app. The first dev server of each session was tracked under an id that meant "every process in this app" to the OS, so cleaning it up took the whole app down with it
+- **Dev servers no longer survive that exit** - They kept holding their ports, which is why a project could come back on a different port than the one you set
+- **A crash now leaves a record** - ~/Library/Logs/ShipStudio/ship-studio-crash.log, instead of the log stopping mid-sentence
+- **Fixed a missing Claude transcript spinning the terminal forever**
+
+
 ## What's New in v1.3.0
 
 - **Team** - See what your teammates actually did and why, who is on which branch, and the comments left on the project, without leaving the workspace. It reads your own repository rather than a server: no account, no sign-up, and it works on first launch even if nobody else on the team uses Ship Studio

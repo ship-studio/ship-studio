@@ -19,20 +19,32 @@ import {
   type ChangeEvent,
   type FocusEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
 import { useDismissOnOutsidePointer } from '../../hooks/useDismissOnOutsidePointer';
 import { DockablePanel } from '../primitives/DockablePanel';
 import { ColorPicker } from './ColorPicker';
 import { CssValueText } from './CssValueText';
-import { colorSwatch, parseNumericValue, formatNumericValue } from '../../lib/cssProperties';
+import {
+  colorSwatch,
+  formatNumericValue,
+  magnitudeStep,
+  parseNumericValue,
+} from '../../lib/cssProperties';
 import { ScrubHorizontalIcon } from '@/components/icons';
+import {
+  resolveColorVariable,
+  type ColorContrastContext,
+  type ColorVariableDefinition,
+} from '../../lib/colorContrast';
 import {
   COLOR_PICKER_GUTTER,
   COLOR_PICKER_HEIGHT,
   COLOR_PICKER_POSITION_KEY,
   COLOR_PICKER_SIZE_KEY,
   COLOR_PICKER_WIDTH,
+  colorPickerFloatingHeight,
 } from '../../lib/color';
 
 interface Props {
@@ -40,10 +52,22 @@ interface Props {
   /** Render the text editor in document flow instead of in a floating surface. */
   inline?: boolean;
   initial: string;
+  /** Reserve the displayed color swatch's space when sizing an inline value. */
+  initialSwatch?: boolean;
+  /** Render the declaration's color picker trigger using the current typed value. */
+  colorSwatchTrigger?: ReactNode | ((value: string, fullValue: string) => ReactNode);
   /** Autocomplete options (text mode) — filtered as you type. */
   options?: string[];
   /** Keep color values in the text editor instead of opening the picker. */
   enableColorPicker?: boolean;
+  /** The edited CSS property accepts colors, so an unresolved var() can open the picker. */
+  colorProperty?: boolean;
+  /** Project custom properties used to resolve the displayed color value. */
+  variables?: readonly ColorVariableDefinition[];
+  /** CSS selector whose declarations are being edited, when known. */
+  variableSelector?: string;
+  projectPath?: string;
+  contrastContext?: ColorContrastContext;
   placeholder?: string;
   onCommit: (value: string) => void;
   onClose: () => void;
@@ -53,16 +77,27 @@ export function EditPopover({
   anchor,
   inline = false,
   initial,
+  initialSwatch = false,
+  colorSwatchTrigger,
   options,
   enableColorPicker = true,
+  colorProperty = false,
+  variables,
+  variableSelector,
+  projectPath,
+  contrastContext,
   placeholder,
   onCommit,
   onClose,
 }: Props) {
   const [text, setText] = useState(initial);
-  const [active, setActive] = useState(0);
+  const [initialDisplay] = useState(() => ({ text: initial, swatch: initialSwatch }));
+  // Keep typed text as the default Enter action; a suggestion is selected only
+  // after the user explicitly moves through the list with an arrow key.
+  const [active, setActive] = useState(-1);
   const inputRef = useRef<HTMLInputElement | HTMLTextAreaElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
+  const [pickerHeight, setPickerHeight] = useState(COLOR_PICKER_HEIGHT);
   const listId = useId();
   const optionId = (i: number) => `${listId}-opt-${i}`;
   const textRef = useRef(text);
@@ -72,7 +107,19 @@ export function EditPopover({
 
   // A color value opens the floating picker even in inline mode — the picker is a
   // dockable panel of its own, so it never has to fit the value's text column.
-  const isColor = enableColorPicker && colorSwatch(initial) !== null;
+  const importantSuffix = /\s*!\s*important\s*$/i.exec(text)?.[0] ?? '';
+  const colorText = importantSuffix ? text.slice(0, -importantSuffix.length).trim() : text;
+  const resolvedText = resolveColorVariable(colorText, variables ?? [], variableSelector);
+  const pickerValue = resolvedText && colorSwatch(resolvedText) ? resolvedText : colorText;
+  const renderedColorSwatchTrigger =
+    typeof colorSwatchTrigger === 'function'
+      ? colorSwatchTrigger(colorText, text)
+      : colorSwatchTrigger;
+  const isUnknownColorVariable = /^var\(/i.test(colorText.trim());
+  const isColor =
+    enableColorPicker &&
+    (colorSwatch(pickerValue) !== null ||
+      (isUnknownColorVariable && (colorProperty || contrastContext !== undefined)));
   const width = isColor ? COLOR_PICKER_WIDTH : 220;
 
   // Filter the options by what's typed; hide the menu when the sole match is exactly
@@ -114,7 +161,7 @@ export function EditPopover({
       );
       const maxTop = Math.max(
         COLOR_PICKER_GUTTER,
-        window.innerHeight - COLOR_PICKER_HEIGHT - COLOR_PICKER_GUTTER
+        window.innerHeight - colorPickerFloatingHeight(pickerHeight) - COLOR_PICKER_GUTTER
       );
       const top = Math.min(Math.max(COLOR_PICKER_GUTTER, r.top), maxTop);
       return { top, left };
@@ -125,7 +172,7 @@ export function EditPopover({
     const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
     const top = Math.min(rect.bottom + 4, window.innerHeight - 60);
     return { top, left };
-  }, [anchor, width, isColor, inline]);
+  }, [anchor, width, isColor, inline, pickerHeight]);
 
   // Focus + select the current value on open (text mode).
   useEffect(() => {
@@ -182,7 +229,7 @@ export function EditPopover({
 
   const handleChange = (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     setText(event.target.value);
-    setActive(0);
+    setActive(-1);
   };
 
   const handleBlur = (event: FocusEvent<HTMLInputElement | HTMLTextAreaElement>) => {
@@ -195,7 +242,7 @@ export function EditPopover({
     if (event.key === 'Tab' && ghostSuffix) {
       event.preventDefault();
       setText(text + ghostSuffix);
-      setActive(0);
+      setActive(-1);
       return;
     }
     if (event.key === 'Enter') {
@@ -205,7 +252,7 @@ export function EditPopover({
         onClose();
         return;
       }
-      const pick = showMenu ? (matches[active] ?? text) : text;
+      const pick = showMenu && active >= 0 ? (matches[active] ?? text) : text;
       onCommit(pick);
       onClose();
     } else if (event.key === 'ArrowDown' && showMenu) {
@@ -213,7 +260,7 @@ export function EditPopover({
       setActive((a) => Math.min(a + 1, matches.length - 1));
     } else if (event.key === 'ArrowUp' && showMenu) {
       event.preventDefault();
-      setActive((a) => Math.max(a - 1, 0));
+      setActive((a) => (a < 0 ? matches.length - 1 : Math.max(a - 1, 0)));
     } else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
       // Menu closed: step a numeric value (same conventions as drag-to-scrub)
       // and live-apply. Non-numeric values keep the default caret behavior.
@@ -221,7 +268,7 @@ export function EditPopover({
       if (next === null) return;
       event.preventDefault();
       setText(next);
-      setActive(0);
+      setActive(-1);
       onCommit(next); // live-apply, like scrubbing
     }
   };
@@ -233,17 +280,25 @@ export function EditPopover({
       ariaLabel="Color picker"
       positionKey={COLOR_PICKER_POSITION_KEY}
       sizeKey={COLOR_PICKER_SIZE_KEY}
-      floatingSize={{ width: COLOR_PICKER_WIDTH, height: COLOR_PICKER_HEIGHT }}
+      floatingSize={{ width: COLOR_PICKER_WIDTH, height: pickerHeight }}
       initialPosition={() => ({ left: pos.left, top: pos.top })}
       resizable={false}
+      keepWithinViewport
       surfaceClassName="ss-color-picker__floating-surface"
     >
       <div ref={popRef} className="ss-color-picker__floating-content">
         <ColorPicker
-          value={text}
+          value={pickerValue}
+          authoredValue={colorText}
+          variables={variables}
+          variableSelector={variableSelector}
+          projectPath={projectPath}
+          contrastContext={contrastContext}
+          onHeightChange={setPickerHeight}
           onChange={(c) => {
-            setText(c);
-            onCommit(c); // live-apply as you drag
+            const next = `${c}${importantSuffix}`;
+            setText(next);
+            onCommit(next); // live-apply as you drag
           }}
           onClose={() => {
             onClose();
@@ -255,11 +310,14 @@ export function EditPopover({
   ) : (
     <div
       ref={popRef}
-      className={`ss-value-pop${inline ? ' ss-value-pop--inline' : ''}`}
+      className={`ss-value-pop${inline ? ' ss-value-pop--inline' : ''}${
+        inline && initialDisplay.swatch ? ' ss-value-pop--inline-has-swatch' : ''
+      }`}
       style={inline ? undefined : { position: 'fixed', top: pos.top, left: pos.left, width }}
     >
       <>
         <div className="ss-value-pop__field">
+          {inline && renderedColorSwatchTrigger}
           {parseNumericValue(text) && (
             <ScrubHandle
               value={text}
@@ -272,7 +330,8 @@ export function EditPopover({
           <span className="ss-value-pop__inputwrap">
             {inline && (
               <span className="ss-value-pop__sizer" aria-hidden="true">
-                <CssValueText value={`${text}${ghostSuffix}` || placeholder || ' '} />
+                {initialDisplay.swatch && <span className="ss-decl__swatch-space" />}
+                <CssValueText value={initialDisplay.text || placeholder || ' '} />
               </span>
             )}
             {ghostSuffix && (
@@ -293,7 +352,7 @@ export function EditPopover({
                 aria-multiline="true"
                 aria-expanded={showMenu}
                 aria-controls={listId}
-                aria-activedescendant={showMenu ? optionId(active) : undefined}
+                aria-activedescendant={showMenu && active >= 0 ? optionId(active) : undefined}
                 aria-autocomplete="list"
                 placeholder={placeholder}
                 onChange={handleChange}
@@ -310,7 +369,7 @@ export function EditPopover({
                 role="combobox"
                 aria-expanded={showMenu}
                 aria-controls={listId}
-                aria-activedescendant={showMenu ? optionId(active) : undefined}
+                aria-activedescendant={showMenu && active >= 0 ? optionId(active) : undefined}
                 aria-autocomplete="list"
                 placeholder={placeholder}
                 onChange={handleChange}
@@ -352,16 +411,6 @@ export function EditPopover({
   // The color editor is always a floating panel, so it portals out of the row even
   // when the text editor for that row would have rendered in flow.
   return inline && !isColor ? editor : createPortal(editor, document.body);
-}
-
-/** Per-pixel step scaled to the value's magnitude, so big numbers (700) move fast and
- *  small ones (1, 20, 50) stay gentle. Roughly 1% of the order of magnitude. */
-function magnitudeStep(v: number): number {
-  const a = Math.abs(v);
-  if (a < 10) return 0.1; // 0–9    → 0.1 / px
-  if (a < 100) return 1; //  10–99  → 1 / px
-  if (a < 1000) return 10; // 100–999 → 10 / px
-  return 100; //              1000+   → 100 / px
 }
 
 /** One keyboard step of a numeric value: the magnitude-aware base step with

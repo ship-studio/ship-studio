@@ -456,6 +456,53 @@ it('swaps the selected image src on ss:setSrc and clears a stale srcset', async 
   expect(img.getAttribute('srcset')).toBe('');
 });
 
+it('updates direct text without flattening mixed child markup on ss:setText', async () => {
+  document.body.innerHTML =
+    '<p class="settings-text">Old copy</p><p class="settings-mixed">Keep <span>formatting</span></p>';
+  send({ type: 'ss:activate' });
+  await flushMessages();
+
+  const plain = document.querySelector('.settings-text')!;
+  const selectedPlain = nextSelect();
+  plain.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  await selectedPlain;
+  send({ type: 'ss:setText', value: 'A & <copy> {title}' });
+  expect(plain.textContent).toBe('A & <copy> {title}');
+
+  const mixed = document.querySelector('.settings-mixed')!;
+  const nested = mixed.querySelector('span')!;
+  const selectedMixed = nextSelect();
+  mixed.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  await selectedMixed;
+  send({ type: 'ss:setText', value: 'Do not remove nested markup' });
+  expect(mixed.textContent).toBe('Keep formatting');
+  expect(mixed.querySelector('span')).toBe(nested);
+});
+
+it('replaces the selected tag while preserving its attributes and child nodes on ss:setTag', async () => {
+  document.body.innerHTML =
+    '<div class="settings-tag" data-note="keep"><span class="nested">Nested</span> tail</div>';
+  send({ type: 'ss:activate' });
+  await flushMessages();
+  const original = document.querySelector('.settings-tag')!;
+  const nested = original.querySelector('.nested')!;
+  const selected = nextSelect();
+  original.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  await selected;
+
+  send({ type: 'ss:setTag', value: 'section' });
+
+  const converted = document.querySelector('section.settings-tag')!;
+  expect(converted.getAttribute('data-note')).toBe('keep');
+  expect(converted.firstElementChild).toBe(nested);
+  expect(converted.textContent).toBe('Nested tail');
+
+  // The handler updates selectedSet as well as the DOM, so later editor messages
+  // target the replacement element rather than a detached source node.
+  send({ type: 'ss:mutate', className: 'after-conversion' });
+  expect(converted.className).toBe('after-conversion');
+});
+
 /* ===== Code-first CSS editor: ss:cascade enumeration + raw-text preview ===== */
 
 interface CascadeDecl {
@@ -471,6 +518,16 @@ interface CascadeRule {
   sourceOrder: number;
   origin: string;
   layered?: boolean;
+  selectorMemberIndex?: number;
+  runtimeIdentity?: {
+    stylesheetIndex: number;
+    rulePath: number[];
+    href: string | null;
+    rootHref: string | null;
+    selectorList: string;
+    selectorMemberIndex: number;
+    declarations: { property: string; value: string; important: boolean }[];
+  };
 }
 
 /** Resolve with the next `ss:cascade` the script posts to the parent. */
@@ -527,6 +584,48 @@ it('emits the matching rules in cascade order with active/overridden flags', asy
   // Devtools-style ordering: the winning rule sorts to the top.
   expect(rules[0].selector).toBe('.btn--primary');
   send({ type: 'ss:deactivate' });
+});
+
+it('reports changed media activity for the selected element when its viewport resizes', async () => {
+  let matches = false;
+  const original = window.matchMedia;
+  window.matchMedia = vi.fn().mockImplementation(() => ({ matches }));
+  try {
+    document.body.innerHTML =
+      '<style>.resize-test{color:red}@media (min-width: 700px){.resize-test{color:blue}}</style>' +
+      '<button class="resize-test">x</button>';
+    send({ type: 'ss:activate', cascade: true });
+    const selected = nextSelect();
+    const initial = nextCascade();
+    document
+      .querySelector('.resize-test')!
+      .dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    const selection = await selected;
+    const before = await initial;
+    const responsiveColor = (rules: CascadeRule[]) =>
+      rules
+        .find(
+          (rule) =>
+            rule.selector === '.resize-test' &&
+            rule.declarations.some((declaration) => declaration.value === 'blue')
+        )!
+        .declarations.find((declaration) => declaration.prop === 'color')!;
+
+    // sourceOrder spans every stylesheet, including the persistent #ss-preview sheet.
+    expect(responsiveColor(before.rules).active).toBe(false);
+    matches = true;
+    const updated = nextMessage<{ selectionId: string; rules: CascadeRule[] }>(
+      'ss:cascadeActivity'
+    );
+    window.dispatchEvent(new Event('resize'));
+    const after = await updated;
+    expect(after.selectionId).toBeTruthy();
+    expect(selection.signature.className).toBe('resize-test');
+    expect(responsiveColor(after.rules).active).toBe(true);
+  } finally {
+    send({ type: 'ss:deactivate' });
+    window.matchMedia = original;
+  }
 });
 
 it('ranks a higher-specificity selector above a later equal-class rule', async () => {
@@ -644,31 +743,42 @@ it('treats a rule inside an unsupported @supports as inactive', async () => {
   }
 });
 
-it('previews the EXACT rule by source order when a selector occurs in several rules', async () => {
-  // `.q` exists twice (base + inside @layer). Previewing by sourceOrder must hit the
-  // layered one, not the first `.q` a selector match would find.
+it('previews the exact CSSOM rule identity when a selector occurs in several rules', async () => {
+  // `.q` exists twice (base + inside @layer). The CSSOM path and declaration
+  // fingerprint must target the layered rule without a selector/order fallback.
   document.body.innerHTML =
-    '<style>.q{color:red}@layer x{.q{color:blue}}</style><div class="q">x</div>';
+    '<style data-vite-dev-id="/project/src/app.css">.q{color:red}@layer x{.q{color:blue}}</style><div class="q">x</div>';
   send({ type: 'ss:activate', cascade: true });
   await flushMessages();
   const got = nextCascade();
   document.querySelector('.q')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   const { rules } = await got;
   const layered = rules.find((r) => r.selector === '.q' && r.layered)!;
+  const identity = layered.runtimeIdentity!;
+  expect(identity.rulePath).toEqual([1, 0]);
+  expect(identity.rootHref).toBe('/project/src/app.css');
   send({
     type: 'ss:previewRuleText',
-    ruleKey: 'k',
-    selector: '.q',
-    mediaText: null,
-    order: layered.sourceOrder,
-    cssText: '.q { color: green; }',
+    ruleKey: 'stale',
+    identity: { ...identity, rulePath: [0, 0] },
+    cssText: '.q { color: purple; }',
   });
-  // Target the project's own <style> in <body>, not the script's #ss-preview in <head>.
   const sheet = document.body.querySelector('style')!.sheet!;
   const base = sheet.cssRules[0] as CSSStyleRule;
   const inLayer = (sheet.cssRules[1] as CSSGroupingRule).cssRules[0] as CSSStyleRule;
+  expect(base.style.color).toBe('red');
+  expect(inLayer.style.color).toBe('blue');
+  send({
+    type: 'ss:previewRuleText',
+    ruleKey: 'k',
+    identity,
+    cssText: '.q { color: green; }',
+  });
+  // Target the project's own <style> in <body>, not the script's #ss-preview in <head>.
   expect(base.style.color).toBe('red'); // untouched
-  expect(inLayer.style.color).toBe('green'); // the layered rule was the one edited
+  expect(((sheet.cssRules[1] as CSSGroupingRule).cssRules[0] as CSSStyleRule).style.color).toBe(
+    'green'
+  ); // the exact layered CSSOM rule was replaced in place
   send({ type: 'ss:deactivate' });
 });
 
@@ -770,20 +880,61 @@ it('omits hidden comment-only Next streaming wrappers from the element tree', as
   send({ type: 'ss:deactivate' });
 });
 
-it('previews by replacing the REAL rule in place, and restores it on clear', () => {
+it('resolves fresh drag source and target snapshots from current tree ids', async () => {
+  document.body.innerHTML =
+    '<main class="page"><section class="source"><p class="child">Child</p></section><div class="target">Target</div></main>';
+  send({ type: 'ss:activate' });
+  type TreeNode = { i: number; k: TreeNode[] };
+  const treeMessage = nextMessage<{ tree: TreeNode }>('ss:tree');
+  send({ type: 'ss:requestTree' });
+  const { tree } = await treeMessage;
+  const source = tree.k[0].k[0];
+  const target = tree.k[0].k[1];
+  const resolved = nextMessage<{
+    type: string;
+    source: { signature: { className: string } };
+    target: { signature: { className: string } };
+  }>('ss:resolvedDragNodes');
+  send({
+    type: 'ss:resolveDragNodes',
+    requestId: 'move-1',
+    sourceId: source.i,
+    targetId: target.i,
+  });
+  const message = await resolved;
+  expect(message.source.signature.className).toBe('source');
+  expect(message.target.signature.className).toBe('target');
+  expect(message.source).not.toHaveProperty('html');
+  expect(message.target).not.toHaveProperty('html');
+
+  document.querySelector('.target')?.remove();
+  const stale = nextMessage<{ type: string; target: null }>('ss:resolvedDragNodes');
+  send({
+    type: 'ss:resolveDragNodes',
+    requestId: 'move-2',
+    sourceId: source.i,
+    targetId: target.i,
+  });
+  expect((await stale).target).toBeNull();
+  send({ type: 'ss:deactivate' });
+});
+
+it('previews by replacing the REAL rule in place, and restores it on clear', async () => {
   document.body.innerHTML = '<style>.q{color:red}</style><button class="q">x</button>';
   // Target the project's own <style> (not a leftover #ss-preview sheet in <head>).
   const sheet = document.body.querySelector('style')!.sheet!;
   const ruleOf = () => (sheet.cssRules[0] as CSSStyleRule).style.getPropertyValue('color');
   send({ type: 'ss:activate', cascade: true });
+  const got = nextCascade();
   document.querySelector('.q')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  const { rules } = await got;
+  const identity = rules.find((rule) => rule.selector === '.q')!.runtimeIdentity!;
 
   // Edit the rule's real source — the live rule itself changes (not an override layer).
   send({
     type: 'ss:previewRuleText',
     ruleKey: 'styles.css|.q',
-    selector: '.q',
-    mediaText: null,
+    identity,
     cssText: '.q { color: green; }',
   });
   expect(ruleOf()).toBe('green');
@@ -792,8 +943,7 @@ it('previews by replacing the REAL rule in place, and restores it on clear', () 
   send({
     type: 'ss:previewRuleText',
     ruleKey: 'styles.css|.q',
-    selector: '.q',
-    mediaText: null,
+    identity,
     cssText: '.q {  }',
   });
   expect(ruleOf()).toBe('');
@@ -804,17 +954,58 @@ it('previews by replacing the REAL rule in place, and restores it on clear', () 
   send({ type: 'ss:deactivate' });
 });
 
-it('removes the live rule on ss:deleteRulePreview', () => {
+it('removes the exact live rule on ss:deleteRulePreview', async () => {
   document.body.innerHTML =
     '<style>.del{color:red}.keep{color:blue}</style><button class="del">x</button>';
   const sheet = document.body.querySelector('style')!.sheet!;
   expect(sheet.cssRules).toHaveLength(2);
   send({ type: 'ss:activate', cascade: true });
+  const got = nextCascade();
   document.querySelector('.del')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-  send({ type: 'ss:deleteRulePreview', selector: '.del', mediaText: null });
+  const { rules } = await got;
+  const identity = rules.find((rule) => rule.selector === '.del')!.runtimeIdentity!;
+  send({ type: 'ss:deleteRulePreview', identity });
   // The .del rule is gone; .keep survives.
   expect(sheet.cssRules).toHaveLength(1);
   expect((sheet.cssRules[0] as CSSStyleRule).selectorText).toBe('.keep');
+  send({ type: 'ss:deactivate' });
+});
+
+it('removes only the selected selector-list member from the exact live rule', async () => {
+  document.body.innerHTML =
+    '<style>.member-a, .member-b { color: red; }</style><button class="member-b">x</button>';
+  const sheet = document.body.querySelector('style')!.sheet!;
+  send({ type: 'ss:activate', cascade: true });
+  const got = nextCascade();
+  document.querySelector('.member-b')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  const { rules } = await got;
+  const matched = rules.find((rule) => rule.selector === '.member-b')!;
+  expect(matched.selectorMemberIndex).toBe(1);
+  send({ type: 'ss:removeSelectorMemberPreview', identity: matched.runtimeIdentity });
+  expect((sheet.cssRules[0] as CSSStyleRule).selectorText).toBe('.member-a');
+  expect((sheet.cssRules[0] as CSSStyleRule).style.color).toBe('red');
+  send({ type: 'ss:deactivate' });
+});
+
+it('splits only the selected member from the exact live rule', async () => {
+  document.body.innerHTML =
+    '<style>.split-a, .split-b { color: red; } .split-b { color: blue; }</style><button class="split-b">x</button>';
+  const sheet = document.body.querySelector('style')!.sheet!;
+  send({ type: 'ss:activate', cascade: true });
+  const got = nextCascade();
+  document.querySelector('.split-b')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  const { rules } = await got;
+  const shared = rules.find(
+    (rule) =>
+      rule.selector === '.split-b' &&
+      rule.declarations.some((declaration) => declaration.value === 'red')
+  )!;
+  send({ type: 'ss:splitSelectorMemberPreview', identity: shared.runtimeIdentity });
+  expect(sheet.cssRules).toHaveLength(3);
+  expect((sheet.cssRules[0] as CSSStyleRule).selectorText).toBe('.split-a');
+  expect((sheet.cssRules[1] as CSSStyleRule).selectorText).toBe('.split-b');
+  expect((sheet.cssRules[1] as CSSStyleRule).style.color).toBe('red');
+  expect((sheet.cssRules[2] as CSSStyleRule).style.color).toBe('blue');
   send({ type: 'ss:deactivate' });
 });
 
@@ -986,5 +1177,196 @@ it('cancels pending selection inspection when edit mode closes', async () => {
     );
   } finally {
     post.mockRestore();
+  }
+});
+
+/* ── Inline text editing waits for the parent's verdict (#1100, #1120) ──
+   Both clicks of a double-click re-select, so the verdict is always still in
+   flight when the dblclick lands. Editing used to start optimistically anyway, and
+   data/code text could only fail at save — discarding what the user typed. */
+
+type PostedMsg = { type?: string; [k: string]: unknown };
+
+/** Click twice then double-click, the way a real double-click arrives. */
+function doubleClick(el: Element) {
+  el.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  el.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  el.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+}
+
+function postedOfType(post: { mock: { calls: unknown[][] } }, type: string): PostedMsg[] {
+  return post.mock.calls.map(([data]) => data as PostedMsg).filter((data) => data?.type === type);
+}
+
+it('never enters editing on data/code text: a double-click waits for the verdict, then bounces', async () => {
+  document.body.innerHTML = '<p class="price">$42</p>';
+  send({ type: 'ss:activate' });
+  const post = vi.spyOn(window.parent, 'postMessage');
+  try {
+    const p = document.querySelector('p')!;
+    const selected = nextSelect();
+    doubleClick(p);
+    // No verdict yet → no edit has started.
+    expect(p.hasAttribute('contenteditable')).toBe(false);
+    expect(postedOfType(post, 'ss:textBegin')).toHaveLength(0);
+
+    const { selectionId } = (await selected) as unknown as { selectionId: string };
+    send({ type: 'ss:textInfo', editable: false, selectionId });
+
+    expect(p.hasAttribute('contenteditable')).toBe(false);
+    expect(postedOfType(post, 'ss:textBegin')).toHaveLength(0);
+    expect(postedOfType(post, 'ss:textCommit')).toHaveLength(0);
+    // The parent is told so it can pulse the dynamic-text hand-off.
+    expect(postedOfType(post, 'ss:textBlocked')).toHaveLength(1);
+
+    // A later double-click on the known read-only element still never edits.
+    p.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    expect(p.hasAttribute('contenteditable')).toBe(false);
+    expect(postedOfType(post, 'ss:textBlocked')).toHaveLength(2);
+  } finally {
+    send({ type: 'ss:deactivate' });
+    post.mockRestore();
+  }
+});
+
+it('starts a parked double-click once the verdict says editable, and the commit identifies its element', async () => {
+  document.body.innerHTML = '<p class="lead">Old copy</p>';
+  send({ type: 'ss:activate' });
+  const post = vi.spyOn(window.parent, 'postMessage');
+  try {
+    const p = document.querySelector('p')!;
+    const selected = nextSelect();
+    doubleClick(p);
+    const { selectionId } = (await selected) as unknown as { selectionId: string };
+
+    // A verdict for some other (older) selection must not unlock this one.
+    send({ type: 'ss:textInfo', editable: true, selectionId: 'stale-selection' });
+    expect(p.hasAttribute('contenteditable')).toBe(false);
+
+    send({ type: 'ss:textInfo', editable: true, selectionId });
+    expect(p.getAttribute('contenteditable')).toBe('true');
+
+    p.textContent = 'New copy';
+    document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+
+    const commits = postedOfType(post, 'ss:textCommit');
+    expect(commits).toHaveLength(1);
+    expect(commits[0].text).toBe('New copy');
+    // Self-describing: the parent can save this even if it lost the selection.
+    expect(commits[0].selectionId).toBe(selectionId);
+    const signature = commits[0].signature as { className: string; text: string };
+    expect(signature.className).toBe('lead');
+    expect(signature.text).toBe('Old copy');
+  } finally {
+    send({ type: 'ss:deactivate' });
+    post.mockRestore();
+  }
+});
+
+it('drops a parked double-click when the selection moves on before the verdict', async () => {
+  document.body.innerHTML = '<p class="a">First</p><p class="b">Second</p>';
+  send({ type: 'ss:activate' });
+  try {
+    const firstSelect = nextSelect();
+    doubleClick(document.querySelector('.a')!);
+    const { selectionId: firstId } = (await firstSelect) as unknown as { selectionId: string };
+    const secondSelect = nextSelect();
+    document.querySelector('.b')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await secondSelect;
+    // The first selection's verdict arrives late — it must not start editing anything.
+    send({ type: 'ss:textInfo', editable: true, selectionId: firstId });
+    expect(document.querySelector('[contenteditable]')).toBeNull();
+  } finally {
+    send({ type: 'ss:deactivate' });
+  }
+});
+
+function variableIdentity(
+  overrides: Partial<{
+    key: string;
+    file: string;
+    selector: string;
+    line: number | null;
+    name: string;
+  }> = {}
+) {
+  return {
+    key: ['src/theme.css', '.theme-dark', '8', '--surface'].join('\0'),
+    file: 'src/theme.css',
+    selector: '.theme-dark',
+    line: 8,
+    name: '--surface',
+    ...overrides,
+  };
+}
+
+function stylesheet(sourceFile: string, cssText: string) {
+  const node = document.createElement('style');
+  node.setAttribute('data-vite-dev-id', `/project/${sourceFile}`);
+  node.textContent = cssText;
+  document.head.appendChild(node);
+  return node;
+}
+
+it('previews a scoped variable on its unique source rule and restores the authored value on clear', () => {
+  const node = stylesheet('src/theme.css', '.theme-dark { --surface: white; }');
+  const rule = node.sheet!.cssRules[0] as CSSStyleRule;
+  const identity = variableIdentity();
+  try {
+    send({ type: 'ss:setVar', identity, value: 'ivory' });
+    expect(rule.style.getPropertyValue('--surface')).toBe('ivory');
+    expect(document.documentElement.style.getPropertyValue('--surface')).toBe('');
+
+    send({ type: 'ss:clearVar', identity });
+    expect(rule.style.getPropertyValue('--surface')).toBe('white');
+    expect(document.documentElement.style.getPropertyValue('--surface')).toBe('');
+  } finally {
+    node.remove();
+  }
+});
+
+it('skips a scoped preview when the source selector appears in multiple media contexts', () => {
+  const node = stylesheet(
+    'src/theme.css',
+    '.theme-dark { --surface: white; } @media (prefers-color-scheme: dark) { .theme-dark { --surface: black; } }'
+  );
+  const firstRule = node.sheet!.cssRules[0] as CSSStyleRule;
+  const mediaRule = node.sheet!.cssRules[1] as CSSMediaRule;
+  const secondRule = mediaRule.cssRules[0] as CSSStyleRule;
+  const identity = variableIdentity();
+  try {
+    send({ type: 'ss:setVar', identity, value: 'ivory' });
+
+    expect(firstRule.style.getPropertyValue('--surface')).toBe('white');
+    expect(secondRule.style.getPropertyValue('--surface')).toBe('black');
+    expect(document.documentElement.style.getPropertyValue('--surface')).toBe('');
+  } finally {
+    node.remove();
+  }
+});
+
+it('keeps the new-root fallback until HMR exposes the authored declaration', async () => {
+  const node = stylesheet('src/new.css', 'body { color: red; }');
+  const identity = variableIdentity({
+    key: 'pending\0src/new.css\0:root\0--new-token',
+    file: 'src/new.css',
+    selector: ':root',
+    line: null,
+    name: '--new-token',
+  });
+  document.documentElement.style.setProperty('--new-token', 'var(--existing)');
+  try {
+    send({ type: 'ss:setVar', identity, value: 'purple' });
+    expect(document.documentElement.style.getPropertyValue('--new-token')).toBe('purple');
+
+    send({ type: 'ss:clearVar', identity, commit: true });
+    expect(document.documentElement.style.getPropertyValue('--new-token')).toBe('purple');
+
+    node.textContent = ':root { --new-token: purple; }';
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(document.documentElement.style.getPropertyValue('--new-token')).toBe('var(--existing)');
+  } finally {
+    document.documentElement.style.removeProperty('--new-token');
+    node.remove();
   }
 });
