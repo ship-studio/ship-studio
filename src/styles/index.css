@@ -65,6 +65,7 @@
 @import './features/workspace/connect-overlay.css';
 @import './features/workspace/compact-workspace.css';
 @import './features/toolbar.css';
+@import './features/pomodoro.css';
 @import './features/preview.css';
 @import './features/preview-toolbar.css';
 @import './features/preview-size.css';

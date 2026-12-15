@@ -54,6 +54,11 @@ const allowlist = [
     reason: 'anchored preview-size popover; it is not a modal surface',
   },
   {
+    file: 'src/components/workspace/PomodoroTimer.tsx',
+    label: 'role="dialog"',
+    reason: 'anchored timer settings and controls that dismiss when the workspace receives focus',
+  },
+  {
     file: 'src/components/workspace/EnvEditor.tsx',
     label: 'env-paste-overlay class',
     reason: 'nested paste flow retained for the EnvEditor follow-up',

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { WorkspaceHeader, WorkspaceTitlebar, type WorkspaceHeaderProps } from './WorkspaceHeader';
 import { openInFinder } from '../../lib/ide';
@@ -136,6 +136,33 @@ describe('WorkspaceHeader title bar', () => {
     expect(container.querySelector('.workspace-header-left')).toContainElement(
       screen.getByRole('button', { name: 'Elements' })
     );
+  });
+
+  it.each([true, false])('places Pomodoro between Assets and extras (compact: %s)', (compact) => {
+    const props = headerProps();
+    props.compactWorkspaceToolbarEnabled = compact;
+    props.headerExtras = <span>Workspace extras</span>;
+    const { container } = render(<HeaderHarness props={props} />);
+
+    const toolbar = container.querySelector<HTMLElement>(
+      compact ? '.workspace-titlebar-tools' : '.workspace-header-left'
+    )!;
+    const assets = within(toolbar).getByRole('button', { name: 'Assets' });
+    const timer = within(toolbar).getByRole('button', { name: 'Open Pomodoro timer' });
+    const extras = within(toolbar).getByText('Workspace extras');
+
+    expect(assets.compareDocumentPosition(timer)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(timer.compareDocumentPosition(extras)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  });
+
+  it('lets the Pomodoro popover receive mouse presses without dragging the title bar', () => {
+    render(<HeaderHarness />);
+    fireEvent.click(screen.getByRole('button', { name: 'Open Pomodoro timer' }));
+
+    const timer = screen.getByRole('dialog', { name: 'Pomodoro timer' });
+    fireEvent.mouseDown(within(timer).getByRole('heading', { name: 'Focus' }), { button: 0 });
+
+    expect(startDragging).not.toHaveBeenCalled();
   });
 
   it.each([

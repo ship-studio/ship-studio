@@ -7,7 +7,7 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
-import { render as rtlRender, screen, fireEvent } from '@testing-library/react';
+import { render as rtlRender, screen, fireEvent, waitFor } from '@testing-library/react';
 import type { ReactElement } from 'react';
 import { ModalProvider } from '../../contexts/ModalContext';
 import { PublishBranchDropdown } from './PublishBranchDropdown';
@@ -116,7 +116,8 @@ describe('PublishBranchDropdown trigger label', () => {
 
 describe('PublishBranchDropdown open panel', () => {
   it('closes on outside click and Escape', () => {
-    render(<PublishBranchDropdown {...makeProps()} />);
+    const onModalClose = vi.fn();
+    render(<PublishBranchDropdown {...makeProps({ onModalClose })} />);
 
     const trigger = screen.getByRole('button', { name: 'Push' });
     fireEvent.click(trigger);
@@ -124,6 +125,7 @@ describe('PublishBranchDropdown open panel', () => {
 
     fireEvent.mouseDown(document.body);
     expect(screen.queryByText('Push to GitHub')).not.toBeInTheDocument();
+    expect(onModalClose).toHaveBeenCalledOnce();
 
     fireEvent.click(trigger);
     expect(screen.getByText('Push to GitHub')).toBeInTheDocument();
@@ -131,6 +133,28 @@ describe('PublishBranchDropdown open panel', () => {
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.queryByText('Push to GitHub')).not.toBeInTheDocument();
     expect(trigger).toHaveFocus();
+  });
+
+  it('dismisses the menu when the preview gains focus without refocusing the terminal', async () => {
+    const focusTerminal = vi.fn(() => screen.getByRole('textbox', { name: 'Terminal' }).focus());
+    render(
+      <>
+        <PublishBranchDropdown {...makeProps({ onModalClose: focusTerminal })} />
+        <input aria-label="Terminal" />
+        <iframe title="Project preview" />
+      </>
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Push' }));
+    expect(screen.getByText('Push to GitHub')).toBeInTheDocument();
+
+    const preview = screen.getByTitle('Project preview');
+    preview.focus();
+    fireEvent(window, new Event('blur'));
+
+    await waitFor(() => expect(screen.queryByText('Push to GitHub')).not.toBeInTheDocument());
+    expect(preview).toHaveFocus();
+    expect(focusTerminal).not.toHaveBeenCalled();
   });
 
   it('uses push terminology throughout the idle panel (feature branch)', () => {

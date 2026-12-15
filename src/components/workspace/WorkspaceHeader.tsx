@@ -45,6 +45,7 @@ import { Button } from '../primitives/Button';
 import { IconButton } from '../primitives/IconButton';
 import { MiddleTruncate } from '../primitives/MiddleTruncate';
 import { ToggleButton } from '../primitives/ToggleButton';
+import { PomodoroTimer } from './PomodoroTimer';
 import type { IntegrationState } from '../../hooks/useIntegrationStatus';
 import type { LoadedPlugin } from '../../hooks/usePlugins';
 import type { PluginThemeData } from '../../contexts/PluginContext';
@@ -251,26 +252,19 @@ interface WorkspaceTitlebarProps {
   children: ReactNode;
 }
 
+const TITLEBAR_INTERACTIVE_SELECTOR =
+  'button, a, input, select, [role=button], [role=menu], [role=dialog]';
+
 /** Window-drag region shared by the titlebars that sit below macOS traffic lights. */
 export function WorkspaceTitlebar({ children }: WorkspaceTitlebarProps) {
   const handleDrag = useCallback((event: MouseEvent<HTMLDivElement>) => {
-    if (
-      (event.target as HTMLElement).closest(
-        'button, a, input, select, [role="button"], [role="menu"]'
-      )
-    )
-      return;
+    if ((event.target as HTMLElement).closest(TITLEBAR_INTERACTIVE_SELECTOR)) return;
     event.preventDefault();
     void getCurrentWindow().startDragging();
   }, []);
 
   const handleDoubleClick = useCallback((event: MouseEvent<HTMLDivElement>) => {
-    if (
-      (event.target as HTMLElement).closest(
-        'button, a, input, select, [role="button"], [role="menu"]'
-      )
-    )
-      return;
+    if ((event.target as HTMLElement).closest(TITLEBAR_INTERACTIVE_SELECTOR)) return;
     const win = getCurrentWindow();
     void win.isMaximized().then((maximized) => {
       void (maximized ? win.unmaximize() : win.maximize());
@@ -526,6 +520,7 @@ export function WorkspaceHeader({
         leftIcon={<ImageIcon size={16} />}
       />
       {teamPresence}
+      <PomodoroTimer />
       {headerExtras}
     </div>
   );

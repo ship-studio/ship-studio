@@ -22,6 +22,7 @@ import UndoSvg from '../../assets/icons/undo.svg?react';
 import RedoSvg from '../../assets/icons/redo.svg?react';
 import LayersSvg from '../../assets/icons/layers.svg?react';
 import TemplateSvg from '../../assets/icons/template.svg?react';
+import TimerSvg from '../../assets/icons/timer.svg?react';
 import GenericAgentSvg from '../../assets/icons/old-icons/generic-agent.svg?react';
 import CollaboratorsSvg from '../../assets/icons/collaborators.svg?react';
 import PackageSvg from '../../assets/icons/old-icons/package.svg?react';
@@ -215,6 +216,12 @@ export const TemplateIcon = createIcon(TemplateSvg, {
   kind: 'ui',
   defaultSize: 16,
   strokeWidth: '1px',
+});
+export const TimerIcon = createIcon(TimerSvg, {
+  name: 'TimerIcon',
+  source: 'icons/timer.svg',
+  kind: 'ui',
+  defaultSize: 16,
 });
 export const GenericAgentIcon = createIcon(GenericAgentSvg, {
   name: 'GenericAgentIcon',
