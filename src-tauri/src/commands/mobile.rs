@@ -269,16 +269,40 @@ async fn simctl_stdout(
 ///
 /// Errors if `xcrun` is unavailable (Xcode not installed). Returns an empty
 /// vec when Xcode is present but no simulator is booted.
-#[tauri::command]
 #[tracing::instrument]
 pub async fn list_booted_simulators() -> Result<Vec<MobileSimulator>, CommandError> {
     tracing::info!("list_booted_simulators: invoked");
-    let stdout = simctl_stdout(
-        &["list", "devices", "booted", "--json"],
-        "xcrun simctl list booted",
-        SIMCTL_TIMEOUT_SECS,
-    )
-    .await?;
+    // CoreSimulator can be transiently slow to answer (same flakiness class as
+    // #311/#411's `launchctl list` call), and this lookup sits on the critical
+    // path of every preview connect — so retry a hung call once, and if it
+    // still times out classify it as Expected: a wedged CoreSimulator is a
+    // machine state with a user-side fix, not an app malfunction (issue #554).
+    let mut stdout = None;
+    for attempt in 0..2 {
+        match simctl_stdout(
+            &["list", "devices", "booted", "--json"],
+            "xcrun simctl list booted",
+            SIMCTL_TIMEOUT_SECS,
+        )
+        .await
+        {
+            Ok(out) => {
+                stdout = Some(out);
+                break;
+            }
+            Err(CommandError::Timeout { .. }) if attempt == 0 => {
+                tracing::warn!("xcrun simctl list booted timed out; retrying once");
+            }
+            Err(CommandError::Timeout { .. }) => {
+                return Err(CommandError::expected(
+                    "The iOS Simulator took too long to respond. Try again — and if it \
+                     keeps happening, quit and reopen Simulator.app.",
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let stdout = stdout.expect("loop either sets stdout or returns");
     let sims = parse_booted_simulators(&stdout)?;
     tracing::info!("list_booted_simulators: {} booted", sims.len());
     Ok(sims)
@@ -309,12 +333,36 @@ pub async fn simulator_app_running(
     udid: String,
     bundle_id: Option<String>,
 ) -> Result<bool, CommandError> {
-    let stdout = simctl_stdout(
+    let stdout = match simctl_stdout(
         &["spawn", udid.as_str(), "launchctl", "list"],
         "xcrun simctl spawn launchctl list",
         SIMCTL_TIMEOUT_SECS,
     )
-    .await?;
+    .await
+    {
+        Ok(stdout) => stdout,
+        Err(e) => {
+            // The frontend polls this every few seconds, so a tick can race a
+            // simulator that's mid-shutdown (project close, platform switch,
+            // mirror heal). CoreSimulator answers "Domain is tearing down" —
+            // the app clearly isn't running, and the poll recovers on its own
+            // once a new session boots (issue #311).
+            let msg = e.to_string();
+            if msg.contains("Domain is tearing down") || msg.contains("LaunchdSimError") {
+                return Ok(false);
+            }
+            // Same teardown race, slower failure mode: CoreSimulator doesn't
+            // always answer fast — sometimes the spawn just hangs until the
+            // timeout instead of returning the teardown error. The poller
+            // already tolerates a false tick and retries, so a timeout here
+            // is "not running right now", not a reportable malfunction
+            // (issue #411, gap left by #311).
+            if matches!(e, CommandError::Timeout { .. }) {
+                return Ok(false);
+            }
+            return Err(e);
+        }
+    };
     let running = match bundle_id.as_deref() {
         Some(id) => stdout.contains(&format!("UIKitApplication:{id}")),
         None => stdout
@@ -386,8 +434,8 @@ pub fn reap_orphaned_serve_sim() {
 // ============ Android (emulator + adb) ============
 
 /// Locate the Android SDK root: `$ANDROID_HOME`, then `$ANDROID_SDK_ROOT`, then the
-/// macOS default (`~/Library/Android/sdk`). `None` means Android tooling isn't
-/// installed — callers surface that as a clear "set up Android" error.
+/// per-OS Android Studio default. `None` means Android tooling isn't installed —
+/// callers surface that as a clear "set up Android" error.
 fn android_sdk_root() -> Option<std::path::PathBuf> {
     for var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
         if let Ok(p) = std::env::var(var) {
@@ -397,7 +445,20 @@ fn android_sdk_root() -> Option<std::path::PathBuf> {
             }
         }
     }
-    let default = dirs::home_dir()?.join("Library/Android/sdk");
+    // Android Studio's default install location differs per OS. Without the
+    // Windows/Linux branches the SDK never resolved off macOS, so Android
+    // preview was never offered on Windows even with the SDK installed.
+    let home = dirs::home_dir()?;
+    let default = if cfg!(target_os = "windows") {
+        // %LOCALAPPDATA%\Android\Sdk
+        dirs::data_local_dir()
+            .unwrap_or_else(|| home.join("AppData/Local"))
+            .join("Android/Sdk")
+    } else if cfg!(target_os = "macos") {
+        home.join("Library/Android/sdk")
+    } else {
+        home.join("Android/Sdk")
+    };
     default.is_dir().then_some(default)
 }
 
@@ -459,7 +520,6 @@ fn parse_adb_devices(stdout: &str) -> Vec<AndroidDevice> {
 
 /// List currently-connected, ready Android devices/emulators. Empty vec when none
 /// are running (or adb is absent); errors only on an unexpected adb failure.
-#[tauri::command]
 #[tracing::instrument]
 pub async fn list_android_devices() -> Result<Vec<AndroidDevice>, CommandError> {
     let mut cmd = adb_command();
@@ -528,10 +588,27 @@ async fn ensure_emulator(preferred: Option<String>) -> Result<(AndroidDevice, bo
         .ok_or("No Android Virtual Device found. Create an emulator (AVD) to preview on.")?;
 
     // Boot detached — the emulator runs for the session; teardown uses `adb emu kill`.
+    // Its stdout/stderr go to a log file (not /dev/null) so a boot timeout can
+    // say WHY — missing acceleration, corrupted AVD, wrong-arch system image —
+    // instead of a bare one-liner (issue #583).
     let mut emu = emulator_command();
     emu.args(["-avd", &avd, "-no-snapshot-save", "-no-boot-anim"]);
-    emu.stdout(std::process::Stdio::null());
-    emu.stderr(std::process::Stdio::null());
+    let log_path = emulator_log_path(&avd);
+    match std::fs::File::create(&log_path).and_then(|out| out.try_clone().map(|err| (out, err))) {
+        Ok((out, err)) => {
+            emu.stdout(out);
+            emu.stderr(err);
+        }
+        Err(e) => {
+            tracing::warn!(
+                log = %log_path.display(),
+                error = %e,
+                "couldn't create emulator log file; boot output will be discarded"
+            );
+            emu.stdout(std::process::Stdio::null());
+            emu.stderr(std::process::Stdio::null());
+        }
+    }
     emu.spawn()
         .map_err(|e| format!("Failed to launch the Android emulator: {e}"))?;
 
@@ -548,11 +625,51 @@ async fn ensure_emulator(preferred: Option<String>) -> Result<(AndroidDevice, bo
             }
         }
         if waited >= ANDROID_BOOT_WAIT_TIMEOUT_SECS {
-            return Err("The Android emulator did not finish booting in time.".into());
+            return Err(match read_log_tail(&log_path, EMULATOR_LOG_TAIL_LINES) {
+                Some(tail) => format!(
+                    "The Android emulator did not finish booting in time. Emulator output:\n{tail}"
+                )
+                .into(),
+                None => "The Android emulator did not finish booting in time.".into(),
+            });
         }
         tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
         waited += 2;
     }
+}
+
+/// Lines of emulator output to keep when reporting a boot failure — the error
+/// (bad acceleration, corrupted image) is almost always at the end.
+const EMULATOR_LOG_TAIL_LINES: usize = 15;
+
+/// Where the emulator's boot output for `avd` is written. In the OS temp dir
+/// (best-effort diagnostics, not user data); the AVD name is sanitized since
+/// it becomes a filename component.
+fn emulator_log_path(avd: &str) -> std::path::PathBuf {
+    let safe: String = avd
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    std::env::temp_dir().join(format!("shipstudio-emulator-{safe}.log"))
+}
+
+/// Read the last `max_lines` lines of a log file, capped for embedding in an
+/// error message. `None` when the file is missing or empty.
+fn read_log_tail(path: &std::path::Path, max_lines: usize) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut tail: Vec<&str> = trimmed.lines().rev().take(max_lines).collect();
+    tail.reverse();
+    Some(crate::external_command::truncate_output(&tail.join("\n")))
 }
 
 /// Whether the emulator's OS has finished booting (`getprop sys.boot_completed`).
@@ -692,6 +809,14 @@ async fn ios_simulator_available() -> bool {
 
 /// Whether this machine can actually preview iOS: the CLT AND a simulator to run on.
 async fn ios_tooling_available() -> bool {
+    // iOS preview depends on Xcode/`xcrun simctl`, which only exist on macOS.
+    // Short-circuit off macOS so we never spawn `xcode-select`/`xcrun` (they'd
+    // just fail and log noise). A runtime OS check (rather than `#[cfg]`) keeps
+    // the helper calls in the compiled source on every OS — no dead-code
+    // warnings on the Windows build.
+    if std::env::consts::OS != "macos" {
+        return false;
+    }
     xcode_clt_installed().await && ios_simulator_available().await
 }
 
@@ -2029,12 +2154,24 @@ async fn ensure_simulator(preferred: Option<String>) -> Result<BootResult, Comma
 async fn boot_specific_simulator(udid: &str) -> Result<BootResult, CommandError> {
     let mut boot_cmd = xcrun_command();
     boot_cmd.args(["simctl", "boot", udid]);
-    let out = crate::external_command::run_with_timeout(
+    let out = match crate::external_command::run_with_timeout(
         tokio::process::Command::from(boot_cmd),
         "xcrun simctl boot",
         SIMCTL_TIMEOUT_SECS,
     )
-    .await?;
+    .await
+    {
+        Ok(out) => out,
+        // Same class as the bootstatus timeout below: a busy machine, not a
+        // malfunction (issue #865).
+        Err(CommandError::Timeout { .. }) => {
+            return Err(CommandError::expected(
+                "The iOS Simulator is taking a long time to respond to the boot request. Try \
+                 again — if it keeps happening, quit and reopen Simulator.app.",
+            ));
+        }
+        Err(e) => return Err(e),
+    };
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         if !stderr.contains("current state: Booted") {
@@ -2045,13 +2182,25 @@ async fn boot_specific_simulator(udid: &str) -> Result<BootResult, CommandError>
             });
         }
     }
-    // Block until fully booted (deterministic, no sleeps).
-    let _ = simctl_stdout(
+    // Block until fully booted (deterministic, no sleeps). A cold Simulator on a
+    // busy machine can legitimately exceed the wait budget — that's the machine
+    // being slow, not a malfunction, so classify it like the sibling simctl call
+    // sites do (issues #411/#554) instead of reporting a raw timeout (#814).
+    if let Err(e) = simctl_stdout(
         &["bootstatus", udid, "-b"],
         "xcrun simctl bootstatus",
         BOOT_WAIT_TIMEOUT_SECS,
     )
-    .await?;
+    .await
+    {
+        if matches!(e, CommandError::Timeout { .. }) {
+            return Err(CommandError::expected(
+                "The iOS Simulator is taking a long time to finish booting. Give it a moment \
+                 and try again — if it stays stuck, quit Simulator.app and retry.",
+            ));
+        }
+        return Err(e);
+    }
     let sim = list_booted_simulators()
         .await?
         .into_iter()
@@ -2081,8 +2230,49 @@ async fn spawn_serve_sim(udid: &str, start_port: u16) -> Result<MirrorInfo, Comm
         "serve-sim --detach",
         SERVE_SIM_TIMEOUT_SECS,
     )
-    .await?;
+    .await
+    .map_err(|e| {
+        serve_sim_timeout_error(&e)
+            .or_else(|| npm_cache_permission_error(&e))
+            .unwrap_or(e)
+    })?;
     parse_mirror_info(&stdout)
+}
+
+/// `serve-sim --detach` timing out after `SERVE_SIM_TIMEOUT_SECS`. Unlike the
+/// sibling `boot`/`bootstatus` timeouts just above — which already classify a
+/// slow-but-plausible simulator as an expected environment state (issues
+/// #411/#554/#814/#865) — this one propagated as a raw, unclassified
+/// `CommandError::Timeout` with no explanation the user can act on, and
+/// auto-filed a bug report on every occurrence (issue #866).
+fn serve_sim_timeout_error(err: &CommandError) -> Option<CommandError> {
+    matches!(err, CommandError::Timeout { .. }).then(|| {
+        CommandError::expected(
+            "The iOS Simulator mirror (serve-sim) is taking a long time to start — often a \
+             sign the simulator itself is wedged. Try again; if it keeps happening, quit \
+             Simulator.app, reboot the simulator, and retry.",
+        )
+    })
+}
+
+/// `npx` failing to fetch serve-sim because `~/.npm` has root-owned files
+/// (left behind by a `sudo npm install`). npm dumps its whole warning/error
+/// transcript to stderr; the user needs the one-line fix, and telemetry
+/// doesn't need the dump (issue #743).
+fn npm_cache_permission_error(err: &CommandError) -> Option<CommandError> {
+    let CommandError::Process { stderr, .. } = err else {
+        return None;
+    };
+    let lower = stderr.to_lowercase();
+    let cache_denied = lower.contains("eacces")
+        && (lower.contains(".npm") || lower.contains("npm cache") || lower.contains("_cacache"));
+    cache_denied.then(|| {
+        CommandError::expected(
+            "The iOS Simulator mirror couldn't start because your npm cache (~/.npm) contains \
+             files owned by another user — usually left behind by a `sudo npm install`. In a \
+             terminal, run: sudo chown -R $(whoami) ~/.npm — then try again.",
+        )
+    })
 }
 
 /// Connection info reconstructed from a live registered session, for the
@@ -2464,6 +2654,45 @@ async fn start_android_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #583: the boot-timeout error must carry the emulator's own
+    /// output tail — the last lines are where the actual failure is.
+    #[test]
+    fn read_log_tail_returns_last_lines() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let log = tmp.path().join("emu.log");
+        let lines: Vec<String> = (1..=30).map(|i| format!("line {i}")).collect();
+        std::fs::write(&log, lines.join("\n")).unwrap();
+        let tail = read_log_tail(&log, 15).unwrap();
+        assert!(tail.starts_with("line 16"), "got: {tail}");
+        assert!(tail.ends_with("line 30"), "got: {tail}");
+        assert!(!tail.contains("line 15\n"), "got: {tail}");
+    }
+
+    #[test]
+    fn read_log_tail_none_for_missing_or_empty() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        assert!(read_log_tail(&tmp.path().join("nope.log"), 15).is_none());
+        let empty = tmp.path().join("empty.log");
+        std::fs::write(&empty, "  \n").unwrap();
+        assert!(read_log_tail(&empty, 15).is_none());
+    }
+
+    #[test]
+    fn read_log_tail_caps_oversized_output() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let log = tmp.path().join("big.log");
+        std::fs::write(&log, "x".repeat(10_000)).unwrap();
+        let tail = read_log_tail(&log, 15).unwrap();
+        assert!(tail.ends_with("(truncated)"), "got tail len {}", tail.len());
+    }
+
+    #[test]
+    fn emulator_log_path_sanitizes_avd_name() {
+        let path = emulator_log_path("Pixel 8 / API 35");
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(name, "shipstudio-emulator-Pixel_8___API_35.log");
+    }
 
     #[test]
     fn friendly_runtime_formats_ios_version() {
@@ -2946,6 +3175,52 @@ mod tests {
         );
         // Nothing detected → empty prefix (command runs unchanged).
         assert_eq!(android_build_env_prefix(None, None), "");
+    }
+
+    #[test]
+    fn npm_cache_eacces_becomes_the_friendly_message() {
+        let raw = CommandError::Process {
+            cmd: "serve-sim --detach".into(),
+            exit_code: 243,
+            stderr: "npm ERR! code EACCES\nnpm ERR! syscall mkdir\nnpm ERR! path /Users/x/.npm/_cacache/index-v5\nnpm ERR! errno -13".into(),
+        };
+        let err = npm_cache_permission_error(&raw).expect("classified");
+        assert!(matches!(err, CommandError::Expected { .. }));
+        assert!(err.to_string().contains("chown"));
+        let unrelated = CommandError::Process {
+            cmd: "serve-sim --detach".into(),
+            exit_code: 1,
+            stderr: "Error: no booted simulator".into(),
+        };
+        assert!(npm_cache_permission_error(&unrelated).is_none());
+        assert!(npm_cache_permission_error(&CommandError::Timeout {
+            cmd: "x".into(),
+            secs: 1
+        })
+        .is_none());
+    }
+
+    #[test]
+    fn serve_sim_timeout_becomes_an_actionable_wedged_boot_message() {
+        // The raw timeout serve-sim's 90s watchdog produces (issue #866) must
+        // become an Expected error with guidance, not fall through
+        // unclassified to auto-file a bug report.
+        let timeout = CommandError::Timeout {
+            cmd: "serve-sim --detach".into(),
+            secs: 90,
+        };
+        let err = serve_sim_timeout_error(&timeout).expect("classified");
+        assert!(matches!(err, CommandError::Expected { .. }));
+        assert!(err.to_string().contains("wedged"), "got: {err}");
+
+        // A Process failure (e.g. the npm-cache EACCES case) is a different
+        // shape and must not be reclassified here.
+        let process = CommandError::Process {
+            cmd: "serve-sim --detach".into(),
+            exit_code: 1,
+            stderr: "Error: no booted simulator".into(),
+        };
+        assert!(serve_sim_timeout_error(&process).is_none());
     }
 
     #[test]

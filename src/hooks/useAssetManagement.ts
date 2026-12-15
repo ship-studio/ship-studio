@@ -8,18 +8,22 @@
  */
 
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { save } from '@tauri-apps/plugin-dialog';
 import {
   listAssets,
   uploadAsset,
   deleteAsset,
   renameAsset,
   createAssetFolder,
+  exportAsset,
   getAssetsRoot,
   setAssetsRoot,
   DEFAULT_ASSETS_ROOT,
   type Asset,
 } from '../lib/assets';
-import { trackEvent, trackError, trackSearch } from '../lib/analytics';
+import { asCommandError, formatCommandError } from '../lib/errors';
+import { describeClipboardError, useCopyToClipboard } from './useCopyToClipboard';
+import { trackEvent, trackError } from '../lib/analytics';
 import { logger } from '../lib/logger';
 
 export interface UseAssetManagementParams {
@@ -49,6 +53,11 @@ export function useAssetManagement({ projectPath, isOpen, onToast }: UseAssetMan
   const [isDragging, setIsDragging] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
+  const { copy: copyToClipboard } = useCopyToClipboard({
+    // A silent failure here left users clicking "copy path" into the void
+    // (issue #355) — surface it like every other failed action in this hook.
+    onError: (err) => onToast?.(`Failed to copy path (${describeClipboardError(err)})`, 'error'),
+  });
   const [viewMode, setViewMode] = useState<'list' | 'grid'>('grid');
   const [searchQuery, setSearchQuery] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
@@ -69,7 +78,7 @@ export function useAssetManagement({ projectPath, isOpen, onToast }: UseAssetMan
     } catch (e) {
       trackError('asset_load', e, 'Workspace');
       setError('Failed to load assets');
-      logger.error('Failed to load assets', { error: e instanceof Error ? e.message : String(e) });
+      logger.error('Failed to load assets', { error: formatCommandError(asCommandError(e)) });
     } finally {
       setIsLoading(false);
     }
@@ -84,7 +93,7 @@ export function useAssetManagement({ projectPath, isOpen, onToast }: UseAssetMan
         .then(setAssetsRootState)
         .catch((e) =>
           logger.warn('Failed to load assets root', {
-            error: e instanceof Error ? e.message : String(e),
+            error: formatCommandError(asCommandError(e)),
           })
         );
     }
@@ -98,11 +107,11 @@ export function useAssetManagement({ projectPath, isOpen, onToast }: UseAssetMan
       setCurrentPath('');
       setSearchQuery('');
       await loadAssets();
-      void trackEvent('assets_root_changed', { $screen_name: 'Workspace' });
+      void trackEvent('asset_managed', { action: 'change_root', $screen_name: 'Workspace' });
       onToast?.(`Assets folder set to ${saved}`, 'success');
     } catch (e) {
       trackError('assets_root_change', e, 'Workspace');
-      const msg = e instanceof Error ? e.message : 'Failed to change assets folder';
+      const msg = formatCommandError(asCommandError(e)) || 'Failed to change assets folder';
       setError(msg);
       onToast?.(msg, 'error');
     }
@@ -162,14 +171,18 @@ export function useAssetManagement({ projectPath, isOpen, onToast }: UseAssetMan
         await uploadAsset(projectPath, currentPath || '/', file.name, fileData);
       }
       await loadAssets();
-      void trackEvent('asset_uploaded', { file_count: files.length, $screen_name: 'Workspace' });
+      void trackEvent('asset_managed', {
+        action: 'upload',
+        file_count: files.length,
+        $screen_name: 'Workspace',
+      });
       onToast?.(
         files.length === 1 ? `Uploaded ${files[0].name}` : `Uploaded ${files.length} files`,
         'success'
       );
     } catch (e) {
       trackError('asset_upload', e, 'Workspace');
-      const msg = e instanceof Error ? e.message : 'Failed to upload';
+      const msg = formatCommandError(asCommandError(e)) || 'Failed to upload';
       setError(msg);
       onToast?.(msg, 'error');
     } finally {
@@ -192,7 +205,8 @@ export function useAssetManagement({ projectPath, isOpen, onToast }: UseAssetMan
       // Second click - actually delete
       try {
         await deleteAsset(projectPath, asset.path);
-        void trackEvent('asset_deleted', {
+        void trackEvent('asset_managed', {
+          action: 'delete',
           is_folder: asset.isDirectory,
           $screen_name: 'Workspace',
         });
@@ -200,7 +214,7 @@ export function useAssetManagement({ projectPath, isOpen, onToast }: UseAssetMan
         onToast?.(`Deleted ${asset.name}`, 'success');
       } catch (e) {
         trackError('asset_delete', e, 'Workspace');
-        const msg = e instanceof Error ? e.message : 'Failed to delete';
+        const msg = formatCommandError(asCommandError(e)) || 'Failed to delete';
         setError(msg);
         onToast?.(msg, 'error');
       } finally {
@@ -240,12 +254,12 @@ export function useAssetManagement({ projectPath, isOpen, onToast }: UseAssetMan
 
     try {
       await renameAsset(projectPath, renameTarget.path, renameValue.trim());
-      void trackEvent('asset_renamed', { $screen_name: 'Workspace' });
+      void trackEvent('asset_managed', { action: 'rename', $screen_name: 'Workspace' });
       await loadAssets();
       onToast?.(`Renamed to ${renameValue.trim()}`, 'success');
     } catch (e) {
       trackError('asset_rename', e, 'Workspace');
-      const msg = e instanceof Error ? e.message : 'Failed to rename';
+      const msg = formatCommandError(asCommandError(e)) || 'Failed to rename';
       setError(msg);
       onToast?.(msg, 'error');
     } finally {
@@ -263,12 +277,12 @@ export function useAssetManagement({ projectPath, isOpen, onToast }: UseAssetMan
 
     try {
       await createAssetFolder(projectPath, folderPath);
-      void trackEvent('asset_folder_created', { $screen_name: 'Workspace' });
+      void trackEvent('asset_managed', { action: 'create_folder', $screen_name: 'Workspace' });
       await loadAssets();
       onToast?.(`Created folder ${newFolderName.trim()}`, 'success');
     } catch (e) {
       trackError('asset_folder_create', e, 'Workspace');
-      const msg = e instanceof Error ? e.message : 'Failed to create folder';
+      const msg = formatCommandError(asCommandError(e)) || 'Failed to create folder';
       setError(msg);
       onToast?.(msg, 'error');
     } finally {
@@ -283,13 +297,31 @@ export function useAssetManagement({ projectPath, isOpen, onToast }: UseAssetMan
   const handleCopyPath = async (asset: Asset) => {
     const webPath =
       assetsRoot === DEFAULT_ASSETS_ROOT ? `/${asset.path}` : `${assetsRoot}/${asset.path}`;
-    try {
-      await navigator.clipboard.writeText(webPath);
+    if (await copyToClipboard(webPath)) {
       setCopiedPath(asset.path);
       setTimeout(() => setCopiedPath(null), 2000);
       onToast?.(`Copied ${webPath}`, 'success');
+    }
+  };
+
+  // Handle download: pick a destination via the native save dialog, then copy
+  // the asset there. The dialog already confirms replacement of an existing
+  // file, so the export runs with overwrite enabled.
+  const handleDownload = async (asset: Asset) => {
+    try {
+      const destination = await save({
+        defaultPath: asset.name,
+        title: `Download ${asset.name}`,
+      });
+      if (!destination) return; // user cancelled
+      const saved = await exportAsset(projectPath, asset.path, destination, true);
+      void trackEvent('asset_managed', { action: 'download', $screen_name: 'Workspace' });
+      onToast?.(`Saved to ${saved}`, 'success');
     } catch (e) {
-      logger.error('Failed to copy path', { error: e instanceof Error ? e.message : String(e) });
+      trackError('asset_download', e, 'Workspace');
+      const msg = formatCommandError(asCommandError(e));
+      setError(msg);
+      onToast?.(msg, 'error');
     }
   };
 
@@ -340,7 +372,6 @@ export function useAssetManagement({ projectPath, isOpen, onToast }: UseAssetMan
   // --- Search handler with analytics ---
   const handleSearchChange = (value: string) => {
     setSearchQuery(value);
-    trackSearch('asset_search', value, 'Workspace');
   };
 
   return {
@@ -385,6 +416,7 @@ export function useAssetManagement({ projectPath, isOpen, onToast }: UseAssetMan
     handleRename,
     handleCreateFolder,
     handleCopyPath,
+    handleDownload,
     navigateToFolder,
     handleDragEnter,
     handleDragLeave,

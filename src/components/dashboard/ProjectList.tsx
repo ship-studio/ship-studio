@@ -14,25 +14,22 @@
 
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { openUrl } from '@tauri-apps/plugin-opener';
 import {
   DashboardProject,
-  getDashboardProjects,
   setHideMainBranchWarning,
-  getProjectThumbnail,
   uploadProjectThumbnail,
-  deleteProject,
   renameProject,
   exportProjectAsTemplate,
+  getDevServerPort,
+  setDevServerPort,
 } from '../../lib/project';
-import { unregisterExternalProject } from '../../lib/external-projects';
+import { preferredPortForProject } from '../../lib/ports';
 import { asCommandError, formatCommandError } from '../../lib/errors';
 import { logger } from '../../lib/logger';
 import { trackEvent, trackError } from '../../lib/analytics';
 import {
   FolderInfo,
   Folder,
-  listFolders,
   createFolder,
   renameFolder,
   deleteFolder,
@@ -42,27 +39,37 @@ import {
   moveProjectToFolder,
 } from '../../lib/folders';
 import { DashboardHeader } from './DashboardHeader';
+import { DashboardSearch } from './DashboardSearch';
 import { AgentsPanel } from './AgentsPanel';
-import { IntegrationBar } from './IntegrationBar';
+import { MachineToolsPanel } from './MachineToolsPanel';
 import { NewFolderModal } from './NewFolderModal';
 import { ProjectGridView } from './ProjectGridView';
 import { RenameProjectModal } from './RenameProjectModal';
 import { SearchAndSort } from './SearchAndSort';
 import { FolderBreadcrumb } from './FolderBreadcrumb';
 import { MoveFolderModal } from './MoveFolderModal';
+import { MoveWorkspaceModal } from './MoveWorkspaceModal';
 import { SettingsModal } from './SettingsModal';
-import { ModalFrame } from '../primitives/ModalFrame';
-import { Button } from '../primitives/Button';
-import { Spinner } from '../primitives/Spinner';
+import { ProjectActionConfirmModal } from './ProjectActionConfirmModal';
+import { ProjectListStatus } from './ProjectListStatus';
+import { useProjectListData } from './useProjectListData';
+import { ProjectBulkActionsBar } from './ProjectBulkActionsBar';
+import { ProjectBulkActionConfirm } from './ProjectBulkActionConfirm';
+import { DashboardPreferencesCard } from './DashboardPreferencesCard';
+import { DashboardCommunityBanner } from './DashboardCommunityBanner';
 import { GitHubCalendar } from './GitHubCalendar';
 import { useModal } from '../../contexts/ModalContext';
-import {
-  getCalendarHidden,
-  setCalendarHidden as persistCalendarHidden,
-  getSlackCtaHidden,
-  setSlackCtaHidden as persistSlackCtaHidden,
-} from '../../lib/settings';
-import { SlackIcon, SettingsIcon, EyeOffIcon, ChevronRightIcon, HistoryIcon } from '../icons';
+import { useDashboardVisibility } from '../../hooks/useDashboardVisibility';
+import { moveProjectToAccount, getProjectAccountId } from '../../lib/accounts';
+import { useActiveAccount } from '../../hooks/useActiveAccount';
+import { useProjectBulkActions } from '../../hooks/useProjectBulkActions';
+import { useProjectViewModeCommands } from '../../hooks/useProjectViewModeCommands';
+import { useProjectRemovalActions } from '../../hooks/useProjectRemovalActions';
+import { useOptionalToast } from '../../contexts/ToastContext';
+import { ProjectSettingsModal } from '../workspace/ProjectSettingsModal';
+import { DashboardWorkspaceChip } from './DashboardWorkspaceChip';
+import { ProjectThumbnailInput } from './ProjectThumbnailInput';
+import type { ProjectViewMode } from './ProjectGridView';
 
 /** Basic project info for selection callback */
 interface Project {
@@ -71,14 +78,14 @@ interface Project {
   thumbnail: string | null;
 }
 
-/** Dashboard project with loaded thumbnail data */
-interface ProjectWithThumbnail extends DashboardProject {
-  /** Base64-encoded thumbnail image data */
-  thumbnailData: string | null;
-}
-
 /** Available sort options for the project list */
 type SortOption = 'last_opened' | 'name';
+
+const PROJECT_VIEW_MODE_STORAGE_KEY = 'ship-studio-project-view-mode';
+
+function getInitialProjectViewMode(): ProjectViewMode {
+  return localStorage.getItem(PROJECT_VIEW_MODE_STORAGE_KEY) === 'list' ? 'list' : 'grid';
+}
 
 /** Props for the ProjectList component */
 interface ProjectListProps {
@@ -92,8 +99,6 @@ interface ProjectListProps {
   isGitHubAuthenticated?: boolean;
   /** Callback when user tries to import without GitHub auth */
   onGitHubConnectForImport?: () => void;
-  /** Callback to connect GitHub account */
-  onGitHubConnect?: () => void;
   /** GitHub username for contribution calendar */
   githubUsername?: string | null;
   /** Whether the initial auth check has completed */
@@ -105,7 +110,9 @@ interface ProjectListProps {
   /** Set of currently pinned project paths. */
   pinnedSet?: ReadonlySet<string>;
   /** Toggle pin state for a project. */
-  onTogglePin?: (projectPath: string, pinned: boolean) => void;
+  onTogglePin?: (projectPath: string, pinned: boolean) => void | Promise<void>;
+  /** Open the workspace switcher (shown as a chip beside "All Projects"). */
+  onSwitchAccount?: () => void;
 }
 
 export function ProjectList({
@@ -114,120 +121,80 @@ export function ProjectList({
   onImportProject,
   isGitHubAuthenticated = true,
   onGitHubConnectForImport,
-  onGitHubConnect,
   githubUsername,
   isAuthCheckDone = false,
   onLoadingChange,
   cleanupStatus,
   pinnedSet,
   onTogglePin,
+  onSwitchAccount,
 }: ProjectListProps) {
-  const [projects, setProjects] = useState<ProjectWithThumbnail[]>([]);
   /** Hidden <input type="file"> reused across cards. The current upload
    *  target lives in a ref (not state) so the change handler reads the
    *  freshest path even if the user clicks fast through several cards. */
   const thumbnailInputRef = useRef<HTMLInputElement>(null);
   const thumbnailTargetPathRef = useRef<string | null>(null);
-  const [folders, setFolders] = useState<FolderInfo[]>([]);
-  const [filedPaths, setFiledPaths] = useState<Set<string>>(new Set());
-  const [loading, setLoading] = useState(true);
-  const [deleteConfirm, setDeleteConfirm] = useState<DashboardProject | null>(null);
-  const [deleting, setDeleting] = useState(false);
+  const { showToast } = useOptionalToast();
+  // Drives a reload whenever the active workspace changes (see the load effect).
+  const { activeAccount, accounts } = useActiveAccount();
+  const activeAccountId = activeAccount?.id;
+  const {
+    projects,
+    setProjects,
+    folders,
+    filedPaths,
+    loading,
+    loadError,
+    loadProjects,
+    loadFolders,
+    loadAll,
+  } = useProjectListData(activeAccountId);
+  const hasMultipleWorkspaces = accounts.length > 1;
   const [renameTarget, setRenameTarget] = useState<DashboardProject | null>(null);
+  const [projectSettingsTarget, setProjectSettingsTarget] = useState<DashboardProject | null>(null);
+  const [projectSettingsPort, setProjectSettingsPort] = useState<number | null>(null);
+  const projectSettingsModal = useModal('projectSettings');
 
-  // Folder navigation state
   const [currentFolderId, setCurrentFolderId] = useState<string | null>(null);
   const [currentFolder, setCurrentFolder] = useState<Folder | null>(null);
   const [folderProjectPaths, setFolderProjectPaths] = useState<string[]>([]);
 
-  // Folder modal state
   const [showNewFolderModal, setShowNewFolderModal] = useState(false);
   const [renamingFolder, setRenamingFolder] = useState<FolderInfo | null>(null);
   const [deleteFolderConfirm, setDeleteFolderConfirm] = useState<FolderInfo | null>(null);
   const [deletingFolder, setDeletingFolder] = useState(false);
 
-  // Move to folder modal state
   const [moveProject, setMoveProject] = useState<DashboardProject | null>(null);
   const [moveProjectFolderId, setMoveProjectFolderId] = useState<string | null>(null);
+
+  // Move to workspace modal state
+  const [moveWorkspaceProject, setMoveWorkspaceProject] = useState<DashboardProject | null>(null);
+  const [moveWorkspaceCurrentId, setMoveWorkspaceCurrentId] = useState<string | null>(null);
 
   // Settings / Changelog modal state
   const [showSettings, setShowSettings] = useState(false);
   const changelogModal = useModal('changelog');
-  const [calendarHidden, setCalendarHidden] = useState(false);
-  const [slackCtaHidden, setSlackCtaHidden] = useState(false);
-
-  // Load visibility preferences
-  useEffect(() => {
-    void getCalendarHidden().then(setCalendarHidden);
-    void getSlackCtaHidden().then(setSlackCtaHidden);
-  }, []);
-
-  const hideSlackCta = useCallback(() => {
-    setSlackCtaHidden(true);
-    void persistSlackCtaHidden(true);
-  }, []);
-
-  const hideCalendar = useCallback(() => {
-    setCalendarHidden(true);
-    void persistCalendarHidden(true);
-  }, []);
+  const {
+    dashboardHeaderHidden,
+    calendarHidden,
+    slackCtaHidden,
+    hideDashboardHeader,
+    hideCalendar,
+    hideSlackCta,
+    setDashboardHeaderHidden,
+    setCalendarHidden,
+    setSlackCtaHidden,
+  } = useDashboardVisibility();
 
   // Search and sort state
-  // NOTE: search filtering now flows through the Cmd+K palette; the
-  // state is kept here only because downstream grid/folder filters still
-  // key off an empty string. It's effectively a constant for now.
-  const [searchQuery] = useState('');
+  // NOTE: search filtering now flows through the Cmd+K palette; this is kept
+  // only because downstream grid/folder filters still key off a query string.
+  // It's a constant for now (no setter), so it's a plain const rather than
+  // dead useState.
+  const searchQuery: string = '';
   const [sortBy, setSortBy] = useState<SortOption>('last_opened');
-
-  const loadProjects = async () => {
-    try {
-      const projectList = await getDashboardProjects();
-
-      // Load thumbnails for each project
-      const projectsWithThumbnails = await Promise.all(
-        projectList.map(async (project) => {
-          let thumbnailData: string | null = null;
-          if (project.thumbnail) {
-            try {
-              thumbnailData = await getProjectThumbnail(project.path);
-            } catch (e) {
-              logger.error('Failed to load thumbnail', {
-                error: e instanceof Error ? e.message : String(e),
-                projectName: project.name,
-              });
-            }
-          }
-          return { ...project, thumbnailData };
-        })
-      );
-
-      setProjects(projectsWithThumbnails);
-    } catch (error) {
-      logger.error('Failed to load projects', {
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-  };
-
-  const loadFolders = async () => {
-    try {
-      const folderList = await listFolders();
-      setFolders(folderList);
-
-      const paths = await getFiledProjectPaths();
-      setFiledPaths(new Set(paths));
-    } catch (error) {
-      logger.error('Failed to load folders', {
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-  };
-
-  const loadAll = useCallback(async () => {
-    setLoading(true);
-    await Promise.all([loadProjects(), loadFolders()]);
-    setLoading(false);
-  }, []);
+  const [projectViewMode, setProjectViewMode] =
+    useState<ProjectViewMode>(getInitialProjectViewMode);
 
   // Notify parent when loading state changes
   useEffect(() => {
@@ -248,10 +215,6 @@ export function ProjectList({
       setFolderProjectPaths([]);
     }
   }, [currentFolderId]);
-
-  useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
 
   // Get projects to display based on current folder
   const displayedProjects = useMemo(() => {
@@ -302,23 +265,58 @@ export function ProjectList({
     return folders.filter((f) => f.name.toLowerCase().includes(query));
   }, [folders, searchQuery, currentFolderId]);
 
-  const handleDelete = async (project: DashboardProject) => {
-    setDeleting(true);
-    try {
-      await deleteProject(project.path);
-      void trackEvent('project_deleted', { $screen_name: 'Dashboard' });
-      setDeleteConfirm(null);
-      await loadAll();
-    } catch (error) {
-      trackError('project_delete', error, 'Dashboard');
-      logger.error('Failed to delete project', {
-        error: error instanceof Error ? error.message : String(error),
-      });
-      alert('Failed to delete project: ' + formatCommandError(asCommandError(error)));
-    } finally {
-      setDeleting(false);
-    }
-  };
+  const {
+    selectedProjectPaths,
+    selectedCount,
+    selectedIncludesExternalProject,
+    allVisibleSelected,
+    someVisibleSelected,
+    bulkConfirm,
+    bulkActionLoading,
+    setBulkConfirm,
+    handleToggleProjectSelection,
+    handleSelectAllVisible,
+    handleClearProjectSelection,
+    removeProjectFromSelection,
+    handleBeginBulkProjectAction,
+    handleBulkProjectAction,
+  } = useProjectBulkActions({
+    filteredProjects,
+    pinnedSet,
+    onTogglePin,
+    loadAll,
+    showToast,
+  });
+
+  const handleProjectViewModeChange = useCallback(
+    (mode: ProjectViewMode) => {
+      setProjectViewMode(mode);
+      localStorage.setItem(PROJECT_VIEW_MODE_STORAGE_KEY, mode);
+      if (mode === 'grid') {
+        handleClearProjectSelection();
+      }
+    },
+    [handleClearProjectSelection]
+  );
+
+  useProjectViewModeCommands(handleProjectViewModeChange);
+
+  const {
+    deleteConfirm,
+    setDeleteConfirm,
+    removeConfirm,
+    setRemoveConfirm,
+    deleting,
+    removing,
+    handleDelete,
+    handleRemoveFromApp,
+  } = useProjectRemovalActions({
+    pinnedSet,
+    onTogglePin,
+    loadAll,
+    showToast,
+    removeProjectFromSelection,
+  });
 
   // Performs the rename and refreshes the dashboard. Throws on failure so the
   // modal can render the backend's reason inline (e.g. "Close this project
@@ -330,10 +328,17 @@ export function ProjectList({
       void trackEvent('project_renamed', { $screen_name: 'Dashboard' });
       await loadAll();
     } catch (error) {
-      trackError('project_rename', error, 'Dashboard');
-      logger.error('Failed to rename project', {
-        error: error instanceof Error ? error.message : String(error),
-      });
+      const message = formatCommandError(asCommandError(error));
+      // Anticipated refusals (name taken, project open elsewhere) are rendered
+      // inline by the modal — they're user states, not malfunctions.
+      const isExpectedRefusal =
+        message.includes('already exists') || message.includes('Close this project');
+      if (isExpectedRefusal) {
+        logger.warn('Rename refused', { error: message });
+      } else {
+        trackError('project_rename', error, 'Dashboard');
+        logger.error('Failed to rename project', { error: message });
+      }
       throw error;
     }
   };
@@ -347,9 +352,9 @@ export function ProjectList({
       );
     } catch (error) {
       logger.error('Failed to toggle main branch warning', {
-        error: error instanceof Error ? error.message : String(error),
+        error: formatCommandError(asCommandError(error)),
       });
-      alert('Failed to update main branch warning: ' + String(error));
+      alert('Failed to update main branch warning: ' + formatCommandError(asCommandError(error)));
     }
   };
 
@@ -380,10 +385,12 @@ export function ProjectList({
       );
       void trackEvent('project_thumbnail_uploaded', { $screen_name: 'Dashboard' });
     } catch (error) {
+      // CommandError rejections are plain objects — String() renders
+      // "[object Object]" (issue #823); format to the real message.
       logger.error('Failed to upload thumbnail', {
-        error: error instanceof Error ? error.message : String(error),
+        error: formatCommandError(asCommandError(error)),
       });
-      alert('Failed to upload thumbnail: ' + String(error));
+      alert('Failed to upload thumbnail: ' + formatCommandError(asCommandError(error)));
     }
   };
 
@@ -397,21 +404,9 @@ export function ProjectList({
       // If result is null, user cancelled the dialog - no action needed
     } catch (error) {
       logger.error('Failed to export template', {
-        error: error instanceof Error ? error.message : String(error),
+        error: formatCommandError(asCommandError(error)),
       });
-      alert('Failed to export template: ' + String(error));
-    }
-  };
-
-  const handleRemoveExternal = async (project: DashboardProject) => {
-    try {
-      await unregisterExternalProject(project.path);
-      await loadAll();
-    } catch (error) {
-      logger.error('Failed to remove external project', {
-        error: error instanceof Error ? error.message : String(error),
-      });
-      alert('Failed to remove project: ' + String(error));
+      alert('Failed to export template: ' + formatCommandError(asCommandError(error)));
     }
   };
 
@@ -436,9 +431,9 @@ export function ProjectList({
       await loadAll();
     } catch (error) {
       logger.error('Failed to delete folder', {
-        error: error instanceof Error ? error.message : String(error),
+        error: formatCommandError(asCommandError(error)),
       });
-      alert('Failed to delete folder: ' + String(error));
+      alert('Failed to delete folder: ' + formatCommandError(asCommandError(error)));
     } finally {
       setDeletingFolder(false);
     }
@@ -452,6 +447,29 @@ export function ProjectList({
     setMoveProjectFolderId(null);
     // Refresh data without showing the full loading spinner
     await Promise.all([loadProjects(), loadFolders()]);
+  };
+
+  const handleMoveProjectToWorkspace = async (accountId: string) => {
+    if (!moveWorkspaceProject) return;
+    const projectName = moveWorkspaceProject.name;
+    const workspaceName = accounts.find((a) => a.id === accountId)?.name ?? 'workspace';
+    try {
+      await moveProjectToAccount(moveWorkspaceProject.path, accountId);
+      void trackEvent('project_moved_to_workspace', { $screen_name: 'Dashboard' });
+      showToast(`Moved "${projectName}" to ${workspaceName}`, 'success');
+    } catch (err) {
+      showToast(formatCommandError(asCommandError(err)), 'error');
+    } finally {
+      setMoveWorkspaceProject(null);
+      setMoveWorkspaceCurrentId(null);
+      await loadProjects();
+    }
+  };
+
+  const handleOpenMoveWorkspaceModal = async (project: DashboardProject) => {
+    const currentId = await getProjectAccountId(project.path);
+    setMoveWorkspaceCurrentId(currentId);
+    setMoveWorkspaceProject(project);
   };
 
   const handleOpenMoveModal = async (project: DashboardProject) => {
@@ -489,24 +507,46 @@ export function ProjectList({
     });
   }, []);
 
-  if (loading) {
-    return (
-      <div className="dashboard-scroll-container">
-        <div
-          className="dashboard-drag-region"
-          onMouseDown={handleDashboardDrag}
-          onDoubleClick={handleDashboardDoubleClick}
-        />
-        <div className="project-list dashboard">
-          <div className="project-list-loading">
-            <Spinner size="lg" style={{ color: 'var(--text-muted)' }} />
-            <p>Loading projects...</p>
-            {cleanupStatus && <p className="project-list-cleanup-status">{cleanupStatus}</p>}
-          </div>
-        </div>
-      </div>
-    );
-  }
+  const handleOpenProjectSettings = useCallback(
+    async (project: DashboardProject) => {
+      try {
+        const savedPort = await getDevServerPort(project.path);
+        setProjectSettingsTarget(project);
+        setProjectSettingsPort(savedPort ?? preferredPortForProject(project.path));
+        projectSettingsModal.open();
+      } catch (error) {
+        showToast(
+          `Couldn't load settings for ${project.name}: ${formatCommandError(asCommandError(error))}`,
+          'error'
+        );
+      }
+    },
+    [projectSettingsModal, showToast]
+  );
+
+  const handleSaveProjectSettings = useCallback(
+    async (port: number) => {
+      if (!projectSettingsTarget) return;
+      try {
+        await setDevServerPort(projectSettingsTarget.path, port);
+        setProjectSettingsPort(port);
+        showToast('Project settings saved', 'success');
+      } catch (error) {
+        showToast(
+          `Couldn't save settings for ${projectSettingsTarget.name}: ${formatCommandError(asCommandError(error))}`,
+          'error'
+        );
+      }
+    },
+    [projectSettingsTarget, showToast]
+  );
+
+  useEffect(() => {
+    if (!projectSettingsModal.isOpen) {
+      setProjectSettingsTarget(null);
+      setProjectSettingsPort(null);
+    }
+  }, [projectSettingsModal.isOpen]);
 
   const totalCount = currentFolderId
     ? filteredProjects.length
@@ -520,35 +560,9 @@ export function ProjectList({
         onDoubleClick={handleDashboardDoubleClick}
       />
       <div className="project-list dashboard">
-        {!slackCtaHidden && (
-          <div className="slack-cta" data-education-id="slack-cta">
-            <div className="slack-cta-content">
-              <SlackIcon />
-              <span>
-                <strong>Join the Slack</strong> — suggest features, share what you're building, and
-                shape the future of how we build for the web.
-              </span>
-            </div>
-            <button
-              className="slack-cta-join"
-              onClick={() =>
-                void openUrl(
-                  'https://join.slack.com/t/shipstudiocommunity/shared_invite/zt-3ommmu2w4-jtYZzzc9T~9lsEeKQ4E2AQ'
-                )
-              }
-            >
-              Join Slack
-            </button>
-            <button
-              className="slack-cta-hide"
-              onClick={hideSlackCta}
-              title="Hide"
-              aria-label="Hide community banner"
-            >
-              <EyeOffIcon size={14} />
-            </button>
-          </div>
-        )}
+        {!dashboardHeaderHidden && <DashboardHeader onHide={hideDashboardHeader} />}
+
+        {!slackCtaHidden && <DashboardCommunityBanner onHide={hideSlackCta} />}
 
         {!calendarHidden && (
           <GitHubCalendar
@@ -559,122 +573,103 @@ export function ProjectList({
           />
         )}
 
-        <DashboardHeader
-          onCreateProject={onCreateProject}
-          onImportProject={onImportProject}
-          isGitHubAuthenticated={isGitHubAuthenticated}
-          onGitHubConnectForImport={onGitHubConnectForImport}
-        />
+        <DashboardSearch />
 
-        {/* Folder breadcrumb when inside a folder */}
-        {currentFolderId && currentFolder && (
-          <FolderBreadcrumb
-            folderName={currentFolder.name}
-            onBack={() => setCurrentFolderId(null)}
+        <section className="dashboard-projects-panel">
+          {currentFolderId && currentFolder && (
+            <FolderBreadcrumb
+              folderName={currentFolder.name}
+              onBack={() => setCurrentFolderId(null)}
+            />
+          )}
+
+          <SearchAndSort
+            title={currentFolderId ? 'Projects' : 'All Projects'}
+            totalCount={totalCount}
+            sortBy={sortBy}
+            viewMode={projectViewMode}
+            onSortChange={setSortBy}
+            onViewModeChange={handleProjectViewModeChange}
+            onNewFolder={() => setShowNewFolderModal(true)}
+            onCreateProject={onCreateProject}
+            onImportProject={onImportProject}
+            isGitHubAuthenticated={isGitHubAuthenticated}
+            onGitHubConnectForImport={onGitHubConnectForImport}
+            titleAccessory={
+              !currentFolderId && hasMultipleWorkspaces && activeAccount && onSwitchAccount ? (
+                <DashboardWorkspaceChip account={activeAccount} onSwitch={onSwitchAccount} />
+              ) : undefined
+            }
           />
-        )}
 
-        <SearchAndSort
-          title={currentFolderId ? 'Projects' : 'All Projects'}
-          totalCount={totalCount}
-          sortBy={sortBy}
-          onSortChange={setSortBy}
-          onNewFolder={() => setShowNewFolderModal(true)}
-        />
+          {loading || loadError ? (
+            <ProjectListStatus
+              cleanupStatus={cleanupStatus}
+              loadError={loadError}
+              loading={loading}
+              onRetry={() => void loadAll()}
+            />
+          ) : (
+            <>
+              {projectViewMode === 'list' && (
+                <ProjectBulkActionsBar
+                  selectedCount={selectedCount}
+                  selectedIncludesExternalProject={selectedIncludesExternalProject}
+                  onClear={handleClearProjectSelection}
+                  onRemove={() => handleBeginBulkProjectAction('remove')}
+                  onDelete={() => handleBeginBulkProjectAction('delete')}
+                />
+              )}
 
-        <ProjectGridView
-          currentFolderId={currentFolderId}
-          searchQuery={searchQuery}
-          totalCount={totalCount}
-          filteredFolders={filteredFolders}
-          filteredProjects={filteredProjects}
-          onSelectProject={(project) => onSelectProject(project)}
-          onDeleteProject={(project) => setDeleteConfirm(project)}
-          onRenameProject={(project) => setRenameTarget(project)}
-          onToggleMainBranchWarning={(path, hidden) =>
-            void handleToggleMainBranchWarning(path, hidden)
-          }
-          onOpenMoveModal={(project) => void handleOpenMoveModal(project)}
-          onExportAsTemplate={(path) => void handleExportAsTemplate(path)}
-          onUploadThumbnail={(project) => handleUploadThumbnail(project)}
-          onRemoveExternal={(project) => void handleRemoveExternal(project)}
-          onOpenFolder={(folderId) => setCurrentFolderId(folderId)}
-          onRenameFolder={(folder) => setRenamingFolder(folder)}
-          onDeleteFolder={(folder) => setDeleteFolderConfirm(folder)}
-          pinnedSet={pinnedSet}
-          onTogglePin={onTogglePin}
-        />
+              <ProjectGridView
+                viewMode={projectViewMode}
+                currentFolderId={currentFolderId}
+                searchQuery={searchQuery}
+                totalCount={totalCount}
+                filteredFolders={filteredFolders}
+                filteredProjects={filteredProjects}
+                selectedProjectPaths={selectedProjectPaths}
+                allVisibleSelected={allVisibleSelected}
+                someVisibleSelected={someVisibleSelected}
+                onSelectAllVisible={handleSelectAllVisible}
+                onToggleProjectSelection={handleToggleProjectSelection}
+                onSelectProject={onSelectProject}
+                onOpenProjectSettings={(project) => void handleOpenProjectSettings(project)}
+                onDeleteProject={setDeleteConfirm}
+                onRenameProject={setRenameTarget}
+                onToggleMainBranchWarning={(path, hidden) =>
+                  void handleToggleMainBranchWarning(path, hidden)
+                }
+                onOpenMoveModal={(project) => void handleOpenMoveModal(project)}
+                onOpenMoveWorkspaceModal={(project) => void handleOpenMoveWorkspaceModal(project)}
+                onExportAsTemplate={(path) => void handleExportAsTemplate(path)}
+                onUploadThumbnail={handleUploadThumbnail}
+                onRemoveProject={setRemoveConfirm}
+                onOpenFolder={setCurrentFolderId}
+                onRenameFolder={setRenamingFolder}
+                onDeleteFolder={setDeleteFolderConfirm}
+                pinnedSet={pinnedSet}
+                onTogglePin={onTogglePin}
+                onCreateProject={onCreateProject}
+              />
+            </>
+          )}
+        </section>
 
         <AgentsPanel />
 
-        <section className="dashboard-card">
-          <header className="dashboard-card-header">
-            <div>
-              <h3 className="dashboard-card-title">Preferences</h3>
-              <p className="dashboard-card-subtitle">
-                Adjust app settings or review recent updates.
-              </p>
-            </div>
-          </header>
-          <div className="dashboard-card-rows">
-            <button
-              type="button"
-              className="dashboard-card-row"
-              data-education-id="settings-button"
-              onClick={() => {
-                void trackEvent('settings_opened', { $screen_name: 'Dashboard' });
-                setShowSettings(true);
-              }}
-            >
-              <div className="dashboard-card-row-icon">
-                <SettingsIcon size={18} />
-              </div>
-              <div className="dashboard-card-row-main">
-                <div className="dashboard-card-row-name">Settings</div>
-                <div className="dashboard-card-row-status">
-                  Dashboard widgets, compact mode, learn mode
-                </div>
-              </div>
-              <ChevronRightIcon size={14} />
-            </button>
-            <button
-              type="button"
-              className="dashboard-card-row"
-              onClick={() => {
-                void trackEvent('changelog_opened', { $screen_name: 'Dashboard' });
-                changelogModal.open();
-              }}
-            >
-              <div className="dashboard-card-row-icon">
-                <HistoryIcon size={14} />
-              </div>
-              <div className="dashboard-card-row-main">
-                <div className="dashboard-card-row-name">What's New</div>
-                <div className="dashboard-card-row-status">
-                  Recent updates and downgrade to older versions
-                </div>
-              </div>
-              <ChevronRightIcon size={14} />
-            </button>
-          </div>
-        </section>
+        <DashboardPreferencesCard
+          onOpenSettings={() => setShowSettings(true)}
+          onOpenChangelog={() => changelogModal.open()}
+        />
 
-        <IntegrationBar onGitHubConnect={onGitHubConnect} />
+        <MachineToolsPanel />
 
-        {/* Physical bottom spacer — guarantees the Integrations card never
-            butts up against the scroll edge, regardless of how the outer
-            flex/overflow containers resolve padding. */}
         <div className="dashboard-bottom-spacer" aria-hidden />
 
-        {/* Hidden file picker reused across project cards for "Upload new
-            thumbnail". A single input is enough — handleUploadThumbnail
-            stashes the target path in a ref, then triggers .click() here. */}
-        <input
-          ref={thumbnailInputRef}
-          type="file"
-          accept="image/png,image/jpeg,image/webp"
-          style={{ display: 'none' }}
-          onChange={(e) => void handleThumbnailFileSelected(e)}
+        <ProjectThumbnailInput
+          inputRef={thumbnailInputRef}
+          onChange={(event) => void handleThumbnailFileSelected(event)}
         />
 
         {/* New Folder Modal */}
@@ -706,6 +701,18 @@ export function ProjectList({
           currentFolderId={moveProjectFolderId}
         />
 
+        {/* Move to Workspace Modal */}
+        <MoveWorkspaceModal
+          isOpen={moveWorkspaceProject !== null}
+          onClose={() => {
+            setMoveWorkspaceProject(null);
+            setMoveWorkspaceCurrentId(null);
+          }}
+          onSelect={handleMoveProjectToWorkspace}
+          projectName={moveWorkspaceProject?.name || ''}
+          currentAccountId={moveWorkspaceCurrentId}
+        />
+
         {/* Rename Project Modal */}
         <RenameProjectModal
           isOpen={renameTarget !== null}
@@ -714,27 +721,70 @@ export function ProjectList({
           onRename={handleRename}
         />
 
+        {/* Bulk Project Action Confirmation Modal */}
+        {bulkConfirm && (
+          <ProjectBulkActionConfirm
+            confirm={bulkConfirm}
+            loading={bulkActionLoading}
+            onCancel={() => setBulkConfirm(null)}
+            onConfirm={() => void handleBulkProjectAction(bulkConfirm)}
+          />
+        )}
+
         {/* Delete Project Confirmation Modal */}
         {deleteConfirm && (
-          <DeleteConfirmModal
-            title="Delete Project?"
-            name={deleteConfirm.name}
-            hint="This will delete the local copy from your computer. If this project is connected to GitHub, your code will remain there and you can reimport it at any time."
-            deleting={deleting}
+          <ProjectActionConfirmModal
+            title="Delete Files From Computer?"
+            body={
+              <>
+                Permanently delete <strong>{deleteConfirm.name}</strong> from this computer?
+              </>
+            }
+            hint="This removes the local project folder and its files. Use Remove from Ship Studio if you only want to hide it from the app."
+            loading={deleting}
+            confirmLabel="Delete files"
+            loadingLabel="Deleting..."
+            confirmVariant="danger"
             onCancel={() => setDeleteConfirm(null)}
-            onDelete={() => void handleDelete(deleteConfirm)}
+            onConfirm={() => void handleDelete(deleteConfirm)}
+          />
+        )}
+
+        {/* Remove Project Confirmation Modal */}
+        {removeConfirm && (
+          <ProjectActionConfirmModal
+            title="Remove From Ship Studio?"
+            body={
+              <>
+                Remove <strong>{removeConfirm.name}</strong> from Ship Studio?
+              </>
+            }
+            hint="Your project folder and files will stay on this computer. You can add it back later with Import Project, Local Folder."
+            loading={removing}
+            confirmLabel="Remove from Ship Studio"
+            loadingLabel="Removing..."
+            confirmVariant="primary"
+            onCancel={() => setRemoveConfirm(null)}
+            onConfirm={() => void handleRemoveFromApp(removeConfirm)}
           />
         )}
 
         {/* Delete Folder Confirmation Modal */}
         {deleteFolderConfirm && (
-          <DeleteConfirmModal
+          <ProjectActionConfirmModal
             title="Delete Folder?"
-            name={deleteFolderConfirm.name}
+            body={
+              <>
+                Delete the folder <strong>{deleteFolderConfirm.name}</strong>?
+              </>
+            }
             hint="Projects in this folder will not be deleted. They will appear at the root level."
-            deleting={deletingFolder}
+            loading={deletingFolder}
+            confirmLabel="Delete"
+            loadingLabel="Deleting..."
+            confirmVariant="danger"
             onCancel={() => setDeleteFolderConfirm(null)}
-            onDelete={() => void handleDeleteFolder(deleteFolderConfirm)}
+            onConfirm={() => void handleDeleteFolder(deleteFolderConfirm)}
           />
         )}
 
@@ -742,49 +792,23 @@ export function ProjectList({
         <SettingsModal
           isOpen={showSettings}
           onClose={() => setShowSettings(false)}
+          onDashboardHeaderHiddenChange={setDashboardHeaderHidden}
           onCalendarHiddenChange={setCalendarHidden}
           onSlackCtaHiddenChange={setSlackCtaHidden}
+          onProjectsRootChanged={() => void loadProjects()}
         />
+
+        {projectSettingsTarget && projectSettingsPort !== null && (
+          <ProjectSettingsModal
+            key={projectSettingsTarget.path}
+            currentPort={projectSettingsPort}
+            onSave={(port) => void handleSaveProjectSettings(port)}
+          />
+        )}
 
         {/* What's New Modal */}
         {/* ChangelogModal is mounted globally in <AppGlobalModals>. */}
       </div>
     </div>
-  );
-}
-
-/** Shared delete-confirmation dialog for projects and folders. */
-function DeleteConfirmModal({
-  title,
-  name,
-  hint,
-  deleting,
-  onCancel,
-  onDelete,
-}: {
-  title: string;
-  name: string;
-  hint: string;
-  deleting: boolean;
-  onCancel: () => void;
-  onDelete: () => void;
-}) {
-  return (
-    <ModalFrame isOpen onClose={onCancel} title={title} showCloseButton={false}>
-      <div style={{ padding: 'var(--spacing-xl)' }}>
-        <p>
-          Are you sure you want to delete <strong>{name}</strong>?
-        </p>
-        <p className="hint">{hint}</p>
-        <div className="modal-actions">
-          <Button variant="secondary" onClick={onCancel} disabled={deleting}>
-            Cancel
-          </Button>
-          <Button variant="danger" onClick={onDelete} disabled={deleting}>
-            {deleting ? 'Deleting...' : 'Delete'}
-          </Button>
-        </div>
-      </div>
-    </ModalFrame>
   );
 }

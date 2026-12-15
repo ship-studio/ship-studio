@@ -12,10 +12,40 @@ use tauri_plugin_dialog::DialogExt;
 
 // ============ Helper Functions ============
 
+/// Directories that look like projects to `is_valid_project` (they contain a
+/// package.json, a manifest, or a .git) but never are: dependency trees and
+/// build output. Excluded from the nested-project scan so a stray
+/// `node_modules` can't masquerade as hundreds of sibling projects (#826).
+const NON_PROJECT_DIRS: &[&str] = &[
+    "node_modules",
+    "dist",
+    "build",
+    "out",
+    "target",
+    "vendor",
+    "bower_components",
+];
+
+/// How many nested-project names the guidance message lists before summarizing.
+const MAX_LISTED_NESTED: usize = 5;
+
+/// Render a folder-name list for a user-facing message, capped so a
+/// pathological folder can't produce an unbounded string (#826).
+fn summarize_names(names: &[String]) -> String {
+    if names.len() <= MAX_LISTED_NESTED {
+        return names.join(", ");
+    }
+    format!(
+        "{}, and {} more",
+        names[..MAX_LISTED_NESTED].join(", "),
+        names.len() - MAX_LISTED_NESTED
+    )
+}
+
 /// Grant the asset protocol (`convertFileSrc`) read access to a directory at
-/// runtime. The static scope in tauri.conf.json deliberately only covers
-/// ~/ShipStudio; external projects live anywhere on disk, so we widen the scope
-/// for each registered external root individually rather than exposing all of
+/// runtime. The static scope in tauri.conf.json deliberately only covers the
+/// default ~/ShipStudio root; projects can live elsewhere on disk, so we widen
+/// the scope for each project root individually rather than exposing all of
 /// `$HOME`/`/Volumes` (which would let any main-frame script read ~/.ssh etc.).
 pub fn grant_asset_scope(app: &AppHandle, path: &Path) {
     use tauri::Manager;
@@ -24,7 +54,7 @@ pub fn grant_asset_scope(app: &AppHandle, path: &Path) {
             tracing::warn!(
                 path = %path.display(),
                 error = %e,
-                "Failed to grant asset-protocol scope for external project"
+                "Failed to grant asset-protocol scope for project directory"
             );
         }
     }
@@ -95,12 +125,54 @@ pub fn is_registered_external_path(canonical: &Path) -> Result<bool, String> {
     for project in &config.projects {
         let project_path = Path::new(&project.path);
         if let Ok(project_canonical) = dunce::canonicalize(project_path) {
+            // Neutralize any pre-existing bad registration of $HOME (or wider):
+            // honoring it would make every path under the home directory pass
+            // validate_project_path via starts_with (issue #345).
+            if crate::utils::is_forbidden_project_root(&project_canonical) {
+                continue;
+            }
             if canonical.starts_with(&project_canonical) {
                 return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+/// True when `canonical` sits directly inside an allowed projects root, which
+/// is exactly what the dashboard's single-level scan lists. A deeper folder is
+/// *contained* by the root but invisible to that scan (issue #747).
+fn is_direct_child_of_projects_root(canonical: &Path) -> bool {
+    is_direct_child_of_any(canonical, &crate::utils::allowed_project_roots())
+}
+
+/// Testable core of [`is_direct_child_of_projects_root`].
+fn is_direct_child_of_any(canonical: &Path, roots: &[PathBuf]) -> bool {
+    match canonical.parent() {
+        Some(parent) => roots.iter().any(|root| parent == root),
+        None => false,
+    }
+}
+
+/// Whether the picked folder IS a projects root (configured or default).
+///
+/// A root is not a direct child of itself, so the #747 narrowing to direct
+/// children stopped covering it — leaving `~/ShipStudio` itself registerable as
+/// an "external project", which would scope destructive git ops to the whole
+/// workspace tree.
+fn is_projects_root(canonical: &Path) -> bool {
+    is_any_of_roots(canonical, &crate::utils::allowed_project_roots())
+}
+
+/// Testable core of [`is_projects_root`]. Roots come from config/home lookups
+/// and may not be canonical, so compare both forms.
+fn is_any_of_roots(canonical: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| {
+        canonical == root
+            || dunce::canonicalize(root)
+                .map(|c| c == canonical)
+                .unwrap_or(false)
+    })
 }
 
 // ============ Tauri Commands ============
@@ -123,9 +195,19 @@ pub async fn register_external_project(app: AppHandle) -> Result<Option<String>,
         None => return Ok(None), // User cancelled
     };
 
-    // Validate project has package.json or HTML files
-    let is_valid_project = folder_path.join("package.json").exists()
-        || crate::commands::projects::has_html_files(&folder_path);
+    // The home directory (or anything above it) is never a project, even when
+    // a stray ~/.git or ~/.gitignore makes it look like one — registering it
+    // would scope destructive git ops to the whole home tree (issue #345).
+    if crate::utils::is_forbidden_project_root(&folder_path) {
+        return Err(CommandError::expected(
+            "That folder is your home directory (or a folder above it), which can't be added as a \
+             project. Pick the specific project folder instead.",
+        ));
+    }
+
+    // Use the same predicate as dashboard discovery so removed projects can be
+    // restored even when they were blank, git-only, or Ship Studio metadata-only.
+    let is_valid_project = crate::commands::projects::is_valid_project(&folder_path);
 
     if !is_valid_project {
         // Check one level deep for a nested project
@@ -142,9 +224,18 @@ pub async fn register_external_project(app: AppHandle) -> Result<Option<String>,
                     {
                         continue;
                     }
-                    if sub.join("package.json").exists()
-                        || crate::commands::projects::has_html_files(&sub)
+                    // Dependency and build directories aren't nested projects.
+                    // Every package under node_modules has a package.json, so
+                    // without this the guidance listed ~900 npm package names
+                    // instead of the user's actual subfolders (issue #826).
+                    if entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|n| NON_PROJECT_DIRS.contains(&n))
                     {
+                        continue;
+                    }
+                    if crate::commands::projects::is_valid_project(&sub) {
                         if let Some(name) = entry.file_name().to_str() {
                             nested_projects.push(name.to_string());
                         }
@@ -153,38 +244,54 @@ pub async fn register_external_project(app: AppHandle) -> Result<Option<String>,
             }
         }
 
+        // All of these are by-design guidance about the user's folder pick,
+        // not malfunctions — Expected keeps them out of telemetry (issue #416).
         if nested_projects.len() == 1 {
-            return Err((format!(
+            return Err(CommandError::expected(format!(
                 "The project appears to be inside the \"{}\" subfolder. Please select that folder instead.",
                 nested_projects[0]
-            )).into());
+            )));
         } else if nested_projects.len() > 1 {
-            return Err((format!(
+            return Err(CommandError::expected(format!(
                 "This folder contains multiple projects inside it: {}. Please select the specific project folder you want to import.",
-                nested_projects.join(", ")
-            )).into());
+                summarize_names(&nested_projects)
+            )));
         }
 
-        return Err(
-            "Selected folder doesn't appear to be a project — no package.json or .html files found."
-                .to_string()
-                .into(),
-        );
+        return Err(CommandError::expected(
+            "Selected folder doesn't appear to be a project — no project files found (package.json, .html, .git, or a language manifest like Cargo.toml, go.mod, pyproject.toml…)."
+        ));
     }
 
     // Canonicalize the path
-    let canonical = dunce::canonicalize(&folder_path).map_err(|e| format!("Invalid path: {e}"))?;
+    let canonical = crate::utils::canonicalize_tagged(&folder_path, "register_external_project")?;
     let canonical_str = canonical.to_string_lossy().to_string();
 
-    // Check if already inside ~/ShipStudio
-    let home = dirs::home_dir().ok_or("Could not find home directory")?;
-    let shipstudio_dir = home.join("ShipStudio");
-    if canonical.starts_with(&shipstudio_dir) {
-        return Err(
-            "This project is already inside ~/ShipStudio. It will appear automatically."
-                .to_string()
-                .into(),
-        );
+    // Reject folders that already live under a projects root (configured or
+    // default) — those are listed automatically and aren't "external".
+    //
+    // Only *direct children* qualify: `list_projects`/`get_dashboard_projects`
+    // scan the projects root one level deep, so a folder nested deeper is never
+    // discovered. Refusing it with "it will appear automatically" left those
+    // projects permanently invisible, with no way to add them (issue #747) —
+    // they fall through to normal external registration instead, which does
+    // list them.
+    // The root folder itself is a container, never a project.
+    if is_projects_root(&canonical) {
+        return Err(CommandError::expected(
+            "That folder is your projects folder itself, not a project. Pick one of the project \
+             folders inside it instead.",
+        ));
+    }
+
+    if is_direct_child_of_projects_root(&canonical) {
+        if crate::commands::projects::restore_removed_project(&canonical)? {
+            return Ok(Some(canonical_str));
+        }
+
+        return Err(CommandError::expected(
+            "This project is already inside your projects folder. It will appear automatically.",
+        ));
     }
 
     // Check if already registered
@@ -194,7 +301,9 @@ pub async fn register_external_project(app: AppHandle) -> Result<Option<String>,
             .map(|c| c == canonical)
             .unwrap_or(false)
     }) {
-        return Err(("This project is already registered.".to_string()).into());
+        return Err(CommandError::expected(
+            "This project is already registered.",
+        ));
     }
 
     // Register
@@ -289,6 +398,10 @@ fn looks_like_project_root(path: &Path) -> bool {
     if !path.is_dir() {
         return false;
     }
+    // Never the home directory or above it, regardless of markers (#345).
+    if crate::utils::is_forbidden_project_root(path) {
+        return false;
+    }
     const MARKERS: &[&str] = &[
         ".git",
         "package.json",
@@ -303,18 +416,21 @@ fn looks_like_project_root(path: &Path) -> bool {
         "composer.json",
         "index.html",
     ];
-    // Mirror register_external_project's picker check: any .html file counts as a
-    // project, so static sites whose entry isn't index.html still auto-register.
-    MARKERS.iter().any(|m| path.join(m).exists()) || crate::commands::projects::has_html_files(path)
+    // Mirror register_external_project's picker check: any .html file (root or
+    // Vercel-style public/) counts as a project, so static sites whose entry
+    // isn't a root index.html still auto-register.
+    MARKERS.iter().any(|m| path.join(m).exists())
+        || crate::commands::projects::static_site_dir(path).is_some()
 }
 
 /// Register an external project by path (no folder picker dialog).
 ///
 /// Called automatically when a project outside ~/ShipStudio is opened
 /// (e.g., via session restore or URL params) to ensure backend commands
-/// don't fail with "Security error: path is outside ShipStudio directory".
+/// don't fail with "Security error: path is outside the projects directory".
 ///
-/// Returns Ok(true) if newly registered, Ok(false) if already registered or inside ~/ShipStudio.
+/// Returns Ok(true) if newly registered, Ok(false) if already registered or
+/// inside an approved projects root.
 #[tauri::command]
 #[tracing::instrument(skip(app))]
 pub async fn ensure_external_project_registered(
@@ -322,17 +438,25 @@ pub async fn ensure_external_project_registered(
     path: String,
 ) -> Result<bool, CommandError> {
     let canonical =
-        dunce::canonicalize(Path::new(&path)).map_err(|e| format!("Invalid path: {e}"))?;
+        crate::utils::canonicalize_tagged(Path::new(&path), "ensure_external_project_registered")?;
 
-    // Skip if already inside ~/ShipStudio
-    let home = dirs::home_dir().ok_or("Could not find home directory")?;
-    let shipstudio_dir = home.join("ShipStudio");
-    if canonical.starts_with(&shipstudio_dir) {
+    // Projects inside a configured or default root are already trusted by
+    // validate_project_path and listed automatically. The asset protocol has a
+    // separate runtime scope, though, so grant access to this project directory
+    // without exposing the entire configured root.
+    if crate::utils::allowed_project_roots()
+        .iter()
+        .any(|root| canonical.starts_with(root))
+    {
+        grant_asset_scope(&app, &canonical);
         return Ok(false);
     }
 
     // Skip if already registered
     if is_registered_external_path(&canonical)? {
+        // Re-apply the runtime scope in case this project was registered after
+        // startup or the current webview was recreated.
+        grant_asset_scope(&app, &canonical);
         return Ok(false);
     }
 
@@ -343,11 +467,14 @@ pub async fn ensure_external_project_registered(
     // only auto-register paths that actually look like a project root. The
     // picker flow remains the way to add anything that doesn't.
     if !looks_like_project_root(&canonical) {
-        return Err(format!(
+        // A by-design security refusal, not a malfunction — Expected keeps it
+        // out of bug telemetry (issue #598, same classification #416 applied
+        // to the folder-picker guidance branches in this file). Serializes
+        // identically to Other, so the frontend sees the same message.
+        return Err(CommandError::expected(format!(
             "Refusing to auto-register '{}': it does not look like a project directory. Add it via the folder picker instead.",
             canonical.display()
-        )
-        .into());
+        )));
     }
 
     // Register it
@@ -374,8 +501,7 @@ pub async fn ensure_external_project_registered(
 #[tauri::command]
 #[tracing::instrument]
 pub async fn is_project_external(path: String) -> Result<bool, CommandError> {
-    let canonical =
-        dunce::canonicalize(Path::new(&path)).map_err(|e| format!("Invalid path: {e}"))?;
+    let canonical = crate::utils::canonicalize_tagged(Path::new(&path), "is_project_external")?;
 
     let config = load_config()?;
     for project in &config.projects {
@@ -391,8 +517,54 @@ pub async fn is_project_external(path: String) -> Result<bool, CommandError> {
 
 #[cfg(test)]
 mod tests {
-    use super::looks_like_project_root;
+    use super::{is_any_of_roots, is_direct_child_of_any, looks_like_project_root};
     use std::fs;
+    use std::path::{Path, PathBuf};
+
+    // Issue #747: the "already inside your projects folder, it will appear
+    // automatically" refusal must only cover folders the single-level dashboard
+    // scan actually lists — deeper ones need external registration to show up.
+    #[test]
+    fn only_direct_children_count_as_inside_a_projects_root() {
+        let roots = vec![PathBuf::from("/Users/me/ShipStudio")];
+        assert!(is_direct_child_of_any(
+            Path::new("/Users/me/ShipStudio/my-app"),
+            &roots
+        ));
+        assert!(!is_direct_child_of_any(
+            Path::new("/Users/me/ShipStudio/clients/my-app"),
+            &roots
+        ));
+        // The root itself and unrelated paths aren't direct children either.
+        assert!(!is_direct_child_of_any(
+            Path::new("/Users/me/ShipStudio"),
+            &roots
+        ));
+        assert!(!is_direct_child_of_any(
+            Path::new("/Users/me/other"),
+            &roots
+        ));
+        assert!(!is_direct_child_of_any(Path::new("/"), &roots));
+    }
+
+    // The #747 direct-child narrowing must not leave the projects root itself
+    // registerable — a separate guard covers it.
+    #[test]
+    fn the_projects_root_itself_is_still_refused() {
+        let roots = vec![PathBuf::from("/Users/me/ShipStudio")];
+        assert!(is_any_of_roots(Path::new("/Users/me/ShipStudio"), &roots));
+        // Children — direct or deeper — are not the root and stay registerable
+        // by this predicate.
+        assert!(!is_any_of_roots(
+            Path::new("/Users/me/ShipStudio/my-app"),
+            &roots
+        ));
+        assert!(!is_any_of_roots(
+            Path::new("/Users/me/ShipStudio/clients/my-app"),
+            &roots
+        ));
+        assert!(!is_any_of_roots(Path::new("/Users/me/other"), &roots));
+    }
 
     #[test]
     fn rejects_sensitive_non_project_dirs() {
@@ -421,5 +593,22 @@ mod tests {
         let missing = std::env::temp_dir().join("ss-audit-missing-xyz");
         let _ = fs::remove_dir_all(&missing);
         assert!(!looks_like_project_root(&missing));
+    }
+
+    // #826: an unbounded name list flooded the guidance message (and the
+    // truncated copy no longer matched the frontend's Expected-refusal phrase).
+    #[test]
+    fn summarize_names_caps_long_lists() {
+        let few: Vec<String> = ["api", "web"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(super::summarize_names(&few), "api, web");
+
+        let many: Vec<String> = (0..40).map(|i| format!("pkg{i}")).collect();
+        let summary = super::summarize_names(&many);
+        assert!(
+            summary.starts_with("pkg0, pkg1, pkg2, pkg3, pkg4,"),
+            "{summary}"
+        );
+        assert!(summary.ends_with("and 35 more"), "{summary}");
+        assert!(!summary.contains("pkg5,"), "{summary}");
     }
 }

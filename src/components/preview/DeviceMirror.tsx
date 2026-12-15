@@ -19,6 +19,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Tabs, TabsList, TabsTab } from '../primitives/Tabs';
 import { logger } from '../../lib/logger';
 import {
   startMobilePreview,
@@ -41,13 +42,15 @@ import {
 } from '../../lib/mobile';
 import { usePolling } from '../../hooks/usePolling';
 import { checkDependenciesInstalled } from '../../lib/project';
-import { attachPtySession, writePtySession } from '../../lib/ptySession';
+import { attachPtySession, writePtySessionLogged } from '../../lib/ptySession';
 import { getWindowLabel } from '../../lib/window';
-import { ResetIcon, ChevronIcon } from '../icons';
+import { ResetIcon, ChevronIcon } from '@/components/icons';
 import { Button } from '../primitives/Button';
+import { IconButton } from '../primitives/IconButton';
 import { Spinner } from '../primitives/Spinner';
 import { BuildTerminal } from '../terminal/BuildTerminal';
 import { AndroidMirrorStage } from './AndroidMirrorStage';
+import { asCommandError, formatCommandError } from '../../lib/errors';
 
 interface DeviceMirrorProps {
   /** Project name, for guidance copy. */
@@ -155,6 +158,9 @@ export function DeviceMirror({ projectName, projectPath, onSendToAgent }: Device
   // because the connect effect's stable-timer closes over it; a forward reference
   // would also trip the react-hooks immutability rule.
   const healAttemptsRef = useRef(0);
+  // Last connect-flow failure (formatted) — cited by the heal loop's give-up
+  // message so the user sees the concrete cause, not just "lost connection".
+  const lastConnectErrorRef = useRef<string | null>(null);
 
   // Accumulated build-log tail + a mirror of launchStatus, both read inside the
   // output handler (which must stay identity-stable so BuildTerminal's setup
@@ -283,10 +289,12 @@ export function DeviceMirror({ projectName, projectPath, onSendToAgent }: Device
         void resolveBuild(platform, info.udid, info.launch_status);
       } catch (err) {
         if (cancelled) return;
-        logger.error('[DeviceMirror] failed', {
-          error: err instanceof Error ? err.message : String(err),
-        });
-        setErrorMsg(err instanceof Error ? err.message : String(err));
+        const detail = formatCommandError(asCommandError(err));
+        logger.error('[DeviceMirror] failed', { error: detail });
+        // Remembered so the heal-loop's give-up message can cite the last
+        // concrete failure instead of a bare "lost connection".
+        lastConnectErrorRef.current = detail;
+        setErrorMsg(detail);
         setStatus('error');
       }
     };
@@ -338,7 +346,12 @@ export function DeviceMirror({ projectName, projectPath, onSendToAgent }: Device
     if (healTimerRef.current !== null) return; // a heal is already pending
     if (healAttemptsRef.current >= MAX_HEAL_ATTEMPTS) {
       // Mirror won't come back on its own — stop looping and let the user act.
-      setErrorMsg('Lost the connection to the device mirror.');
+      const lastError = lastConnectErrorRef.current;
+      setErrorMsg(
+        `Lost the connection to the device mirror after ${MAX_HEAL_ATTEMPTS} reconnect attempts` +
+          `${lastError ? ` (last error: ${lastError})` : ' (the mirror stream kept dropping)'}. ` +
+          'Try restarting the preview.'
+      );
       setStatus('error');
       return;
     }
@@ -361,7 +374,7 @@ export function DeviceMirror({ projectName, projectPath, onSendToAgent }: Device
   // `react-native run-ios`) and `flutter run` all reload on an 'r' keystroke. We
   // write it straight to the build PTY the app is running in.
   const reloadApp = useCallback(() => {
-    void writePtySession(buildSessionId(projectPath), 'r');
+    writePtySessionLogged(buildSessionId(projectPath), 'r');
   }, [projectPath]);
 
   // Settle the build verdict. 'launched' is ground truth — the app is actually on
@@ -526,14 +539,14 @@ export function DeviceMirror({ projectName, projectPath, onSendToAgent }: Device
   ) => (
     <div className="preview-install-prompt">
       <h3>{heading}</h3>
-      <p className="hint">{detail}</p>
-      {extra && <p className="hint">{extra}</p>}
+      <p className="text-style-hint">{detail}</p>
+      {extra && <p className="text-style-hint">{extra}</p>}
       {setup && onSendToAgent && (
-        <Button variant="primary" size="sm" onClick={() => handleAgentSetup(setup)}>
+        <Button variant="primary" onClick={() => handleAgentSetup(setup)}>
           Set up with AI
         </Button>
       )}
-      <Button variant="secondary" size="sm" onClick={restart}>
+      <Button variant="secondary" onClick={restart}>
         <ResetIcon size={14} /> Try again
       </Button>
     </div>
@@ -587,19 +600,16 @@ export function DeviceMirror({ projectName, projectPath, onSendToAgent }: Device
       <div className="device-mirror">
         <div className="device-mirror-toolbar">
           {showPicker && (
-            <div className="device-mirror-platform" role="group" aria-label="Preview platform">
-              {(['ios', 'android'] as const).map((p) => (
-                <button
-                  key={p}
-                  type="button"
-                  className={`device-mirror-platform-btn${activePlatform === p ? ' active' : ''}`}
-                  aria-pressed={activePlatform === p}
-                  onClick={() => switchPlatform(p)}
-                >
-                  {p === 'ios' ? 'iOS' : 'Android'}
-                </button>
-              ))}
-            </div>
+            <Tabs
+              value={activePlatform}
+              mode="navigation"
+              onValueChange={(next) => switchPlatform(next as Platform)}
+            >
+              <TabsList aria-label="Preview platform">
+                <TabsTab value="ios">iOS</TabsTab>
+                <TabsTab value="android">Android</TabsTab>
+              </TabsList>
+            </Tabs>
           )}
           <span className="device-mirror-label">
             {mirror.device_name
@@ -607,11 +617,11 @@ export function DeviceMirror({ projectName, projectPath, onSendToAgent }: Device
               : `${PLATFORM_COPY[activePlatform].device} · live`}
           </span>
           {launchStatus === 'launched' && buildAlive && (
-            <Button variant="ghost" size="sm" onClick={reloadApp}>
+            <Button variant="ghost" size="compact" onClick={reloadApp}>
               <ResetIcon size={14} /> Reload
             </Button>
           )}
-          <Button variant="ghost" size="sm" onClick={restart}>
+          <Button variant="ghost" size="compact" onClick={restart}>
             <ResetIcon size={14} /> Restart
           </Button>
         </div>
@@ -662,23 +672,24 @@ export function DeviceMirror({ projectName, projectPath, onSendToAgent }: Device
                 <span className="device-mirror-build-title">{summary}</span>
               </button>
               {launchStatus === 'failed' && onSendToAgent && (
-                <button
-                  type="button"
-                  className="device-mirror-build-send"
+                <Button
+                  variant="secondary"
+                  size="compact"
                   onClick={() => void sendBuildToAgent()}
                   title="Send the build error to the active agent"
                 >
                   Send to agent
-                </button>
+                </Button>
               )}
-              <button
-                type="button"
-                className={`device-mirror-build-chevron${buildOpen ? ' open' : ''}`}
+              <IconButton
+                variant="ghost"
+                size="compact"
+                className={buildOpen ? 'device-mirror-build-chevron-open' : undefined}
                 onClick={() => setBuildOpen((o) => !o)}
+                title={buildOpen ? 'Collapse build log' : 'Expand build log'}
                 aria-label={buildOpen ? 'Collapse build log' : 'Expand build log'}
-              >
-                <ChevronIcon size={14} />
-              </button>
+                icon={<ChevronIcon size={14} />}
+              />
             </div>
             {needsInstall && (
               <p className="device-mirror-build-hint">
@@ -727,7 +738,7 @@ export function DeviceMirror({ projectName, projectPath, onSendToAgent }: Device
   return (
     <div className="preview-loading">
       <Spinner />
-      <span className="hint">{PLATFORM_COPY[platform ?? 'ios'].startHint}</span>
+      <span className="text-style-hint">{PLATFORM_COPY[platform ?? 'ios'].startHint}</span>
     </div>
   );
 }

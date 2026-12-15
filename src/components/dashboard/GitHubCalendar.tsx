@@ -10,14 +10,44 @@
 
 import { useState, useEffect, useCallback, memo } from 'react';
 import { GitHubCalendar as GitHubCalendarLib } from 'react-github-calendar';
-import { Tooltip } from 'react-tooltip';
-import 'react-tooltip/dist/react-tooltip.css';
-import { EyeOffIcon } from '../icons';
+import { EyeOffIcon } from '@/components/icons';
+import { Tooltip } from '../primitives/Tooltip';
 
 interface Activity {
   date: string;
   count: number;
   level: number;
+}
+
+/** The activity shape react-github-calendar hands to — and expects back from — `transformData`. */
+type CalendarActivity = { date: string; count: number; level: 0 | 1 | 2 | 3 | 4 };
+
+/**
+ * A full year of zero-count days, used when the contributions fetch comes
+ * back empty.
+ *
+ * react-activity-calendar throws `Activity data must not be empty.` from
+ * inside its render when handed a zero-length array — a transient API
+ * failure, a rate limit, or an account with no activity for the requested
+ * year would therefore crash the whole app to the error boundary rather than
+ * degrade (issue #721). Handing it a valid all-zero year keeps it renderable
+ * while the caller keeps the skeleton on top of it.
+ *
+ * Mirrors react-activity-calendar's own internal `generateEmptyData()`.
+ */
+export function placeholderYearActivity(year: number): CalendarActivity[] {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const days: CalendarActivity[] = [];
+  const cursor = new Date(year, 0, 1);
+  while (cursor.getFullYear() === year) {
+    days.push({
+      date: `${year}-${pad(cursor.getMonth() + 1)}-${pad(cursor.getDate())}`,
+      count: 0,
+      level: 0,
+    });
+    cursor.setDate(cursor.getDate() + 1);
+  }
+  return days;
 }
 
 interface GitHubCalendarProps {
@@ -31,8 +61,19 @@ interface GitHubCalendarProps {
   onHide?: () => void;
 }
 
-// Custom theme using app colors
+// Custom theme using app colors.
+//
+// BOTH `light` and `dark` MUST be provided as explicit 5-color hex scales, even
+// though we only ever render `colorScheme="dark"`. react-activity-calendar fills
+// any missing scale from its own default, and that default is generated with
+// `color-mix(in oklab, …)`. It mutates the passed-in theme object to cache that
+// scale, then re-validates it on a later render via `CSS.supports('color', …)`.
+// macOS 12 ships Safari 15, which predates `color-mix()` — so the check returns
+// false and the library throws "Invalid color …", white-screening the whole app
+// a few seconds after launch (once the calendar data loads and it re-renders).
+// Supplying both scales as plain hex keeps the library off every color-mix path.
 const theme = {
+  light: ['#ebedf0', '#9be9a8', '#40c463', '#30a14e', '#216e39'],
   dark: ['#2d2d2d', '#0e4429', '#006d32', '#26a641', '#54e36e'],
 };
 
@@ -68,9 +109,9 @@ function CalendarSkeleton() {
 // Stable renderBlock callback — avoids creating a new function reference every render,
 // which would cause react-github-calendar to re-render all 365+ SVG blocks.
 const renderBlock = (block: React.ReactElement, activity: Activity) => (
-  <g data-tooltip-id="github-calendar-tooltip" data-tooltip-content={formatTooltip(activity)}>
-    {block}
-  </g>
+  <Tooltip content={formatTooltip(activity)} delayMs={50}>
+    <g>{block}</g>
+  </Tooltip>
 );
 
 export const GitHubCalendar = memo(function GitHubCalendar({
@@ -90,12 +131,19 @@ export const GitHubCalendar = memo(function GitHubCalendar({
   // Stable transformData callback — prevents the library from re-fetching/re-processing
   // data on every parent re-render (unstable function refs trigger library effects).
   const handleTransformData = useCallback(
-    (data: Array<{ date: string; count: number; level: 0 | 1 | 2 | 3 | 4 }>) => {
+    (data: CalendarActivity[]) => {
+      if (data.length === 0) {
+        // No contributions came back (transient API failure, rate limit, or
+        // an account with nothing in this year). Stay in the loading state —
+        // the calendar keeps rendering, but off a placeholder year, because
+        // an empty array makes the library throw during render (issue #721).
+        return placeholderYearActivity(currentYear);
+      }
       // Called when data is loaded
       setDataLoaded(true);
       return data;
     },
-    []
+    [currentYear]
   );
 
   // Only hide after auth check is DONE and confirmed NOT authenticated
@@ -126,9 +174,9 @@ export const GitHubCalendar = memo(function GitHubCalendar({
             colorScheme="dark"
             theme={theme}
             blockSize={12}
-            blockMargin={4}
-            blockRadius={3}
-            fontSize={12}
+            blockMargin={2}
+            blockRadius={4}
+            fontSize={10}
             showColorLegend={false}
             showTotalCount={false}
             year={currentYear}
@@ -137,7 +185,6 @@ export const GitHubCalendar = memo(function GitHubCalendar({
           />
         </div>
       )}
-      <Tooltip id="github-calendar-tooltip" className="github-calendar-tooltip" />
     </div>
   );
 });

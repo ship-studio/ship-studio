@@ -68,6 +68,11 @@ let consoleEntries: ConsoleEntry[] = [];
 let networkEntries: NetworkEntry[] = [];
 let domSnapshot: DomSnapshot | null = null;
 let consoleId = 0;
+// Whether the Elements view wants live DOM snapshots. The shim's mutation
+// observer only runs while subscribed (serializing the tree on every mutation
+// burst is too expensive to leave on invisibly); a freshly loaded document
+// starts unsubscribed, so we re-arm it on the shim's 'ready' beacon.
+let domSubscriptionActive = false;
 
 const listeners = new Set<() => void>();
 const notify = () => {
@@ -82,8 +87,28 @@ const notify = () => {
 const isPreviewOrigin = (origin: string) =>
   /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
 
+/** When set, this is the ONE preview frame the host talks to: only its
+ *  telemetry is collected, only it is asked for DOM snapshots, and only it
+ *  executes agent actions (see `execPreviewAction`). The breakpoint canvas
+ *  runs several preview frames at once; without this the inspector would
+ *  interleave four copies of every console line, pay for four DOM
+ *  serializations, and the agent would click four times. Null (focus mode,
+ *  where there is only one preview frame) accepts every preview-origin
+ *  frame. */
+let inspectSource: Window | null = null;
+
+/**
+ * The frame the host is talking to, or null in focus mode ("whichever preview
+ * frame is there"). Exported so the agent's action channel targets the same
+ * frame the inspector reads — a canvas where the agent clicks in a frame the
+ * user isn't in, and reports back what a different frame answered, is worse
+ * than no canvas at all.
+ */
+export const getInspectSource = (): Window | null => inspectSource;
+
 const handleMessage = (event: MessageEvent) => {
   if (!isPreviewOrigin(event.origin)) return;
+  if (inspectSource && event.source !== inspectSource) return;
   const data = event.data as ShimMessage | null;
   if (!data || typeof data !== 'object' || data.source !== CHANNEL) return;
 
@@ -93,6 +118,9 @@ const handleMessage = (event: MessageEvent) => {
       networkEntries = [];
       domSnapshot = null;
       consoleId = 0;
+      // A new document just installed the shim (reload/navigation); it starts
+      // unsubscribed, so re-arm live DOM snapshots if Elements is watching.
+      if (domSubscriptionActive) broadcastToPreviews('subscribe-dom-tree');
       notify();
       return;
     }
@@ -157,26 +185,54 @@ if (typeof window !== 'undefined') {
   window.addEventListener('message', handleMessage);
 }
 
-/**
- * Ask any preview iframes to re-serialize and post their DOM tree.
- * Called when the Elements tab activates so the user always sees fresh state.
- */
-const requestDomTree = () => {
+/** Broadcast a host command to any preview iframes. */
+const broadcastToPreviews = (type: string) => {
+  if (inspectSource) {
+    try {
+      inspectSource.postMessage({ source: HOST_CHANNEL, type }, '*');
+    } catch {
+      // ignore — the frame may have gone away between selection and broadcast
+    }
+    return;
+  }
   if (typeof document === 'undefined') return;
   const iframes = document.querySelectorAll('iframe');
   iframes.forEach((iframe) => {
     try {
-      iframe.contentWindow?.postMessage({ source: HOST_CHANNEL, type: 'request-dom-tree' }, '*');
+      iframe.contentWindow?.postMessage({ source: HOST_CHANNEL, type }, '*');
     } catch {
       // ignore — cross-origin frames may not allow postMessage in some setups
     }
   });
 };
 
+/**
+ * Ask any preview iframes to re-serialize and post their DOM tree.
+ * Called when the Elements tab activates so the user always sees fresh state.
+ */
+const requestDomTree = () => broadcastToPreviews('request-dom-tree');
+
 /* All store methods are arrow properties (not method shorthand) so
    that references like `inspectStore.subscribe` passed into
    useSyncExternalStore can't drift from `this`. The store has no
    instance state anyway — it closes over module-level vars. */
+/**
+ * Point the inspector at one preview frame (or `null` for "whichever preview
+ * frame is talking"). Switching frames clears the captured entries — they
+ * described a different document — and re-arms the DOM subscription on the new
+ * frame if Elements is watching.
+ */
+export const setInspectSource = (win: Window | null): void => {
+  if (inspectSource === win) return;
+  inspectSource = win;
+  consoleEntries = [];
+  networkEntries = [];
+  domSnapshot = null;
+  consoleId = 0;
+  if (domSubscriptionActive) broadcastToPreviews('subscribe-dom-tree');
+  notify();
+};
+
 export const inspectStore = {
   subscribe: (listener: () => void): (() => void) => {
     listeners.add(listener);
@@ -198,4 +254,10 @@ export const inspectStore = {
     notify();
   },
   refreshDom: requestDomTree,
+  /** Turn live DOM snapshots on/off (Elements view visible/hidden). */
+  setDomSubscription: (active: boolean) => {
+    if (domSubscriptionActive === active) return;
+    domSubscriptionActive = active;
+    broadcastToPreviews(active ? 'subscribe-dom-tree' : 'unsubscribe-dom-tree');
+  },
 };

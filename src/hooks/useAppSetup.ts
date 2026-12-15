@@ -22,7 +22,34 @@ import { initDefaultAgent } from '../lib/agent';
 import { getWindowLabel } from '../lib/window';
 import { invoke } from '@tauri-apps/api/core';
 import { logger } from '../lib/logger';
+import { basename } from '../lib/paths';
+import { withTimeout } from '../lib/withTimeout';
 import type { AppView } from '../lib/types';
+import type { WorkspaceTab } from '../components/workspace/workspaceViewState';
+
+/**
+ * Boot gates must never hang: each startup await below is capped so a stuck
+ * Tauri invoke (e.g. a CLI probe wedged on a broken PATH or network mount)
+ * becomes a rejection that routes to onboarding instead of an eternal
+ * spinner (#173). Timeouts are generous — these normally settle in <1s.
+ *
+ * Must comfortably exceed the backend's own worst case (~10s of internally
+ * bounded probes in get_full_setup_status, plus Windows' cmd.exe hop per
+ * subprocess) — a frontend gate tighter than the backend's own budget dumps
+ * fully-set-up users into onboarding (issue #272).
+ */
+const BOOT_GATE_TIMEOUT_MS = 20_000;
+/** CLI status refresh spawns gh/agent subprocesses — give it a bit longer. */
+const CLI_REFRESH_TIMEOUT_MS = 20_000;
+
+const BOOT_PROGRESS = {
+  initial: 0,
+  defaultAgent: 20,
+  setupProbe: 50,
+  fullSetup: 70,
+  cliStatuses: 90,
+  complete: 100,
+} as const;
 
 export interface UseAppSetupParams {
   view: AppView;
@@ -30,6 +57,8 @@ export interface UseAppSetupParams {
   initialProjectPath?: string | null;
   setCurrentProject: (project: Project | null) => void;
   setDevServerPort: (port: number, projectPath?: string) => void;
+  setWorkspaceTab: (tab: WorkspaceTab) => void;
+  setIsPreviewHidden: (hidden: boolean) => void;
   handleSelectProject: (project: Project) => Promise<void>;
   refreshAllCliStatuses: () => Promise<void>;
   setProjectGitHubStatus: (status: ProjectGitHubStatus | null) => void;
@@ -43,6 +72,8 @@ export function useAppSetup({
   initialProjectPath,
   setCurrentProject,
   setDevServerPort,
+  setWorkspaceTab,
+  setIsPreviewHidden,
   handleSelectProject,
   refreshAllCliStatuses,
   setProjectGitHubStatus,
@@ -53,6 +84,7 @@ export function useAppSetup({
   const autoOpenAttemptedRef = useRef(false);
 
   const [projectsLoading, setProjectsLoading] = useState(true);
+  const [bootProgress, setBootProgress] = useState<number>(BOOT_PROGRESS.initial);
 
   // Background verification for optimistic loading
   const verifySetupInBackground = async () => {
@@ -78,46 +110,90 @@ export function useAppSetup({
 
   const checkSetup = useCallback(async (forceFullCheck = false) => {
     setView('loading');
+    setBootProgress(BOOT_PROGRESS.initial);
     try {
       // Hydrate default agent cache from backend
-      const defaultAgent = await fetchDefaultAgentId();
+      const defaultAgent = await withTimeout(
+        fetchDefaultAgentId(),
+        BOOT_GATE_TIMEOUT_MS,
+        'Default agent lookup'
+      );
       initDefaultAgent(defaultAgent);
+      setBootProgress(BOOT_PROGRESS.defaultAgent);
+
+      // Always boot straight into the projects view — and, because the active
+      // account is persisted, into the user's last-used workspace. The picker
+      // is never forced at startup; it's reachable on demand via "Switch
+      // Workspace". This keeps launch identical to the pre-Workspaces flow for
+      // the ~80% of users who only ever have the Default workspace, and gives
+      // multi-workspace users Slack-style "open where you left off" behavior.
+      const postSetupView: AppView = 'projects';
 
       // Fast path: if setup was previously completed, try quick check first
       if (!forceFullCheck) {
-        const quickCheck = await quickSetupCheck();
+        const quickCheck = await withTimeout(
+          quickSetupCheck(),
+          BOOT_GATE_TIMEOUT_MS,
+          'Quick setup check'
+        );
+        setBootProgress(BOOT_PROGRESS.setupProbe);
         if (quickCheck.setupCompleteCached && quickCheck.allPresent) {
           // Setup was completed before and all binaries still exist
-          // Show projects immediately, verify auth in background
+          // Show projects/account picker immediately, verify auth in background
           // Use functional update to avoid overwriting HMR recovery's 'workspace' view
           setView((currentView) =>
-            currentView === 'loading' || currentView === 'onboarding' ? 'projects' : currentView
+            currentView === 'loading' || currentView === 'onboarding' ? postSetupView : currentView
           );
+          setBootProgress(BOOT_PROGRESS.complete);
           void verifySetupInBackground();
           return;
         }
       }
 
-      // Slow path: full setup check (first launch or something missing)
-      const setupStatus = await getFullSetupStatus();
-
-      // Check and set all CLI states atomically
-      await refreshAllCliStatuses();
+      // Slow path: full setup check (first launch or something missing).
+      // getFullSetupStatus() and refreshAllCliStatuses() each shell out to a
+      // handful of CLIs independently and neither's result feeds the other,
+      // but they used to be awaited back-to-back — on a real machine that
+      // was ~1.7s then ~3s+ in series, all of it spent on the blocking
+      // 'loading' view. Run them concurrently instead: total wait becomes
+      // the slower of the two rather than the sum (measured ~1.7s+3.1s=4.8s
+      // sequential vs ~3.1s concurrent for a representative run).
+      //
+      // Each still reports its own boot-progress step as it lands, so the
+      // loading bar keeps advancing in two stages rather than jumping once
+      // at the end; concurrency means they can arrive in either order.
+      const [setupStatus] = await Promise.all([
+        withTimeout(getFullSetupStatus(), BOOT_GATE_TIMEOUT_MS, 'Full setup status').then(
+          (result) => {
+            setBootProgress(BOOT_PROGRESS.fullSetup);
+            return result;
+          }
+        ),
+        withTimeout(refreshAllCliStatuses(), CLI_REFRESH_TIMEOUT_MS, 'CLI status refresh').then(
+          (result) => {
+            setBootProgress(BOOT_PROGRESS.cliStatuses);
+            return result;
+          }
+        ),
+      ]);
 
       // Use full setup status to determine if onboarding is needed
       if (setupStatus.allReady) {
         // Persist setup complete for existing users upgrading to this version
         // (they already completed onboarding but don't have the cached state yet)
         void markSetupComplete();
+        setBootProgress(BOOT_PROGRESS.complete);
         // Use functional update to avoid overwriting HMR recovery's 'workspace' view
         setView((currentView) =>
-          currentView === 'loading' || currentView === 'onboarding' ? 'projects' : currentView
+          currentView === 'loading' || currentView === 'onboarding' ? postSetupView : currentView
         );
       } else {
+        setBootProgress(BOOT_PROGRESS.complete);
         setView('onboarding');
       }
     } catch (error) {
       logger.error('Failed to check prerequisites', { error });
+      setBootProgress(BOOT_PROGRESS.complete);
       setView('onboarding');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- runs once on mount; refreshAllCliStatuses and verifySetupInBackground are stable
@@ -178,7 +254,9 @@ export function useAppSetup({
           });
 
           // Restore UI state without restarting dev server
-          const projectName = storedProjectPath.split('/').pop() || 'Project';
+          setWorkspaceTab('preview');
+          setIsPreviewHidden(false);
+          const projectName = basename(storedProjectPath) || 'Project';
           setCurrentProject({
             name: projectName,
             path: storedProjectPath,
@@ -236,7 +314,7 @@ export function useAppSetup({
       // Store the project path for HMR recovery (before any async work)
       sessionStorage.setItem(storageKey, initialProjectPath);
 
-      const projectName = initialProjectPath.split('/').pop() || 'Project';
+      const projectName = basename(initialProjectPath) || 'Project';
       const project: Project = {
         name: projectName,
         path: initialProjectPath,
@@ -267,5 +345,6 @@ export function useAppSetup({
   return {
     projectsLoading,
     setProjectsLoading,
+    bootProgress,
   };
 }

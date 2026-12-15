@@ -13,6 +13,7 @@
 import { EnvEditor } from './EnvEditor';
 import { LanguagesModal } from './LanguagesModal';
 import { BackupsModal } from './BackupsModal';
+import { DeploymentsModal } from '../hosting/DeploymentsModal';
 import { AssetsPanel } from './AssetsPanel';
 import { EducationOverlay } from '../EducationOverlay';
 import { ScreenshotToast, ScreenshotPreviewModal } from '../preview/ScreenshotPreview';
@@ -25,16 +26,21 @@ import { ProjectSettingsModal } from './ProjectSettingsModal';
 import { ShopifyStoreModal } from '../shopify/ShopifyStoreModal';
 import { GitErrorHandler } from '../branches/GitErrorHandler';
 import { SubmitReviewModal } from '../branches/SubmitReviewModal';
+import { WorktreeCreateModal } from '../branches/WorktreeCreateModal';
 import { ConflictResolutionModal } from '../branches/ConflictResolutionModal';
 import { OnboardingTerminal } from '../setup';
-import { SuccessIcon, InfoIcon, CloseIcon, DownloadIcon, ZapIcon } from '../icons';
+import { DownloadIcon, VercelIcon, ZapIcon } from '@/components/icons';
+import { ToastList } from '../primitives/ToastList';
 import type { Toast } from '../../hooks/useToasts';
 import type { NotificationSettings } from '../../lib/sounds';
 import type { AgentConfig } from '../../lib/agent';
 import type { BranchInfo } from '../../lib/branches';
+import type { WorktreeInfo } from '../../lib/worktrees';
 import type { AuthTerminalConfig, IntegrationState } from '../../hooks/useIntegrationStatus';
 import type { LoadedPlugin } from '../../hooks/usePlugins';
 import { Spinner } from '../primitives/Spinner';
+import { Button } from '../primitives/Button';
+import { ModalFrame } from '../primitives/ModalFrame';
 
 export interface WorkspaceModalsProps {
   // Project context
@@ -131,7 +137,7 @@ export interface WorkspaceModalsProps {
   } | null;
   installTerminalExited: boolean;
   onCloseInstallTerminal: () => void;
-  onInstallTerminalExit: (exitCode: number | null) => void;
+  onInstallTerminalExit: (exitCode: number | null, outputTail: string) => void;
 
   // Dev command modal — read state via useModal('devCommand')
   customDevCommand: string | null;
@@ -145,6 +151,11 @@ export interface WorkspaceModalsProps {
   // Shopify store modal — read state via useModal('shopifyStore')
   isShopifyTheme: boolean;
   onShopifyStoreSaved: () => void;
+
+  // Worktree create modal — read state via useModal('worktreeCreate')
+  currentBranch: string;
+  worktrees: WorktreeInfo[];
+  onWorktreeCreated: (path: string) => void;
 
   // Plugin terminal
   pluginTerminal: { command: string; args: string[]; title: string } | null;
@@ -213,6 +224,9 @@ export function WorkspaceModals({
   isWebProject,
   isShopifyTheme,
   onShopifyStoreSaved,
+  currentBranch,
+  worktrees,
+  onWorktreeCreated,
   pluginTerminal,
   pluginTerminalExited,
   onClosePluginTerminal,
@@ -230,27 +244,29 @@ export function WorkspaceModals({
         onCreatePR={onBackupCreatePR}
       />
 
+      {/* Keyed by path so switching projects remounts it. Every piece of state
+          in there — provider, deployments, selection, build log — belongs to
+          one project, and a remount discards all of it without the component
+          having to remember to. Clearing them by hand left the previous
+          project's deploys on screen under the new project's name whenever a
+          field was missed. */}
+      <DeploymentsModal key={projectPath} projectPath={projectPath} />
+
       <AssetsPanel projectPath={projectPath} />
+
+      <WorktreeCreateModal
+        projectPath={projectPath}
+        currentBranch={currentBranch}
+        branches={branches}
+        worktrees={worktrees}
+        onCreated={onWorktreeCreated}
+      />
 
       {/* Education Mode Overlay */}
       {isEducationMode && <EducationOverlay onClose={onCloseEducation} />}
 
       {/* Toast notifications */}
-      {toasts.length > 0 && (
-        <div className="toast-container">
-          {toasts.map((toast) => (
-            <div key={toast.id} className={`toast toast-${toast.type}`}>
-              <span className="toast-icon">
-                {toast.type === 'success' ? <SuccessIcon size={16} /> : <InfoIcon size={16} />}
-              </span>
-              <span className="toast-message">{toast.message}</span>
-              <button className="toast-close" onClick={() => dismissToast(toast.id)}>
-                <CloseIcon size={14} />
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
+      <ToastList toasts={toasts} onDismiss={dismissToast} />
 
       {/* Screenshot Preview Toast */}
       {screenshotPreviewPath && !showScreenshotModal && (
@@ -303,48 +319,49 @@ export function WorkspaceModals({
 
       {/* Plugin Suggestion Popup */}
       {pluginSuggestion && (
-        <div className="modal-overlay" onClick={onDismissPluginSuggestion}>
-          <div className="modal plugin-suggestion-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="plugin-suggestion-icon">
-              <svg width={26} height={26} viewBox="0 0 76 65" fill="currentColor">
-                <path d="M37.5274 0L75.0548 65H0L37.5274 0Z" />
-              </svg>
-            </div>
-            <h3>Plugin Available</h3>
-            <p className="plugin-suggestion-desc">
-              This project uses <strong>{pluginSuggestion.pluginName}</strong>. Install the plugin
-              to see deployment information.
-            </p>
-            <div className="plugin-suggestion-actions">
-              <button className="plugin-suggestion-dismiss" onClick={onDismissPluginSuggestion}>
-                Not Now
-              </button>
-              <button
-                className="plugin-suggestion-install"
-                disabled={pluginSuggestionInstalling}
-                onClick={onInstallSuggestedPlugin}
-              >
-                {pluginSuggestionInstalling ? (
-                  <>
-                    <Spinner size="sm" />
-                    Installing…
-                  </>
-                ) : (
-                  <>
-                    <DownloadIcon size={14} />
-                    Install Plugin
-                  </>
-                )}
-              </button>
-            </div>
+        <ModalFrame
+          isOpen
+          onClose={onDismissPluginSuggestion}
+          ariaLabel="Plugin Available"
+          className="plugin-suggestion-modal"
+          showCloseButton={false}
+        >
+          <div className="plugin-suggestion-icon">
+            <VercelIcon size={26} />
           </div>
-        </div>
+          <h3>Plugin Available</h3>
+          <p className="plugin-suggestion-desc">
+            This project uses <strong>{pluginSuggestion.pluginName}</strong>. Install the plugin to
+            see deployment information.
+          </p>
+          <div className="plugin-suggestion-actions">
+            <Button variant="secondary" width="fill" onClick={onDismissPluginSuggestion}>
+              Not Now
+            </Button>
+            <Button
+              variant="primary"
+              width="fill"
+              disabled={pluginSuggestionInstalling}
+              onClick={onInstallSuggestedPlugin}
+              leftIcon={
+                pluginSuggestionInstalling ? <Spinner size="sm" /> : <DownloadIcon size={14} />
+              }
+            >
+              {pluginSuggestionInstalling ? 'Installing…' : 'Install Plugin'}
+            </Button>
+          </div>
+        </ModalFrame>
       )}
 
       {/* Auto-Accept Warning Modal */}
       {showAutoAcceptWarning && (
-        <div className="modal-overlay" onClick={onCloseAutoAcceptWarning}>
-          <div className="modal auto-accept-warning-modal" onClick={(e) => e.stopPropagation()}>
+        <ModalFrame
+          isOpen
+          onClose={onCloseAutoAcceptWarning}
+          title="Auto Accept Mode"
+          className="auto-accept-warning-modal"
+        >
+          <div className="auto-accept-warning-body">
             <div className="auto-accept-warning-icon">
               <ZapIcon size={32} />
             </div>
@@ -363,13 +380,15 @@ export function WorkspaceModals({
               <strong>not liable</strong> for any unintended changes or actions taken by the AI.
             </p>
             <div className="modal-actions">
-              <button onClick={onCloseAutoAcceptWarning}>Cancel</button>
-              <button className="btn-warning" onClick={onAcceptAutoAcceptWarning}>
+              <Button variant="secondary" onClick={onCloseAutoAcceptWarning}>
+                Cancel
+              </Button>
+              <Button variant="warning" onClick={onAcceptAutoAcceptWarning}>
                 I understand, enable it
-              </button>
+              </Button>
             </div>
           </div>
-        </div>
+        </ModalFrame>
       )}
 
       {/* Submit for Review Modal */}
@@ -378,7 +397,15 @@ export function WorkspaceModals({
           projectPath={projectPath}
           branchName={showSubmitReview}
           baseBranches={branches
-            .filter((b) => b.isDefault || b.name === 'staging')
+            // Any branch can be a merge target except the PR's own source branch.
+            // Order default/staging first so they remain sensible defaults.
+            .filter((b) => b.name !== showSubmitReview)
+            .slice()
+            .sort(
+              (a, b) =>
+                Number(b.isDefault) - Number(a.isDefault) ||
+                Number(b.name === 'staging') - Number(a.name === 'staging')
+            )
             .map((b) => b.name)}
           aiAvailable={integrations.claude.cliStatus.installed}
           onSuccess={onSubmitReviewSuccess}
@@ -407,6 +434,7 @@ export function WorkspaceModals({
           projectPath={projectPath}
           onClose={onCloseConflictResolution}
           onResolved={onConflictsResolved}
+          onSendToAgent={onSendToClaude}
         />
       )}
 
@@ -416,9 +444,9 @@ export function WorkspaceModals({
           <div className="onboarding-terminal-modal">
             <div className="onboarding-terminal-header">
               <span className="onboarding-terminal-title">GitHub Account</span>
-              <button className="onboarding-terminal-cancel" onClick={onCloseAuthTerminal}>
+              <Button variant="ghost" size="compact" onClick={onCloseAuthTerminal}>
                 Cancel
-              </button>
+              </Button>
             </div>
             <OnboardingTerminal
               command={authTerminalConfig.command}
@@ -438,9 +466,9 @@ export function WorkspaceModals({
               <span className="onboarding-terminal-title">
                 Installing dependencies ({installTerminalConfig.packageManager})
               </span>
-              <button className="onboarding-terminal-cancel" onClick={onCloseInstallTerminal}>
+              <Button variant="ghost" size="compact" onClick={onCloseInstallTerminal}>
                 {installTerminalExited ? 'Close' : 'Cancel'}
-              </button>
+              </Button>
             </div>
             <OnboardingTerminal
               command={installTerminalConfig.packageManager}
@@ -476,9 +504,9 @@ export function WorkspaceModals({
           <div className="onboarding-terminal-modal">
             <div className="onboarding-terminal-header">
               <span className="onboarding-terminal-title">{pluginTerminal.title}</span>
-              <button className="onboarding-terminal-cancel" onClick={onClosePluginTerminal}>
+              <Button variant="ghost" size="compact" onClick={onClosePluginTerminal}>
                 {pluginTerminalExited ? 'Close' : 'Cancel'}
-              </button>
+              </Button>
             </div>
             <OnboardingTerminal
               command={pluginTerminal.command}

@@ -5,13 +5,12 @@
  * - Application views (loading, setup, projects, workspace)
  * - Project management (opening, creating, dev server lifecycle)
  * - Terminal and preview panel coordination
- * - Periodic screenshot capture for thumbnails
  * - Git branch management and status polling
  *
  * ## State Architecture
  *
  * State has been extracted into custom hooks for better organization:
- * - `useToasts` - Toast notification state
+ * - `ToastProvider` / `useToast` - Toast notification state (app-root context)
  * - `useTerminalManagement` - Terminal tabs and session state
  * - `useIntegrationStatus` - GitHub/Claude integration state
  * - `useScreenshotManagement` - Screenshot capture, crop, and thumbnail state
@@ -23,10 +22,9 @@
  * @module App
  */
 
-import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import { useState, useEffect, useRef, useMemo, useCallback, useSyncExternalStore } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { useToasts } from './hooks/useToasts';
 import { useTerminalManagement } from './hooks/useTerminalManagement';
 import { usePlugins } from './hooks/usePlugins';
 import { useIntegrationStatus } from './hooks/useIntegrationStatus';
@@ -40,23 +38,22 @@ import { useBranchManagement } from './hooks/useBranchManagement';
 import { useNotifications } from './hooks/useNotifications';
 import { useProjectLifecycle } from './hooks/useProjectLifecycle';
 import { useAppSetup } from './hooks/useAppSetup';
-import { ProjectsView } from './components/dashboard/ProjectsView';
-import { WorkspaceView } from './components/workspace/WorkspaceView';
-import { WorkspaceSidebar } from './components/workspace/WorkspaceSidebar';
+import { AppViewRouter } from './components/AppViewRouter';
+import { useFindingHandoff } from './hooks/useWorkflowHandoff';
+import { useAccountSelectNavigation } from './hooks/useAccountSelectNavigation';
 import { useProjectRail } from './hooks/useProjectRail';
-import { OnboardingScreen } from './components/setup';
-import { Project } from './lib/project';
+import { useActiveAccount } from './hooks/useActiveAccount';
+import { Project, renameProject, setTerminalState } from './lib/project';
+import { setActiveAccountId, type Account } from './lib/accounts';
 import { markSetupComplete, getDefaultAgentId as fetchDefaultAgentId } from './lib/setup';
 import { initDefaultAgent } from './lib/agent';
 import { sessionRegistry } from './lib/sessionRegistry';
-import { unregisterProjectSession } from './lib/projectSessions';
-import { UpdateBanner } from './components/UpdateBanner';
-import { MonorepoPickerModal } from './components/dashboard/MonorepoPickerModal';
-import { ModalFrame } from './components/primitives/ModalFrame';
-import { Button } from './components/primitives/Button';
-import { Spinner } from './components/primitives/Spinner';
-import { ToastContext } from './contexts/ToastContext';
+import { useCloseProject } from './hooks/useCloseProject';
+import { useProjectsViewCallbacks } from './hooks/useProjectsViewCallbacks';
+import { QuitConfirmModal } from './components/QuitConfirmModal';
+import { ToastProvider, useToast } from './contexts/ToastContext';
 import { ModalProvider, useModal } from './contexts/ModalContext';
+import { AgentBridgeProvider } from './contexts/AgentBridgeContext';
 import { CommandPaletteHost } from './components/CommandPalette/CommandPaletteHost';
 import { AppGlobalModals } from './components/AppGlobalModals';
 import {
@@ -65,20 +62,33 @@ import {
   useSetPaletteContext,
 } from './components/CommandPalette/paletteContext';
 import { useAppCommands } from './commands/useAppCommands';
+import { useWorkflowCommands } from './commands/useWorkflowCommands';
 import { useProjectNumberShortcuts } from './hooks/useProjectNumberShortcuts';
-import { SuccessIcon, InfoIcon, CloseIcon } from './components/icons';
+import { useWorkspaceNumberShortcuts } from './hooks/useWorkspaceNumberShortcuts';
+import { TooltipProvider } from './components/primitives/Tooltip';
+import { DevDesignSystemTools } from './components/design-system/DevDesignSystemTools';
 import { logger } from './lib/logger';
-import { trackEvent, setActiveProject, trackPageview } from './lib/analytics';
-import { endProjectSession } from './lib/session';
+import { asCommandError, formatCommandError } from './lib/errors';
+import { trackEvent, trackPageview } from './lib/analytics';
+import {
+  getSnapshot as getWorkflowsSnapshot,
+  subscribe as subscribeWorkflows,
+  unreadCount,
+} from './lib/workflowsStore';
+import { useCompactWorkspaceToolbar } from './hooks/useCompactWorkspaceToolbar';
 import { installAppLifecycleTracking, quitAppWithTracking } from './lib/appLifecycle';
 import type { AppView } from './lib/types';
 import './styles/index.css';
 
-// Initialize logger
-logger.init();
-
-// Track app launch
-void trackEvent('app_launched', { $screen_name: 'Dashboard' });
+// Boot-path guard: a throw at module scope would leave a black window (#173),
+// because this runs before ErrorBoundary exists. Logger/analytics are
+// nice-to-have — they must never prevent React from mounting.
+try {
+  logger.init();
+  void trackEvent('app_launched', { $screen_name: 'Dashboard' });
+} catch (err) {
+  console.error('[Ship Studio] Module-scope init failed', err);
+}
 
 /** Props for the App component */
 interface AppProps {
@@ -92,25 +102,40 @@ interface AppProps {
  * without crashing. The actual app body lives in `AppContents`.
  */
 function App({ initialProjectPath }: AppProps) {
+  useEffect(() => {
+    const suppressNativeContextMenu = (event: MouseEvent) => event.preventDefault();
+    document.addEventListener('contextmenu', suppressNativeContextMenu, true);
+    return () => document.removeEventListener('contextmenu', suppressNativeContextMenu, true);
+  }, []);
+
   return (
-    <ModalProvider>
-      <PaletteContextProvider>
-        <AppContents initialProjectPath={initialProjectPath} />
-        <CommandPaletteHost />
-        <AppGlobalModals />
-      </PaletteContextProvider>
-    </ModalProvider>
+    <TooltipProvider>
+      <ToastProvider>
+        <ModalProvider>
+          <PaletteContextProvider>
+            <AgentBridgeProvider>
+              <AppContents initialProjectPath={initialProjectPath} />
+              <CommandPaletteHost />
+              <AppGlobalModals />
+              <DevDesignSystemTools />
+            </AgentBridgeProvider>
+          </PaletteContextProvider>
+        </ModalProvider>
+      </ToastProvider>
+    </TooltipProvider>
   );
 }
 
-const EMPTY_TAB_TITLES: Map<number, string> = new Map();
-const EMPTY_ATTENTION_TABS: Set<number> = new Set();
-const noop = () => {};
-const loadingSpinner = <Spinner size="lg" style={{ color: 'var(--text-muted)' }} />; // legacy .spinner look
-
 function AppContents({ initialProjectPath }: AppProps) {
   const [view, setView] = useState<AppView>('loading');
+  const { openAccountSelect, accountSelectProps } = useAccountSelectNavigation(view, setView);
   const [currentProject, setCurrentProject] = useState<Project | null>(null);
+  const [isSidebarHidden, setIsSidebarHidden] = useState(false);
+  const [compactWorkspaceToolbarEnabled, updateCompactWorkspaceToolbar] =
+    useCompactWorkspaceToolbar();
+  const toggleSidebar = useCallback(() => {
+    setIsSidebarHidden(!isSidebarHidden);
+  }, [isSidebarHidden]);
   const isCompact = useIsCompact();
   const setPaletteContext = useSetPaletteContext();
   useEffect(() => {
@@ -120,7 +145,9 @@ function AppContents({ initialProjectPath }: AppProps) {
         currentProjectName: currentProject?.name ?? null,
         currentProjectPath: currentProject?.path ?? null,
       });
-    } else if (view === 'projects') {
+    } else if (view === 'projects' || view === 'workflows' || view === 'inbox') {
+      // Workflows and the Inbox are home-level screens; left in 'other' their
+      // ⌘K armed a palette that couldn't render (see CommandPaletteHost).
       setPaletteContext({ kind: 'home', currentProjectName: null, currentProjectPath: null });
     } else {
       setPaletteContext({ kind: 'other', currentProjectName: null, currentProjectPath: null });
@@ -164,6 +191,8 @@ function AppContents({ initialProjectPath }: AppProps) {
     focusActiveTerminal,
     pasteToActiveTerminal,
     switchTabAgent,
+    restartTerminalTab,
+    clearInitialPrompt,
     getActiveTabAgent,
     restoreTerminalTabs,
     ensureProjectSeeded,
@@ -211,8 +240,10 @@ function AppContents({ initialProjectPath }: AppProps) {
     devServerRef,
     healthPanelRef,
     devServerPort,
+    knownDevServerPort,
     setDevServerPort,
     projectType,
+    projectTypeResolved,
     isRestartingDevServer,
     customDevCommand,
     devServerOutputRef,
@@ -227,6 +258,7 @@ function AppContents({ initialProjectPath }: AppProps) {
     isServerRunning,
     saveCustomDevCommand,
     needsInstall,
+    devServerUnexpectedExit,
     clearNeedsInstall,
     writeToDevServer,
     resizeDevServer,
@@ -289,11 +321,16 @@ function AppContents({ initialProjectPath }: AppProps) {
     handleCropComplete,
     handleCropCancel,
     handlePreviewReady: onPreviewReady,
+    showThumbnailConsent,
+    resolveThumbnailConsent,
+    dismissThumbnailConsent,
     startScreenshotInterval,
     clearScreenshotInterval,
   } = useScreenshotManagement({
     previewRef,
-    devServerPort,
+    // Thumbnail capture must only ever target a port that provably belongs
+    // to the current project — null (skip) beats the 3000 fallback here.
+    devServerPort: knownDevServerPort,
     pasteToActiveTerminal,
     currentProjectPathRef,
   });
@@ -309,6 +346,10 @@ function AppContents({ initialProjectPath }: AppProps) {
     resetLayout,
   } = useWorkspaceLayout({
     isGitHubConnected: integrations.projectGithub?.status === 'connected',
+    // Any remote can have branches; only GitHub has pull requests.
+    canManageBranches:
+      integrations.projectGithub?.status === 'connected' ||
+      integrations.projectGithub?.status === 'other-remote',
   });
 
   // Plugin state
@@ -334,8 +375,12 @@ function AppContents({ initialProjectPath }: AppProps) {
   // even on non-workspace views (loading / onboarding / projects).
   const helpModal = useModal('help');
 
-  // Toast notifications
-  const { toasts, showToast, dismissToast } = useToasts();
+  // Toast notifications — state lives in the app-root <ToastProvider>, so
+  // `useOptionalToast()` consumers anywhere in the tree share this stack.
+  // `toastsProps` is the memoized context value, still prop-drilled into
+  // WorkspaceView during the transition off `onToast` prop chains.
+  const toastsProps = useToast();
+  const { toasts, showToast, dismissToast } = toastsProps;
 
   // Branch management (state, polling, conflict handlers)
   const {
@@ -347,13 +392,16 @@ function AppContents({ initialProjectPath }: AppProps) {
     showSubmitReview,
     setShowSubmitReview,
     isBranchSwitching,
+    isPulling,
     gitError,
     setGitError,
     showConflictResolution,
     setShowConflictResolution,
+    repoHasConflicts,
     fetchBranchInfo,
     checkGitStatus,
     handleBranchSwitch,
+    handlePullLatest,
     handlePublishError,
     handleResolveConflicts,
     handleConflictsResolved,
@@ -365,12 +413,15 @@ function AppContents({ initialProjectPath }: AppProps) {
     showToast,
   });
 
-  // Plugin system
+  // Plugin system — lifecycle-hook failures (onActivate/onDeactivate) toast via onError
   const {
     plugins: loadedPlugins,
+    failures: pluginFailures,
     getSlotPlugins,
     reloadPlugins,
-  } = usePlugins(currentProject?.path ?? null);
+  } = usePlugins(currentProject?.path ?? null, {
+    onError: (name, msg) => showToast(`Plugin "${name}": ${msg}`, 'error'),
+  });
 
   // Project lifecycle (selection, creation, import, publish, compact mode, etc.)
   const {
@@ -403,6 +454,7 @@ function AppContents({ initialProjectPath }: AppProps) {
     handleImportLocalFolder,
     handleCreateProject,
     handleRestartDevServer,
+    handleStartDevServer,
     handleGitHubStatusChange,
     handlePreviewReady,
     sendToClaude,
@@ -430,6 +482,7 @@ function AppContents({ initialProjectPath }: AppProps) {
     startScreenshotInterval,
     onPreviewReady,
     setWorkspaceTab,
+    setIsPreviewHidden,
     resetLayout,
     setProjectGitHubStatus,
     clearProjectStatuses,
@@ -449,8 +502,11 @@ function AppContents({ initialProjectPath }: AppProps) {
         // when its save handler returns successfully.
         await restartDevServer(currentProject.path, newPort);
         showToast('Port updated and server restarted', 'success');
-      } catch {
-        showToast('Failed to save port setting', 'error');
+      } catch (err) {
+        showToast(
+          `Couldn't set dev server to port ${newPort}: ${formatCommandError(asCommandError(err))}`,
+          'error'
+        );
       }
     },
     [currentProject, restartDevServer, showToast, setDevServerPort]
@@ -459,7 +515,7 @@ function AppContents({ initialProjectPath }: AppProps) {
   // Register palette commands with real handlers — see src/commands/useAppCommands.tsx
   // `pinnedPaths` is passed after the rail hook runs; done below.
 
-  const { pinnedProjects, handleTogglePin, handleRailClick } = useProjectRail({
+  const { pinnedProjects, handleTogglePin, handleRailClick, handleRailUnpin } = useProjectRail({
     currentProjectPath: currentProject?.path ?? null,
     handleSelectProject,
     showToast,
@@ -469,17 +525,52 @@ function AppContents({ initialProjectPath }: AppProps) {
     () => pinnedProjects.rows.map((r) => r.projectPath),
     [pinnedProjects.rows]
   );
+  const refreshPinnedProjects = pinnedProjects.refresh;
 
   const openPalette = useOpenPalette();
   const openProjectPicker = useCallback(() => {
-    // Dedicated picker button only — Cmd+K palette opens are tracked by the
-    // palette itself in Phase 3, with `tab` as a property.
-    void trackEvent('project_picker_button_clicked');
     openPalette({ tab: 'project' });
   }, [openPalette]);
 
+  const handleStopDevServer = useCallback(
+    async (projectPath: string) => {
+      try {
+        await stopServer(projectPath);
+        showToast('Dev server stopped', 'success');
+      } catch (error) {
+        showToast(
+          `Couldn't stop the dev server: ${formatCommandError(asCommandError(error))}`,
+          'error'
+        );
+      }
+    },
+    [showToast, stopServer]
+  );
+
   // Cmd/Ctrl+1..9 → jump to Nth sidebar project (pinned first, then active).
   useProjectNumberShortcuts({ pinnedPaths, handleSelectProject });
+
+  const { activeAccount, accounts } = useActiveAccount(currentProject?.path ?? null);
+  const handleSelectWorkspaceShortcut = useCallback(
+    async (account: Account) => {
+      if (account.id === activeAccount?.id) return;
+      try {
+        await setActiveAccountId(account.id);
+        handleBackToProjects();
+      } catch (error) {
+        showToast(
+          `Failed to switch workspace: ${formatCommandError(asCommandError(error))}`,
+          'error'
+        );
+      }
+    },
+    [activeAccount?.id, handleBackToProjects, showToast]
+  );
+  useWorkspaceNumberShortcuts({
+    accounts,
+    activeAccountId: activeAccount?.id ?? null,
+    handleSelectWorkspace: handleSelectWorkspaceShortcut,
+  });
 
   // Palette commands with real handlers — see src/commands/useAppCommands.tsx
   useAppCommands({
@@ -492,54 +583,74 @@ function AppContents({ initialProjectPath }: AppProps) {
     handleImportLocalFolder,
     handleGitHubConnect: handleGitHubConnectFromOverlay,
     handleRestartDevServer,
+    handleStartDevServer,
+    handleStopDevServer,
+    isDevServerRunning: isServerRunning,
     isEducationMode,
     setIsEducationMode,
+    compactWorkspaceToolbarEnabled,
+    setCompactWorkspaceToolbarEnabled: updateCompactWorkspaceToolbar,
     showToast,
   });
 
-  // Close an active session from the sidebar: stop its dev server, tear
-  // down the registry entry + backend session, and route home if it was
-  // the current project. This is the only path (besides app quit) that
-  // reaps a hot project.
-  const handleCloseProject = useCallback(
-    (projectPath: string) => {
-      void (async () => {
-        logger.info('[CloseProject] Closing', { projectPath });
-        try {
+  useWorkflowCommands({ setView, showToast });
+
+  // Close an active session from the sidebar (dashboard, collapsed rail, or
+  // workspace). Ordering and the auto-open sentinel are load-bearing — see
+  // hooks/useCloseProject.
+  const handleCloseProject = useCloseProject({
+    currentProjectPath: currentProject?.path ?? null,
+    currentProjectPathRef,
+    stopServer,
+    closeAllTerminalsForProject,
+    setCurrentProject,
+    setView,
+  });
+
+  const handleRenameProject = useCallback(
+    async (projectPath: string, newName: string) => {
+      try {
+        const renamedPath = await renameProject(projectPath, newName);
+
+        // The backend suspends a hot session before moving its folder. Release
+        // the matching client-side server, terminal, and registry state too.
+        if (renamedPath !== projectPath) {
           await stopServer(projectPath);
-        } catch (err) {
-          logger.warn('[CloseProject] stopServer threw', { error: String(err) });
+          closeAllTerminalsForProject(projectPath);
+          sessionRegistry.renamePath(projectPath, renamedPath);
+          sessionRegistry.suspend(renamedPath);
         }
-        closeAllTerminalsForProject(projectPath);
-        try {
-          await unregisterProjectSession(projectPath);
-        } catch (err) {
-          logger.warn('[CloseProject] unregisterProjectSession failed', {
-            error: String(err),
-          });
-        }
-        sessionRegistry.destroy(projectPath);
+
         if (currentProject?.path === projectPath) {
-          // Closing the current project ends its analytics session. Switching
-          // away to projects view also clears active project context so any
-          // home-screen events that follow aren't tagged with stale project_id.
-          const ended = endProjectSession();
-          if (ended) {
-            void trackEvent('project_session_ended', {
-              project_session_id: ended.session_id,
-              duration_seconds: ended.duration_seconds,
-              reason: 'project_closed',
-            });
-          }
-          setActiveProject(null);
-          setCurrentProject(null);
-          currentProjectPathRef.current = null;
-          setView('projects');
-          // The view-change effect above fires the Dashboard pageview.
+          setCurrentProject((project) =>
+            project && project.path === projectPath
+              ? { ...project, name: newName, path: renamedPath }
+              : project
+          );
+          currentProjectPathRef.current = renamedPath;
         }
-      })();
+
+        await refreshPinnedProjects();
+        showToast(`Renamed project to ${newName}`, 'success');
+        void trackEvent('project_renamed', { $screen_name: 'Workspace' });
+      } catch (error) {
+        const message = formatCommandError(asCommandError(error));
+        const isExpectedRefusal =
+          message.includes('already exists') || message.includes('Close this project');
+        logger[isExpectedRefusal ? 'warn' : 'error']('[RenameProject] failed', {
+          projectPath,
+          error: message,
+        });
+        throw error;
+      }
     },
-    [stopServer, closeAllTerminalsForProject, currentProject, setView]
+    [
+      closeAllTerminalsForProject,
+      currentProject?.path,
+      refreshPinnedProjects,
+      showToast,
+      stopServer,
+    ]
   );
 
   // Switch to another project AND focus a specific tab within it. Writes the
@@ -552,20 +663,17 @@ function AppContents({ initialProjectPath }: AppProps) {
         const idx = snap?.terminalTabs.findIndex((t) => t.sessionId === tabSessionId) ?? -1;
         if (snap && idx >= 0) {
           try {
-            await invoke('set_terminal_state', {
-              projectPath,
-              state: {
-                tabs: snap.terminalTabs.map((t) => ({
-                  agent_id: t.agentId,
-                  session_id: t.sessionId,
-                  custom_title: t.customTitle,
-                })),
-                active_tab_index: idx,
-              },
+            await setTerminalState(projectPath, {
+              tabs: snap.terminalTabs.map((t) => ({
+                agent_id: t.agentId,
+                session_id: t.sessionId,
+                custom_title: t.customTitle,
+              })),
+              active_tab_index: idx,
             });
           } catch (err) {
             logger.warn('[SelectProjectTab] Failed to persist active tab', {
-              error: String(err),
+              error: formatCommandError(asCommandError(err)),
             });
           }
         }
@@ -576,12 +684,14 @@ function AppContents({ initialProjectPath }: AppProps) {
   );
 
   // App setup, onboarding, HMR recovery, auto-open, keyboard shortcuts
-  const { projectsLoading, setProjectsLoading } = useAppSetup({
+  const { projectsLoading, setProjectsLoading, bootProgress } = useAppSetup({
     view,
     setView,
     initialProjectPath,
     setCurrentProject,
     setDevServerPort,
+    setWorkspaceTab,
+    setIsPreviewHidden,
     handleSelectProject,
     refreshAllCliStatuses,
     setProjectGitHubStatus,
@@ -631,20 +741,20 @@ function AppContents({ initialProjectPath }: AppProps) {
 
   const pluginTheme = useMemo(
     () => ({
-      bgPrimary: 'var(--bg-primary)',
-      bgSecondary: 'var(--bg-secondary)',
-      bgTertiary: 'var(--bg-tertiary)',
+      bgPrimary: 'var(--surface-app)',
+      bgSecondary: 'var(--surface-panel)',
+      bgTertiary: 'var(--surface-control)',
       textPrimary: 'var(--text-primary)',
       textSecondary: 'var(--text-secondary)',
       textMuted: 'var(--text-muted)',
-      border: 'var(--border)',
-      accent: 'var(--accent, #10b981)',
-      accentHover: 'var(--accent-hover)',
-      action: 'var(--action)',
-      actionHover: 'var(--action-hover)',
-      actionText: 'var(--action-text)',
-      error: 'var(--error)',
-      success: 'var(--success)',
+      border: 'var(--border-default)',
+      accent: 'var(--accent-active)',
+      accentHover: 'var(--accent-active-hover)',
+      action: 'var(--accent-active)',
+      actionHover: 'var(--accent-active-hover)',
+      actionText: 'var(--text-on-accent)',
+      error: 'var(--accent-error)',
+      success: 'var(--accent-success)',
     }),
     []
   );
@@ -664,6 +774,8 @@ function AppContents({ initialProjectPath }: AppProps) {
       closeTerminalTab,
       focusActiveTerminal,
       switchTabAgent,
+      restartTerminalTab,
+      clearInitialPrompt,
       getActiveTabAgent,
       splitPaneTabIds,
       splitPaneSizes,
@@ -686,6 +798,8 @@ function AppContents({ initialProjectPath }: AppProps) {
       closeTerminalTab,
       focusActiveTerminal,
       switchTabAgent,
+      restartTerminalTab,
+      clearInitialPrompt,
       getActiveTabAgent,
       splitPaneTabIds,
       splitPaneSizes,
@@ -703,12 +817,20 @@ function AppContents({ initialProjectPath }: AppProps) {
     handleRunInstall(currentProject.path, needsInstall.packageManager);
   }, [currentProject, needsInstall, handleRunInstall]);
 
+  // "Send to agent" from the Inbox — see hooks/useWorkflowHandoff. Null while
+  // off-workspace: the Inbox link keeps the hot project current, so the flip
+  // back to 'workspace' is what re-arms delivery of a second finding.
+  const handoffPath = view === 'workspace' ? (currentProject?.path ?? null) : null;
+  useFindingHandoff(handoffPath, terminalProps, showToast);
+
   const devServerProps = useMemo(
     () => ({
       hasDevServer: !!devServerRef.current,
+      knownDevServerPort,
       healthPanelRef,
       devServerPort,
       projectType,
+      projectTypeResolved,
       isRestartingDevServer,
       customDevCommand,
       devServerOutput: devServerOutputRef.current,
@@ -717,14 +839,18 @@ function AppContents({ initialProjectPath }: AppProps) {
       healthOutputVersion,
       handleHealthOutput,
       needsInstall,
+      devServerUnexpectedExit,
       onRunInstall: handleRunInstallCurrent,
+      onRunInstallFor: handleRunInstall,
       onDevServerInput: writeToDevServer,
       onDevServerResize: resizeDevServer,
     }),
     [
       devServerRef,
+      knownDevServerPort,
       devServerPort,
       projectType,
+      projectTypeResolved,
       isRestartingDevServer,
       customDevCommand,
       devServerOutputRef,
@@ -734,7 +860,9 @@ function AppContents({ initialProjectPath }: AppProps) {
       handleHealthOutput,
       healthPanelRef,
       needsInstall,
+      devServerUnexpectedExit,
       handleRunInstallCurrent,
+      handleRunInstall,
       writeToDevServer,
       resizeDevServer,
     ]
@@ -878,15 +1006,6 @@ function AppContents({ initialProjectPath }: AppProps) {
     [isEducationMode, setIsEducationMode, closeEducation]
   );
 
-  const toastsProps = useMemo(
-    () => ({
-      toasts,
-      showToast,
-      dismissToast,
-    }),
-    [toasts, showToast, dismissToast]
-  );
-
   const branchMgmtProps = useMemo(
     () => ({
       currentBranch,
@@ -897,13 +1016,16 @@ function AppContents({ initialProjectPath }: AppProps) {
       showSubmitReview,
       setShowSubmitReview,
       isBranchSwitching,
+      isPulling,
       gitError,
       setGitError,
       showConflictResolution,
       setShowConflictResolution,
+      repoHasConflicts,
       fetchBranchInfo,
       checkGitStatus,
       handleBranchSwitch,
+      handlePullLatest,
       handlePublishError,
       handleResolveConflicts,
       handleConflictsResolved,
@@ -917,13 +1039,16 @@ function AppContents({ initialProjectPath }: AppProps) {
       showSubmitReview,
       setShowSubmitReview,
       isBranchSwitching,
+      isPulling,
       gitError,
       setGitError,
       showConflictResolution,
       setShowConflictResolution,
+      repoHasConflicts,
       fetchBranchInfo,
       checkGitStatus,
       handleBranchSwitch,
+      handlePullLatest,
       handlePublishError,
       handleResolveConflicts,
       handleConflictsResolved,
@@ -933,44 +1058,74 @@ function AppContents({ initialProjectPath }: AppProps) {
   const pluginsProps = useMemo(
     () => ({
       loadedPlugins,
+      pluginFailures,
       getSlotPlugins,
       reloadPlugins,
     }),
-    [loadedPlugins, getSlotPlugins, reloadPlugins]
+    [loadedPlugins, pluginFailures, getSlotPlugins, reloadPlugins]
+  );
+
+  // Shared configuration for the home-level
+  // sidebar, used by the Projects, Workflows, and Inbox screens.
+  const workflowsSnapshot = useSyncExternalStore(subscribeWorkflows, getWorkflowsSnapshot);
+  const inboxUnread = unreadCount(workflowsSnapshot);
+
+  const homeSidebarProps = useMemo(
+    () => ({
+      onGoHome: () => setView('projects'),
+      onGoWorkflows: () => setView('workflows'),
+      onGoInbox: () => setView('inbox'),
+      inboxUnreadCount: inboxUnread,
+      onOpenProjectPicker: openProjectPicker,
+      isSidebarHidden,
+      onToggleSidebar: toggleSidebar,
+      projects: pinnedProjects.rows,
+      onSelectProject: handleRailClick,
+      onCloseProject: handleCloseProject,
+      onUnpinProject: handleRailUnpin,
+      onRenameProject: handleRenameProject,
+      onTogglePinProject: handleTogglePin,
+      onSelectProjectTab: handleSelectProjectTab,
+      isProjectDevServerRunning: isServerRunning,
+      onStopDevServer: handleStopDevServer,
+      onSwitchAccount: openAccountSelect,
+    }),
+    [
+      openAccountSelect,
+      inboxUnread,
+      openProjectPicker,
+      isSidebarHidden,
+      toggleSidebar,
+      pinnedProjects.rows,
+      handleRailClick,
+      handleCloseProject,
+      handleRailUnpin,
+      handleRenameProject,
+      handleTogglePin,
+      handleSelectProjectTab,
+      isServerRunning,
+      handleStopDevServer,
+      setView,
+    ]
   );
 
   // Stable wrappers for async callbacks passed to ProjectsView (prevents memo-busting)
-  const handleSelectProjectCallback = useCallback(
-    (project: Project) => {
-      void handleSelectProject(project);
-    },
-    [handleSelectProject]
-  );
-
-  const handleImportLocalFolderCallback = useCallback(() => {
-    void handleImportLocalFolder();
-  }, [handleImportLocalFolder]);
-
-  const handleCloseCreateModal = useCallback(() => setShowCreateModal(false), [setShowCreateModal]);
-
-  const handleAuthTerminalExitForProjects = useCallback(
-    (exitCode: number | null) => void handleAuthTerminalExit(exitCode, currentProject?.path),
-    [handleAuthTerminalExit, currentProject?.path]
-  );
-
-  const handleSaveDevCommand = useCallback(
-    (cmd: string | null) => {
-      if (currentProject) void saveCustomDevCommand(currentProject.path, cmd);
-    },
-    [currentProject, saveCustomDevCommand]
-  );
-
-  const handleSavePortCallback = useCallback(
-    (port: number) => {
-      void handleSavePort(port);
-    },
-    [handleSavePort]
-  );
+  const {
+    handleSelectProjectCallback,
+    handleImportLocalFolderCallback,
+    handleCloseCreateModal,
+    handleAuthTerminalExitForProjects,
+    handleSaveDevCommand,
+    handleSavePortCallback,
+  } = useProjectsViewCallbacks({
+    currentProject,
+    handleSelectProject,
+    handleImportLocalFolder,
+    setShowCreateModal,
+    handleAuthTerminalExit,
+    saveCustomDevCommand,
+    handleSavePort,
+  });
 
   const lifecycleProps = useMemo(
     () => ({
@@ -984,6 +1139,7 @@ function AppContents({ initialProjectPath }: AppProps) {
       setShowAutoAcceptWarning,
       handleBackToProjects,
       handleRestartDevServer,
+      handleStartDevServer,
       handleGitHubStatusChange,
       handlePreviewReady,
       sendToClaude,
@@ -1004,6 +1160,7 @@ function AppContents({ initialProjectPath }: AppProps) {
       setShowAutoAcceptWarning,
       handleBackToProjects,
       handleRestartDevServer,
+      handleStartDevServer,
       handleGitHubStatusChange,
       handlePreviewReady,
       sendToClaude,
@@ -1016,234 +1173,114 @@ function AppContents({ initialProjectPath }: AppProps) {
   );
 
   const quitConfirmModal = showQuitConfirm && (
-    <ModalFrame
-      isOpen
-      onClose={() => setShowQuitConfirm(false)}
-      showCloseButton={false}
-      className="quit-confirm-modal"
-    >
-      <div
-        onKeyDown={(e) => {
-          if (e.key === 'Enter') void quitAppWithTracking();
-        }}
-      >
-        <p>Are you sure you want to quit Ship Studio?</p>
-        <div className="quit-confirm-actions">
-          <Button variant="secondary" onClick={() => setShowQuitConfirm(false)}>
-            Cancel
-          </Button>
-          <Button variant="primary" onClick={() => void quitAppWithTracking()} autoFocus>
-            Quit
-          </Button>
-        </div>
-      </div>
-    </ModalFrame>
+    <QuitConfirmModal
+      onCancel={() => setShowQuitConfirm(false)}
+      onQuit={() => void quitAppWithTracking()}
+    />
   );
 
-  if (view === 'loading') {
-    return (
-      <>
-        <div className="app loading">
-          <img src="/ship_studio_full_noshadow.svg" alt="Ship Studio" className="app-logo" />
-          {loadingSpinner}
-        </div>
-        {quitConfirmModal}
-      </>
-    );
-  }
+  const handleOnboardingComplete = useCallback(async () => {
+    const defaultAgent = await fetchDefaultAgentId();
+    initDefaultAgent(defaultAgent);
+    await markSetupComplete();
+    await refreshAllCliStatuses();
+    setView('projects');
+  }, [refreshAllCliStatuses]);
 
-  if (view === 'onboarding') {
-    const handleOnboardingComplete = async () => {
-      // Re-hydrate default agent cache (may have been set during onboarding)
-      const defaultAgent = await fetchDefaultAgentId();
-      initDefaultAgent(defaultAgent);
-      // Persist that setup is complete so future launches are fast
-      await markSetupComplete();
-      // Refresh CLI states and go to projects directly (don't re-enter onboarding)
-      await refreshAllCliStatuses();
-      setView('projects');
-    };
+  const projectsViewProps = {
+    onSelectProject: handleSelectProjectCallback,
+    onCreateProject: handleCreateProject,
+    onImportProject: handleImportProject,
+    onImportLocalFolder: handleImportLocalFolderCallback,
+    isGitHubAuthenticated: integrations.github.cliStatus.authenticated,
+    githubUsername: integrations.github.username,
+    isAuthCheckDone: isInitialCheckDone,
+    onGitHubConnect: handleGitHubConnectFromOverlay,
+    showCreateModal,
+    onCloseCreateModal: handleCloseCreateModal,
+    onProjectCreated: (path: string) => void handleProjectCreated(path),
+    importView,
+    setImportView,
+    onProjectImported: (path: string) => void handleProjectImported(path),
+    authTerminalConfig,
+    closeAuthTerminal,
+    onAuthTerminalExit: handleAuthTerminalExitForProjects,
+    pluginProject,
+    pluginActions,
+    pluginTheme,
+    getSlotPlugins,
+    projectsLoading,
+    onLoadingChange: setProjectsLoading,
+    cleanupStatus,
+    pinnedSet: pinnedProjects.pinnedSet,
+    onTogglePin: (path: string, pinned: boolean) => void handleTogglePin(path, pinned),
+    onSwitchAccount: openAccountSelect,
+  };
 
-    return (
-      <>
-        <div className="app">
-          <UpdateBanner />
-          <OnboardingScreen onComplete={() => void handleOnboardingComplete()} />
-        </div>
-        {quitConfirmModal}
-      </>
-    );
-  }
+  const workspaceViewProps = {
+    homeNav: homeSidebarProps,
+    currentProject,
+    previewRef,
+    terminal: terminalProps,
+    devServer: devServerProps,
+    notifications: notificationsProps,
+    integrationStatus: integrationStatusProps,
+    screenshots: screenshotsProps,
+    layout: layoutProps,
+    pluginState: pluginStateProps,
+    modals: modalsProps,
+    toasts: toastsProps,
+    branchMgmt: branchMgmtProps,
+    plugins: pluginsProps,
+    lifecycle: lifecycleProps,
+    pluginProject,
+    pluginActions,
+    pluginTheme,
+    projectRows: pinnedProjects.rows,
+    onSelectProject: handleRailClick,
+    onCloseProject: handleCloseProject,
+    onUnpinProject: handleRailUnpin,
+    onRenameProject: handleRenameProject,
+    onTogglePinProject: handleTogglePin,
+    onStopDevServer: handleStopDevServer,
+    onSelectProjectTab: handleSelectProjectTab,
+    onGoHome: handleBackToProjects,
+    onOpenProjectPicker: openProjectPicker,
+    onSwitchAccount: openAccountSelect,
+    isProjectDevServerRunning: isServerRunning,
+    isSidebarHidden,
+    onToggleSidebar: toggleSidebar,
+    compactWorkspaceToolbarEnabled,
+  };
 
-  if (view === 'projects') {
-    return (
-      <>
-        <div className={`projects-with-rail${isCompact ? ' is-compact' : ''}`} key="view-projects">
-          {!isCompact && (
-            <WorkspaceSidebar
-              key="sidebar-projects"
-              isHomeActive={true}
-              onGoHome={() => {
-                /* already on Home */
-              }}
-              onOpenProjectPicker={openProjectPicker}
-              projects={pinnedProjects.rows}
-              currentProjectPath={null}
-              currentProjectName={null}
-              onSelectProject={handleRailClick}
-              onCloseProject={handleCloseProject}
-              onSelectProjectTab={handleSelectProjectTab}
-              terminalTabs={[]}
-              activeTerminalTab={0}
-              tabTitles={EMPTY_TAB_TITLES}
-              attentionTabs={EMPTY_ATTENTION_TABS}
-              maxTabs={5}
-              onSelectTab={noop}
-              onAddTab={noop}
-              onCloseTab={noop}
-              hasDevServer={false}
-              isRestartingDevServer={false}
-              devServerRunning={false}
-              isProjectDevServerRunning={isServerRunning}
-            />
-          )}
-          <ProjectsView
-            onSelectProject={handleSelectProjectCallback}
-            onCreateProject={handleCreateProject}
-            onImportProject={handleImportProject}
-            onImportLocalFolder={handleImportLocalFolderCallback}
-            isGitHubAuthenticated={integrations.github.cliStatus.authenticated}
-            githubUsername={integrations.github.username}
-            isAuthCheckDone={isInitialCheckDone}
-            onGitHubConnect={handleGitHubConnectFromOverlay}
-            showCreateModal={showCreateModal}
-            onCloseCreateModal={handleCloseCreateModal}
-            onProjectCreated={handleProjectCreated}
-            importView={importView}
-            setImportView={setImportView}
-            onProjectImported={handleProjectImported}
-            authTerminalConfig={authTerminalConfig}
-            closeAuthTerminal={closeAuthTerminal}
-            onAuthTerminalExit={handleAuthTerminalExitForProjects}
-            pluginProject={pluginProject}
-            pluginActions={pluginActions}
-            pluginTheme={pluginTheme}
-            getSlotPlugins={getSlotPlugins}
-            projectsLoading={projectsLoading}
-            onLoadingChange={setProjectsLoading}
-            cleanupStatus={cleanupStatus}
-            pinnedSet={pinnedProjects.pinnedSet}
-            onTogglePin={(path, pinned) => void handleTogglePin(path, pinned)}
-          />
-        </div>
-        {/* .projects-with-rail */}
-        {pendingMonorepoPick && (
-          <MonorepoPickerModal
-            projectName={pendingMonorepoPick.project.name}
-            workspaces={pendingMonorepoPick.workspaces}
-            selectedPick={pendingMonorepoPick.selectedPick}
-            onSelect={handleSelectMonorepoPick}
-            onConfirm={() => void handleConfirmMonorepoPick()}
-            onCancel={() => void handleCancelMonorepoPick()}
-          />
-        )}
-        {toasts.length > 0 && (
-          <div className="toast-container">
-            {toasts.map((t) => (
-              <div key={t.id} className={`toast toast-${t.type}`}>
-                <span className="toast-icon">
-                  {t.type === 'success' ? <SuccessIcon size={16} /> : <InfoIcon size={16} />}
-                </span>
-                <span className="toast-message">{t.message}</span>
-                <button className="toast-close" onClick={() => dismissToast(t.id)}>
-                  <CloseIcon size={14} />
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
-        {quitConfirmModal}
-      </>
-    );
-  }
+  const thumbnailConsentProps = {
+    isOpen: showThumbnailConsent,
+    onAllow: () => void resolveThumbnailConsent(true),
+    onDeny: () => void resolveThumbnailConsent(false),
+    onDismiss: dismissThumbnailConsent,
+  };
 
-  if (view === 'project-loading') {
-    return (
-      <>
-        <div className="projects-with-rail" key="view-project-loading">
-          <WorkspaceSidebar
-            key="sidebar-project-loading"
-            isHomeActive={false}
-            onGoHome={handleBackToProjects}
-            onOpenProjectPicker={openProjectPicker}
-            projects={pinnedProjects.rows}
-            currentProjectPath={currentProject?.path ?? null}
-            currentProjectName={currentProject?.name ?? null}
-            onSelectProject={handleRailClick}
-            onCloseProject={handleCloseProject}
-            onSelectProjectTab={handleSelectProjectTab}
-            terminalTabs={[]}
-            activeTerminalTab={0}
-            tabTitles={EMPTY_TAB_TITLES}
-            attentionTabs={EMPTY_ATTENTION_TABS}
-            maxTabs={5}
-            onSelectTab={noop}
-            onAddTab={noop}
-            onCloseTab={noop}
-            hasDevServer={false}
-            isRestartingDevServer={false}
-            devServerRunning={false}
-            isProjectDevServerRunning={isServerRunning}
-          />
-          <div className="project-loading-body">
-            {loadingSpinner}
-            <p>Opening {currentProject?.name}...</p>
-          </div>
-        </div>
-        {quitConfirmModal}
-      </>
-    );
-  }
-
-  // Workspace view (guard against null during back-navigation transition)
-  if (!currentProject) {
-    return (
-      <>
-        <div className="app loading">{loadingSpinner}</div>
-        {quitConfirmModal}
-      </>
-    );
-  }
   return (
-    <ToastContext.Provider value={toastsProps}>
-      <WorkspaceView
-        currentProject={currentProject}
-        previewRef={previewRef}
-        terminal={terminalProps}
-        devServer={devServerProps}
-        notifications={notificationsProps}
-        integrationStatus={integrationStatusProps}
-        screenshots={screenshotsProps}
-        layout={layoutProps}
-        pluginState={pluginStateProps}
-        modals={modalsProps}
-        toasts={toastsProps}
-        branchMgmt={branchMgmtProps}
-        plugins={pluginsProps}
-        lifecycle={lifecycleProps}
-        pluginProject={pluginProject}
-        pluginActions={pluginActions}
-        pluginTheme={pluginTheme}
-        projectRows={pinnedProjects.rows}
-        onSelectProject={handleRailClick}
-        onCloseProject={handleCloseProject}
-        onSelectProjectTab={handleSelectProjectTab}
-        onGoHome={handleBackToProjects}
-        onOpenProjectPicker={openProjectPicker}
-        isProjectDevServerRunning={isServerRunning}
-      />
-      {quitConfirmModal}
-    </ToastContext.Provider>
+    <AppViewRouter
+      view={view}
+      isCompact={isCompact}
+      compactWorkspaceToolbarEnabled={compactWorkspaceToolbarEnabled}
+      bootProgress={bootProgress}
+      onOnboardingComplete={() => void handleOnboardingComplete()}
+      accountSelectProps={accountSelectProps}
+      homeSidebarProps={homeSidebarProps}
+      projectsViewProps={projectsViewProps}
+      workspaceViewProps={workspaceViewProps}
+      currentProject={currentProject}
+      pendingMonorepoPick={pendingMonorepoPick}
+      onSelectMonorepoPick={handleSelectMonorepoPick}
+      onConfirmMonorepoPick={() => void handleConfirmMonorepoPick()}
+      onCancelMonorepoPick={() => void handleCancelMonorepoPick()}
+      thumbnailConsentProps={thumbnailConsentProps}
+      toasts={toasts}
+      onDismissToast={dismissToast}
+      quitConfirmModal={quitConfirmModal}
+    />
   );
 }
 

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::{
-    fmt::{self, format::FmtSpan},
+    fmt::{self},
     layer::SubscriberExt,
     util::SubscriberInitExt,
     EnvFilter,
@@ -60,7 +60,7 @@ pub fn init_sentry() {
     let _ = SENTRY_GUARD.set(guard);
 }
 
-fn scrub_string(s: &str) -> String {
+pub(crate) fn scrub_string(s: &str) -> String {
     // Strip local paths so Sentry doesn't see usernames or project folder names.
     let re_unix = regex_lite_replace(s, "/Users/", "/Users/<redacted>");
     let re_home = regex_lite_replace(&re_unix, "/home/", "/home/<redacted>");
@@ -136,28 +136,68 @@ fn get_log_dir() -> PathBuf {
 pub fn init_logging() -> Result<(), String> {
     let log_dir = get_log_dir();
 
-    // Create log directory if it doesn't exist
-    std::fs::create_dir_all(&log_dir)
-        .map_err(|e| format!("Failed to create log directory: {e}"))?;
+    // File logging is best-effort: a full disk (or a log directory we can't
+    // create or open) must not take the whole app down at startup. Both the
+    // directory creation and the appender build used to abort — the appender
+    // via `rolling::daily`'s internal panic — leaving the user with a crash
+    // instead of a running app (issue #827). Fall back to no file layer; Sentry
+    // and admin-agent reporting below still work.
+    let file_writer = match std::fs::create_dir_all(&log_dir).and_then(|()| {
+        tracing_appender::rolling::Builder::new()
+            .rotation(tracing_appender::rolling::Rotation::DAILY)
+            .filename_prefix("ship-studio.log")
+            // Uncapped rotation was an unbounded-disk-growth bug: daily files
+            // were never deleted, so the log directory grew forever (measured
+            // at ~45MB/day per running instance before the span-close noise
+            // cut below). Two weeks is generous for support/debugging and
+            // now costs single-digit MB/day per file after that cut.
+            .max_log_files(14)
+            .build(&log_dir)
+            .map_err(std::io::Error::other)
+    }) {
+        Ok(appender) => {
+            let (non_blocking, guard) = tracing_appender::non_blocking(appender);
+            // Store the guard to keep the writer alive
+            LOG_GUARD
+                .set(guard)
+                .map_err(|_| "Logging already initialized")?;
+            Some(non_blocking)
+        }
+        Err(e) => {
+            eprintln!(
+                "Ship Studio: file logging disabled ({}): {e}",
+                log_dir.display()
+            );
+            None
+        }
+    };
 
-    // Set up file appender with daily rotation
-    let file_appender = tracing_appender::rolling::daily(&log_dir, "ship-studio.log");
-    let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
-
-    // Store the guard to keep the writer alive
-    LOG_GUARD
-        .set(guard)
-        .map_err(|_| "Logging already initialized")?;
-
-    // Create the file layer with JSON formatting
-    let file_layer = fmt::layer()
-        .json()
-        .with_writer(non_blocking)
-        .with_span_events(FmtSpan::CLOSE)
-        .with_current_span(true)
-        .with_target(true)
-        .with_file(true)
-        .with_line_number(true);
+    // Create the file layer with JSON formatting. `Option<Layer>` is itself a
+    // layer, so the disabled case is a no-op rather than a separate build path.
+    //
+    // No `with_span_events(FmtSpan::CLOSE)` here (deliberately — it used to be
+    // on). Every `#[tracing::instrument]`'d command emits one INFO-level
+    // "close" record per call with a busy/idle duration, and on a real
+    // release-build log this was measured at 91.5% of all lines and 90.2% of
+    // all bytes (112,417 of 122,916 lines; ~41MB of a 45MB daily file) —
+    // almost entirely microsecond-scale entries like
+    // `get_dashboard_projects`/`list_accounts`/`snapshot_status` that nobody
+    // reads. Turning it off removes that volume without touching a single
+    // `info!`/`warn!`/`error!` call site: those keep firing at their own
+    // level with the same span context (the span's fields still populate the
+    // "span" object on every event via `with_current_span` below) because
+    // this only stops the *synthetic* close record, not span creation. The
+    // actual diagnostic signal — ~10.5k lines/day of real messages — is
+    // unaffected.
+    let file_layer = file_writer.map(|writer| {
+        fmt::layer()
+            .json()
+            .with_writer(writer)
+            .with_current_span(true)
+            .with_target(true)
+            .with_file(true)
+            .with_line_number(true)
+    });
 
     // Create environment filter
     // Default to info level, can be overridden with RUST_LOG env var
@@ -175,6 +215,10 @@ pub fn init_logging() -> Result<(), String> {
     // initialized (e.g. debug builds without SENTRY_FORCE=1), so it's safe to
     // attach unconditionally.
     let subscriber = subscriber.with(sentry_tracing::layer());
+
+    // Forward error-level events to the admin agent (docs/error-reporting.md).
+    // Also a no-op outside production builds and gated/throttled internally.
+    let subscriber = subscriber.with(crate::error_reporting::AdminAgentLayer);
 
     subscriber.init();
 

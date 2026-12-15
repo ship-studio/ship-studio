@@ -8,6 +8,7 @@ pnpm-debug.log*
 lerna-debug.log*
 
 node_modules
+.pnpm-store/
 dist
 dist-ssr
 *.local
@@ -36,9 +37,13 @@ dist-ssr
 *.sw?
 ShipStudio.zip
 
-# Claude Code skills
+# Claude Code local state. `.claude/` also holds settings.local.json and the
+# worktrees, which must stay out of the repo — but skills are instructions for
+# whoever works here next, and a skill that lives on one machine is not
+# documentation. Ignore the directory, re-include just the skills.
 .agents/
-.claude/
+.claude/*
+!.claude/skills/
 
 # Local Cargo config (contains build-time secrets)
 src-tauri/.cargo/
@@ -52,3 +57,9 @@ src-tauri/.cargo/
 
 # Test coverage output
 coverage/
+
+# UI harness capture output (regenerate with scripts/harness-capture.mjs)
+harness/shots/
+
+# TypeScript incremental build cache (written by `tsc -p tsconfig.node.json`)
+*.tsbuildinfo

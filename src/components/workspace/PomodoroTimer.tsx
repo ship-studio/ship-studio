@@ -7,7 +7,7 @@ import {
   usePomodoroTimer,
 } from '../../hooks/usePomodoroTimer';
 import { loadNotificationSettings, playSound } from '../../lib/sounds';
-import { TimerIcon } from '../icons';
+import { TimerIcon } from '@/components/icons';
 import { Button } from '../primitives/Button';
 
 const PHASE_NAMES: Record<PomodoroPhase, string> = {
@@ -138,32 +138,26 @@ export function PomodoroTimer() {
   const completeTitle = state.phase === 'focus' ? 'Focus complete' : 'Break complete';
   const completeAction = state.phase === 'focus' ? 'Start break' : 'Start next session';
   const idleAction = state.phase === 'focus' ? 'Start focus' : 'Start break';
-  const triggerClasses = [
-    'toolbar-icon-btn',
-    'pomodoro-trigger',
-    isOpen && 'is-open',
-    state.needsAttention && 'needs-attention',
-  ]
-    .filter(Boolean)
-    .join(' ');
+  const triggerClassName = state.needsAttention
+    ? 'pomodoro-trigger needs-attention'
+    : 'pomodoro-trigger';
 
   return (
     <div className="pomodoro" ref={wrapperRef}>
-      <button
+      <Button
         ref={triggerRef}
-        type="button"
-        className={triggerClasses}
+        className={triggerClassName}
         aria-label="Open Pomodoro timer"
         aria-expanded={isOpen}
         aria-haspopup="dialog"
         title="Pomodoro timer"
+        leftIcon={<TimerIcon />}
         onClick={openTimer}
       >
-        <TimerIcon size={12} />
         {state.status === 'running' && (
           <span className="pomodoro-trigger-time">{formatPomodoroTime(remainingSeconds)}</span>
         )}
-      </button>
+      </Button>
 
       {isOpen && (
         <section className="pomodoro-popover" role="dialog" aria-label="Pomodoro timer">
@@ -194,12 +188,12 @@ export function PomodoroTimer() {
                 </label>
               ))}
               <div className="pomodoro-actions">
-                <Button type="submit" variant="primary" size="sm" aria-label="Save settings">
+                <Button type="submit" variant="primary" size="medium" aria-label="Save settings">
                   Save settings
                 </Button>
                 <Button
                   variant="ghost"
-                  size="sm"
+                  size="medium"
                   onClick={() => {
                     setDraft(makeDraft(state.settings));
                     setIsEditingSettings(false);
@@ -215,14 +209,14 @@ export function PomodoroTimer() {
                 <h2 ref={headingRef} tabIndex={-1} className="pomodoro-heading" aria-live="polite">
                   {state.status === 'complete' ? completeTitle : PHASE_NAMES[state.phase]}
                 </h2>
-                <button
-                  type="button"
-                  className="pomodoro-settings-button"
+                <Button
+                  variant="ghost"
+                  size="medium"
                   aria-label="Timer settings"
                   onClick={openSettings}
                 >
                   Settings
-                </button>
+                </Button>
               </div>
               <div className="pomodoro-time">{formatPomodoroTime(remainingSeconds)}</div>
               <p className="pomodoro-session">
@@ -239,24 +233,24 @@ export function PomodoroTimer() {
               )}
               <div className="pomodoro-actions">
                 {state.status === 'idle' && (
-                  <Button variant="primary" size="sm" onClick={start} aria-label={idleAction}>
+                  <Button variant="primary" size="medium" onClick={start} aria-label={idleAction}>
                     {idleAction}
                   </Button>
                 )}
                 {state.status === 'paused' && (
-                  <Button variant="primary" size="sm" onClick={start} aria-label="Resume">
+                  <Button variant="primary" size="medium" onClick={start} aria-label="Resume">
                     Resume
                   </Button>
                 )}
                 {state.status === 'running' && (
-                  <Button variant="primary" size="sm" onClick={pause} aria-label="Pause">
+                  <Button variant="primary" size="medium" onClick={pause} aria-label="Pause">
                     Pause
                   </Button>
                 )}
                 {state.status === 'complete' && (
                   <Button
                     variant="primary"
-                    size="sm"
+                    size="medium"
                     onClick={startNext}
                     aria-label={completeAction}
                   >
@@ -264,7 +258,7 @@ export function PomodoroTimer() {
                   </Button>
                 )}
                 {(state.status === 'running' || state.status === 'paused') && (
-                  <Button variant="ghost" size="sm" onClick={reset} aria-label="Reset">
+                  <Button variant="ghost" size="medium" onClick={reset} aria-label="Reset">
                     Reset
                   </Button>
                 )}

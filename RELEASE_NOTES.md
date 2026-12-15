@@ -6,6 +6,288 @@ The latest entry is rendered inside the in-app update dialog, so write user-
 facing language — what changed, in plain English — not commit subjects.
 -->
 
+## What's New in v1.3.0
+
+- **Team** - See what your teammates actually did and why, who is on which branch, and the comments left on the project, without leaving the workspace. It reads your own repository rather than a server: no account, no sign-up, and it works on first launch even if nobody else on the team uses Ship Studio
+- **Comments are shared** - Pin a note to the element it is about and your teammates see it after their next sync. They travel on a ref of their own, so your branches, your commits and your pull requests never contain them. Tick the ones you want and hand them to your agent in one go; it can reply and mark them resolved when it's done. Comments still work with no repository at all
+- **Rebuild a site from its URL** - "From a URL" in New Project: give it an address and a stack, and your agent surveys the site, extracts its design system, and rebuilds it template by template. Nothing is reported as done until it has been measured against the original, and anything that can't come across is named rather than quietly dropped
+- **Projects whose remote isn't GitHub work** - GitLab and self-managed git hosts get branches, worktrees, sync and push, and the copy names the host you actually use. What genuinely needs GitHub, like pull requests, is absent rather than broken
+- **Dev servers start with the project's own package manager** - A bun or pnpm project no longer gets an npm dev script it was never set up for (thanks Maarten Keizer)
+- **Terminal output is no longer thrown away** - A verbose agent turn or a chatty build could outrun the terminal's parser until it gave up and discarded the rest, which is exactly the part with the error in it. The terminal now paces the process instead
+- **Lower idle CPU** - While anything on screen was changing, which during an agent turn is continuously, the app re-examined every element in the window four times a second to find scrollable ones. It now looks only at what actually changed
+- **Quieter in the background** - A project window you aren't looking at no longer walks git history, runs `gh`, or calls GitHub every minute. It refreshes the moment you come back to it
+- **A click inside a dialog no longer dismisses the popover underneath it**
+- **~17 more reported issues fixed** - Mostly routine environment states that used to file themselves as bug reports and now explain themselves instead: a dev server restarting, a project folder that moved, a broken npm install, an agent CLI whose own config won't parse, a clone cut off by a flaky network
+
+## What's New in v1.2.0
+
+- **Breakpoint canvas** - See every breakpoint at once, side by side, each showing the whole page at its own device width and an honest viewport height. Pan and zoom it like a design canvas; click a frame's label to drop into that size and work there. Editing, inspection and screenshots follow whichever frame is active
+- **Comments on the preview** - Pin a note to the element it is about, collect a few, and hand them all to your agent in one go instead of describing them one at a time
+- **Hosting status, built into the app** - The Vercel plugin is replaced by a native hosting section that supports Vercel, Cloudflare Pages and Netlify. It answers one question honestly: did *the commit you just pushed* deploy? It shows the provider's own status word, the site's address, and when a build fails, the error line — so you don't have to open the dashboard to find out why
+- **Element breadcrumb in the visual editor** - See where the selected element sits in the page, and click a level to jump up to it (thanks Martin Crandon)
+- **The dashboard opens fast** - Scanning your projects no longer blocks on filesystem work or rewrites every project's `.gitignore` on each load. Measured 2.06s to 0.38s for three projects opening at once, and a scan that fails now says so with a retry instead of spinning forever
+- **Comments on a breakpoint canvas actually work** - An invisible layer was swallowing every click, so on the canvas you could never pick an element or write a note
+- **Dialogs open on the thing you came to type in**, not on the close button — pressing Enter at a field you thought was focused no longer dismisses the dialog
+- **A push error no longer prints your account id** into the Push popover
+- **The app explains a failed start** - If the bundle never runs, or it runs but its stylesheet doesn't load, you get a short message and where to find your logs, instead of a dark window with nothing in it
+- **Bun projects install with bun** - Bun 1.2 replaced its binary lockfile with a text `bun.lock`, and Ship Studio was only looking for the old name — so anything bun had locked since got an npm install it wasn't set up for
+- **Quieter, smaller logs** - Span-close noise is gone (it was 91% of the volume) and log retention is capped at 14 days
+- **Opt-in Spotify widget** in the sidebar and a new Experimental tab in Settings (macOS)
+- **~20 reported issues fixed** across git, GitHub, MCP, plugins, mobile, the terminal, and the visual editor — mostly routine environment states (permission prompts, vanished folders, network blips, index.lock contention) that used to file themselves as bugs and now explain themselves instead
+
+## What's New in v1.1.0
+
+- **Workflows & Inbox** - Standing instructions your own agent runs in a project, on demand or on a schedule, with findings filed to a new Inbox. Start from templates (Security sweep, Secrets & env drift, PR review pass, Accessibility pass, Design-system drift) or just describe one to your agent. Read-only by default and enforced by the agent CLI; runs use your own subscription; nothing runs while Ship Studio is closed
+- **One-click install on Mac** - Download the DMG, drag Ship Studio to Applications, open it. Builds are now notarized by Apple: no terminal command, no "unverified developer" dialog
+- **One download for every Mac** - A single universal build runs natively on Apple Silicon and Intel; existing installs move to it automatically through the in-app updater
+
+
+## What's New in v1.0.0
+
+- Ship Studio 1.0 — out of beta. A ground-up visual redesign by Martin Crandon: new Geist typeface, deeper dark surfaces, machined controls, and a four-layer design-token system
+- New: edit CSS variables visually — click any design token in the visual editor, change it live, and delete safely with impact analysis
+- New: pick your Dock icon (brand, dark, or light) and an opt-in compact single-row toolbar
+- The workspace was rebuilt: cleaner titlebar with properly aligned window controls, decomposed panes, dockable panels, and a consistent 46px rhythm everywhere
+- Dozens of fit-and-finish fixes from launch QA: no more selectable UI chrome, no clipped calendars or double borders, sliders and dropdowns styled properly, resize handles layer correctly
+- Closing a project now truly closes it — background agent processes are stopped, not orphaned
+- Everything from v0.18.7's 118-issue sweep is included
+- Thanks to Martin Crandon for the redesign this release is built on
+
+## What's New in v0.18.7
+
+- **Visual editor breakthroughs** - Elements without a class can finally be inserted/duplicated/deleted, JSX arrow-function props no longer break element mapping, and class/style edits survive mid-edit file changes
+- **Windows terminal fixed** - Claude Code no longer fails to launch with "too many arguments"; agent CLIs spawn correctly whether real executables or npm shims
+- **Three crash fixes** - Full-disk startup, empty GitHub contribution calendar, and terminal GPU hiccups no longer crash the app
+- **Smarter imports** - pnpm/yarn workspace repos install with the right package manager instead of failing with npm errors
+- **Pages Router discovery** - Next.js projects with routes in `pages/` or `src/pages/` now show their pages instead of "No pages found"
+- **Sturdier git & publishing** - Existing origin remotes are reused, detached-HEAD publishes are refused clearly, stash/undo rides out index.lock contention
+- **Calmer errors everywhere** - ~50 error paths that auto-filed bug reports for routine environmental states (cloud-drive stalls, antivirus locks, offline networks, slow dev servers) now explain themselves quietly
+- **~118 auto-reported issues fixed since 0.18.6** - the largest sweep yet
+
+## What's New in v0.18.6
+
+- **Two crash fixes** - No more panic on commit messages with accents/emoji/non-Latin text; closing a project can no longer crash via the dev-server logs terminal
+- **Plugins heal themselves and work on Windows** - Broken installs auto-reinstall from source, the plugin manager checks for updates, and all bundled plugins (GA, Cloudflare, Sanity, Figma, Brand Guidelines, Webflow to Code) now run on Windows
+- **More reliable PRs and pushes** - PR pushes use your GitHub sign-in, transient GitHub server errors and 100MB-file rejections are no longer mistaken for push races
+- **Friendlier errors everywhere** - pnpm build-approval prompts, corporate-proxy TLS, Homebrew failures, locked configs, enterprise-policy MCP blocks, out-of-memory git, and localized git output all explain themselves now
+- **78 auto-reported issues fixed since 0.18.5**
+
+
+## What's New in v0.18.5
+
+- **Native macOS thumbnails** - Project thumbnails are captured instantly from the app's own preview instead of a background Chrome — eliminating the thumbnail failure family (profile locks, crashes, leftover processes) behind most error reports.
+- **Visual editor edits can't be silently lost** - If the source file changed mid-edit (formatter, hot reload), your text is re-applied to the right place — or you're told plainly.
+- **Timed-out commands are truly stopped** - git, gh, deploys and screenshots no longer linger invisibly after a timeout, holding locks and wasting resources.
+- **PR descriptions work on big diffs** - Prompt via stdin (no more "argument list too long") and a real time budget for large diffs.
+- **Windows fixes** - npm/npx launch correctly from health checks and dev tooling; JPEG custom thumbnails accepted.
+- **80+ auto-reported issues fixed** - Clearer, calmer errors across git, GitHub, plugins, onboarding, and the visual editor — the largest cleanup release yet.
+
+
+## What's New in v0.18.4
+
+- **App freeze fixed** - Running multiple projects could freeze the whole app until force-quit: background thumbnail captures piled up silently and starved it. Captures are now strictly time-limited and never overlap.
+- **Thumbnails reliable again** - An interrupted capture no longer leaves a lock file that broke every future capture (the most-reported bug of v0.18.3), and captures survive your browser being open.
+- **Commits no longer blocked by .shipstudio** - Ship Studio's metadata folder is always excluded from your commits, so a background process holding a file there can't fail a commit or publish (frequent on Windows).
+- **Real errors when a command can't start** - A missing package manager or tool is now named with install guidance, instead of a bare "exited with code -1".
+- **Draft PRs handled** - A Draft badge with merging disabled, instead of a raw GraphQL error.
+- **Steadier hot reload** - The preview retries a dropped WebSocket connection to your dev server instead of giving up on the first hiccup.
+- **60+ more auto-reported fixes** - Across four bug-bash rounds: clearer errors for expired GitHub sign-ins, network blips, Homebrew permissions, abandoned merges, and Windows tool resolution for IDEs, health checks, and plugins.
+
+
+## What's New in v0.18.3
+
+- **Safety fix: your home folder can never be treated as a project** - A stray .git or .gitignore in your home directory could let "Discard Changes" run git cleanup across personal files. Now refused at every layer, including for already-registered entries.
+
+**New Eve Agent template** - Build an AI agent on Vercel's Eve framework with a web chat UI, under Other in the create-project picker.
+
+**"Window → New Window" windows fully work again** - Update checks, terminal fonts, and live events were silently broken by a missing permission grant.
+
+**Clearer GitHub errors** - Expired sign-ins and missing write access now say so (with a reconnect hint) instead of dumping raw git output.
+
+**Windows fixes** - Thumbnails no longer fail while your browser is open; plugin installs ride out antivirus file locks.
+
+**20+ more auto-reported fixes** - Real npm errors on failed installs, screenshot readiness checks, accurate onboarding error messages, static sites served from public/, filenames containing "..", embedded plugin windows no longer clipped, and a sweep of "[object Object]" diagnostics.
+
+
+## What's New in v0.18.2
+
+- **11 more auto-reported bugs fixed** - The automatic error reporting pipeline caught and we fixed another 11 bugs within hours of detection
+- **Agent installs work on slow connections** - The setup terminal no longer kills a quiet-but-healthy download and loops forever; downloads now show live progress
+- **Git works reliably on Windows** - All git operations resolve the git binary up front, fixing bare "program not found" failures; missing tools are now named
+- **Edit repeated elements** - The markup editor offers edit-all/just-one for elements that appear in several identical places, matching the class editor
+- **MCP registration hardened** - Broken agent installs are skipped, registration no longer races itself, and remove is idempotent across CLI wording variants
+- **Plugin safety** - Shell timeouts are capped at 10 minutes and timed-out commands are actually killed; stale plugin calls after uninstall/project switch are silent
+- **Quieter error telemetry** - Routine states (missing tools, validation feedback, security guardrails) are no longer reported as bugs
+
+
+## What's New in v0.18.1
+
+- **Bug bash** - 40+ auto-reported bugs fixed within two days of v0.18.0, thanks to the new automatic error reporting
+- **Clean shutdown** - quitting Ship Studio now stops all dev servers and agent sessions; restarting a dev server reliably frees its port
+- **Preview resilience** - wedged dev servers (404 on every page) are detected with a one-click restart, and hot reload survives dev-server restarts
+- **Agent spawning** - terminals find your agent wherever it's installed (nvm, pnpm, volta, fnm), fixing "Unable to spawn claude" on valid installs
+- **Windows fixes** - GitHub CLI in its default install path works for fetch/pull/merge, project deletion waits out antivirus locks, consistent path handling
+- **Publishing hardening** - sparse-checkout repos commit again, failed saves can't silently slip past a publish, conflicted PR merges open the resolver
+- **Plugin docs** - new guide for building your own plugins (docs/plugins.md)
+
+
+## What's New in v0.18.0
+
+- **Automatic bug reports** - When something goes wrong, Ship Studio now reports the error automatically (fully anonymized — never your code or file contents) so bugs get found and fixed faster. Opt out anytime in Settings → Usage analytics & error reports.
+
+
+## What's New in v0.17.2
+
+- **Fresh Slack invites** - All Slack links in the app now go through ship.studio/slack, so the community invite always stays fresh — even in older app versions
+
+
+## What's New in v0.17.1
+
+- **Fixed worktree sidebar duplication** - Projects no longer show duplicate rows in the sidebar when worktrees are open. Grouping now asks git which repository a worktree belongs to, so it works for imported projects living outside ~/ShipStudio too. Creating a worktree while working inside another worktree now files it under the project itself.
+
+
+## What's New in v0.17.0
+
+- **Worktrees** - Work on multiple branches of the same project at the same time. Each worktree opens as its own workspace — its own agent, terminal, dev server, and preview — switchable from the sidebar with everything staying hot. Real git underneath, so your terminal and the app always agree.
+
+
+## What's New in v0.16.0
+
+- **Structural editing in the visual editor** - Insert, duplicate, and delete elements right on the canvas, committed straight to source (community feature by Benoît)
+- **Shared libraries** - Attach folders of skills and reference docs your agent brings into every project in the workspace (community feature by Sam)
+- **A clearer git workflow** - Redesigned Branches tab: sync badges, base-branch selection, friendly git errors, and an on-demand branch graph (community feature by Adam)
+- **Dedicated dev-server ports** - Every project gets its own port; no more collisions on 3000 or cross-project thumbnails
+- **Dashboard list view** - Switch to a list layout and act on multiple projects in bulk (community feature by Ben)
+- **AI generation with Codex** - PR titles/descriptions and commit messages now generate with Codex as your default agent
+- **Windows improvements** - Robust project deletion and plugin installs, terminal spawn fix, and agent-led onboarding by default (community fixes by Vasanth)
+
+
+## What's New in v0.15.0
+
+- **Your agent can now use the preview** - Claude Code (and Codex, Opencode, Cursor) get built-in tools to see and drive your live preview: screenshots, console errors, network requests, clicking, typing, page and breakpoint switching — so the agent verifies its own changes. A green glow and cursor show exactly what it's doing. Zero setup on every project you open.
+- **Agent-led onboarding** - Pick your AI agent and it installs everything for you (Homebrew, Node, Git, GitHub, your hosting CLI) while Ship Studio verifies each step with its own checks. Classic onboarding stays one click away.
+- **Set an exact preview size** - Click the dimensions readout in the preview toolbar to type a width and height; oversized viewports render at true width and scale to fit.
+- **Screenshot reliability** - Screenshots self-heal when macOS evicts the headless browser, and a Playwright/Node 24 install hang is fixed.
+
+
+## What's New in v0.14.0
+
+- **Push and Pull, the way git means it** - The header button now always says **Push** — no more guessing whether "Publish", "Sync", or "Go Live" will do the thing. And there's a new **Pull** button beside the branch name: one click grabs the latest from GitHub. If a pull hits merge conflicts you get the visual resolver — with a new **Send to Agent** button that hands the whole merge to your agent. A pull can never overwrite unsaved work; git stops safely and the app tells you exactly what to do.
+- **The visual CSS editor now works on Next.js projects with plain CSS** - Point-and-click editing of your global stylesheets on Next.js, not just Astro/HTML. CSS Modules are detected and explained rather than mis-edited.
+- **New "Next.js (Vanilla)" starter** - A plain-CSS Next.js template built for the visual editor. The existing starter is now labeled "Next.js (Tailwind)" so the choice is clear.
+- **You can style unstyled elements now** - Selecting an element with no class used to dead-end with "can't edit this element's classes in source." Both editors now offer **Add class**, which writes a real class attribute into your source — and refuses with a precise explanation if it can't safely tell which element you mean, rather than ever guessing.
+- **Arrow keys step values in the editor** - Click any value field (padding, margin, gap, width, font-size…) and press ↑/↓ to nudge it. Shift jumps ×10, Alt fine-steps. Works in both editors, matching the drag-to-scrub behavior.
+- **Editor dropdowns match the app** - Length preset menus no longer use the macOS system popup that ignored the dark theme.
+- **Windows: terminals no longer stall at startup** - Windows' ConPTY blocks all terminal output until a cursor-position query is answered; if the app wasn't ready to answer, the terminal sat at "Starting…" forever. The backend now answers whenever no terminal view is attached. Community fix by Vasanth — thank you!
+- **Agent connect flows actually sign you in** - The Connect buttons for Claude/Codex now run the real sign-in flows (`claude auth login` / `codex login`) instead of leaving you stranded in the agent's chat prompt.
+- **Preview reliability** - Next.js hot-reload no longer goes stale until you re-enter the project, and if an agent kills your dev server the preview now says so honestly — with a Restart button that actually restarts.
+- **Import can't crash the app anymore** - Importing a repository with a symlink loop (or other unusual layouts) used to crash Ship Studio outright; every import step now fails gracefully with a specific message.
+- **The screen-recording prompt explains itself** - macOS asks for screen-recording permission for project thumbnails; the app now tells you why before the scary system dialog, and respects a "no" instead of re-asking forever.
+
+## What's New in v0.13.4
+
+- **Fixed dragging files into terminals on Retina Macs** - Dropping a file or screenshot into an agent terminal silently did nothing since v0.13.2 (a coordinate-scaling bug in the drop routing). Drops land correctly again — and still go only to the terminal under your cursor.
+- **Setup is much harder to break** - Installs and connections now use the same PATH the checklist verifies with (fixes "Node is installed but npm not found" for nvm/volta/fnm users), a missing tool gets an instant plain-English message instead of a dead terminal, one stuck program can no longer freeze the whole setup check, and "finished but didn't actually install" (like an offline Homebrew install) is detected and explained instead of silently ignored.
+- **Auth flows stop crying wolf** - After you sign in to GitHub or Claude, the wizard now gives the login a few seconds to register before declaring it failed.
+- **Error messages tell you what actually happened** - Errors across the app now show the real underlying failure (with the command and its output) instead of generic "Something went wrong" text. Error notifications stay on screen until you dismiss them and have a Copy button, so you can paste the full error into Slack instead of screenshotting it. Failed command-palette actions now say so — they used to fail silently.
+
+## What's New in v0.13.3
+
+- **Fixed frozen setup and connect terminals** - A v0.13.2 regression froze onboarding, install, and connect terminals after their first moments of output — GitHub/Vercel/agent connections stuck at "Starting…" and installs freezing mid-way (like at the password prompt). They now stream output correctly again. If you got stuck setting up on v0.13.2, update and try again.
+
+## What's New in v0.13.2
+
+- **Terminals no longer get stuck at "Starting…"** - Fixed the root cause: the terminal's first output could be lost in a startup race, making agents look dead (Windows especially, occasionally macOS). Onboarding terminals also auto-retry a wedged start and show a real error instead of hanging forever. Thanks to Sam Cotterill for the community fix.
+- **Windows: paste works properly** - Ctrl+V pastes instantly (it could take 30 seconds or never land), and you can now paste a screenshot straight into the agent terminal — it's saved and handed to your agent as a file.
+- **Dropping a file lands in one terminal, not all of them** - Dragging a file or image into a terminal no longer types its path into every open agent across all your projects.
+- **Windows: full-page screenshots fixed** - Full-page capture silently produced only the visible area; it now works, and if capture ever falls back you'll see a notice instead of nothing.
+- **Visual editor dropdowns stay open** - On newer macOS versions, dropdowns in the edit panel could close the instant you opened them.
+- **Plugins fail loudly, not silently** - Clicking a plugin that errors now shows the real message, a crashing plugin is disabled for the session instead of being uninstalled from disk, plugin counts are accurate, and the Install button no longer loops after a plugin renames itself.
+- **Setup installs show the real error** - Failed installs surface the actual terminal output (not "Command failed. Click to try again"), and Windows now finds Node installed via nvm-windows, fnm, or Volta.
+- **Blank preview explains itself** - If your site doesn't render in the preview (for example Clerk development keys causing a redirect loop), you now get an explanation and a suggested fix instead of an empty pane.
+- **No more infinite spinner or black window at launch** - Every startup step now times out with a retry option, and if the app can't boot at all you get an actionable screen instead of a black void. Also restored bundle compatibility with macOS 12.
+- **Claude sign-in fixes** - An expired login no longer blocks signing back in, and failed sign-ins show what actually went wrong.
+- **Windows compatibility pass** - File tree and assets panel no longer collapse, shortcut hints show Ctrl instead of ⌘, project names display correctly, and Android SDK detection works.
+- **Clearer errors everywhere** - The last "[object Object]" messages (env editor, project import, project creation) now show real errors.
+
+
+## What's New in v0.13.1
+
+- **Edit code in the app** - The Code tab now has an Edit toggle for live editing (⌘S to save); read-only mode stays for selecting code to send to your agent. Remembered across projects and sessions.
+- **Fixed GitHub import** - Importing a repository no longer fails with a "forbidden path" error — it now clones and imports correctly.
+- **Fixed inline text editing** - Double-clicking to edit copy in the preview now writes to source and persists in vanilla-CSS and Astro projects.
+
+
+## What's New in v0.13.0
+
+- **A rebuilt CSS editor for non-Tailwind projects** - Click any element and see its full cascade as editable cards — like browser devtools, but every change writes straight to your real CSS. Edit every rule that styles the element, in cascade order, with overridden properties shown struck through.
+- **Modern CSS, visually** - Add new selectors, nest rules, and scope styles with @media, @container, @supports, @layer and @scope — all live-previewed and saved to source. Works on vanilla CSS and Astro `<style>` blocks.
+- **Smart Tab-to-fill** - As you build a rule, press Tab to accept the most likely next declaration (flex companions, the text-truncation trio, transition defaults…) — using your own design tokens when you have them.
+- **Variables, animations, and element settings** - Edit your project's CSS custom properties and @keyframes from dedicated panels, and change an element's tag, classes, and attributes from a Settings tab.
+- **Remove a project without deleting your files** - Removing a project takes it off the dashboard but leaves everything on disk, so you can re-import it anytime.
+- **Git uses the right account per workspace** - Push, pull, fetch, and publish now run as the GitHub account linked to each workspace, so projects on different accounts no longer act as the wrong user.
+
+
+## What's New in v0.12.0
+
+- **Cursor CLI agent** - Cursor joins Claude Code, Codex, and Opencode as a built-in AI agent. Install it during setup, sign in, run `cursor-agent` in your workspace terminal, and set it as your default agent.
+- **Visual editor now works with Vite** - Point-and-click style editing works on Vite + React + Tailwind projects, not just Next.js, Astro, and Shopify.
+- **Restart an agent terminal** - If your coding agent exits, restart it right in place instead of opening a new tab.
+- **First-run terminal hint** - A fresh agent terminal shows a short hint about what to do, until you start typing.
+- **Smoother onboarding** - Clearer setup wizard copy and more accurate tool detection. On Windows, Node.js now installs reliably during setup.
+- **Fixes** - A macOS 12 launch crash, GitHub showing as disconnected when a second account had an invalid token, and the Cmd+K "port" search now points to Project settings.
+
+
+## What's New in v0.11.2
+
+- **Create a branch with unsaved work** - Creating a branch while you have uncommitted changes no longer errors out. You now get a choice: commit them on your current branch first, or stash them aside — then the new branch is created and switched to.
+- **Clearer Git errors** - Errors in the Branches tab now show the real message instead of "[object Object]".
+
+
+## What's New in v0.11.1
+
+- **GitHub connect fix** - Fixed a loop where connecting GitHub would authenticate in the browser (GitHub showed connected) but the button stayed grey and kept re-prompting. Hit Windows users especially, plus some Macs. Your default workspace now finds your existing GitHub login wherever it actually lives.
+
+
+## What's New in v0.11.0
+
+- **Visual editing for plain CSS projects** - Point-and-click style editing now works on vanilla HTML/CSS and plain Astro sites, not just Tailwind. Select any element and edit its real CSS rule; the change applies to every element that shares the class.
+- **Edit by class, state, and breakpoint** - Choose which of an element's classes you're styling, target states like :hover, and edit responsive @media layers, all from the panel.
+- **Visual or code** - Flip any rule between the structured controls and a real code editor with syntax highlighting, then save straight back to your stylesheet.
+- **New plain HTML/CSS starter** - Spin up a no-framework project in one click.
+- **Faster and safer** - Element selection is snappier on large projects, and editing no longer crashes on pages that contain emoji or accented text.
+
+
+## What's New in v0.10.0
+
+- **Workspaces** - Keep separate Claude, GitHub, and Codex logins for different clients or orgs, fully isolated. Each workspace has its own credentials, so an agent working in one project never sees another's auth. Your existing setup becomes the "Default" workspace, untouched. Assign any project to a workspace — its terminals, git, PRs, and AI all use that workspace's logins automatically — and move projects between workspaces right from the dashboard.
+- **Credential vault** - Store a per-workspace Vercel token, Anthropic base URL, and git identity securely in the macOS Keychain. Secret values never leave the backend.
+- **Choose your projects folder** - Point Ship Studio at any folder (like an existing ~/Dev directory) instead of ~/ShipStudio, globally or per workspace, and optionally move your existing projects across.
+- **Windows fixes** - The Code tab no longer shows a garbled file list, and "Install Claude Code" now installs from the terminal instead of opening a browser. Setup terminals also remind you that a typed password stays hidden even though nothing appears.
+
+
+## What's New in v0.9.0
+
+- **Custom classes** - A Webflow-style, Tailwind-native class system in the visual editor: create a reusable class from an element's styles, apply or remove classes, and edit a class once to update every element using it.
+
+
+## What's New in v0.8.2
+
+- **Preview reliability** - Live preview now opens reliably on slow-compiling dev servers (Next.js 16 / Turbopack) instead of getting stuck on "Stopped waiting". **Edit panel scroll** - The pinned visual editor panel now scrolls when its content is tall.
+
+
+## What's New in v0.8.1
+
+- **Start faster** - An empty dashboard now offers a one-click "Create your first project" instead of a blank screen
+- **Organized template gallery** - The create-project picker groups starters into Websites & web apps, Mobile apps, and Other, with a star marking the recommended pick
+- **Tidier workspace header** - The branch and your open tabs share a single row, and labels collapse gracefully on narrow windows
+- **See your agent working** - A subtle spinning dot on the sidebar project and its tabs shows when an agent is thinking, without watching the terminal
+- **Static-site preview** - Plain HTML/JS projects with a package.json can opt into instant static preview, with a one-click "Fix with AI" hand-off if it fails to load
+- **Smarter publishing** - Commit messages are auto-written from your actual changes instead of a generic placeholder
+- **Stash-aware branch switching** - The toast now tells you when your stashed changes were restored on switch
+- **Reliability** - Network commands (git, gh, agents) time out instead of hanging the UI, dev-server port conflicts auto-clear, and PR errors show real messages instead of "[object Object]"
+
+
 ## What's New in v0.8.0
 
 - **Shopify themes** - Build Online Store 2.0 themes: create from the new starter or import any theme repo, connect your store through a guided setup, and preview real Liquid rendered against your actual store with hot reload. Cmd+K commands build sections with AI and push your theme for review; visual edit mode works on .liquid sections

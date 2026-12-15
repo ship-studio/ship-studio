@@ -21,7 +21,7 @@ lives on your machine, not on our servers.
 
 *Dev tools for the rest of us.*
 
-[**Download for free**](https://www.ship.studio/download) · [Website](https://www.ship.studio/) · [Community Slack](https://join.slack.com/t/shipstudiocommunity/shared_invite/zt-3ommmu2w4-jtYZzzc9T~9lsEeKQ4E2AQ) · [Follow @galluzzo_julian](https://x.com/galluzzo_julian)
+[**Download for free**](https://www.ship.studio/download) · [Website](https://www.ship.studio/) · [Community Slack](https://ship.studio/slack) · [Follow @galluzzo_julian](https://x.com/galluzzo_julian) · [YouTube](https://www.youtube.com/@shipstudio_app)
 
 ---
 
@@ -50,8 +50,9 @@ lives on your machine, not on our servers.
   resolution UI.
 - **Deploys** — Push to staging or production on Vercel with one click;
   auto-deploys on every push.
-- **Projects Dashboard** — Visual cards with automatic screenshot
-  thumbnails, folders, pinned hot sessions, and multi-window support.
+- **Projects Dashboard** — Visual cards and a dense list view with bulk
+  selection, automatic screenshot thumbnails, folders, pinned hot sessions,
+  and multi-window support.
 - **Snapshots & Backups** — Create and restore project snapshots when an
   agent goes off the rails.
 - **Command Palette** — Cmd+K for every action in the app.
@@ -167,12 +168,36 @@ own keys or strip telemetry entirely.
 Found a vulnerability? **Do not file a public issue.** See
 [SECURITY.md](SECURITY.md) for private reporting.
 
+## Sponsors
+
+Ship Studio is free and open source. These are the people covering the bills
+and putting in the hours to keep it that way.
+
+### [Native](https://www.native.agency/) — Web & product agency
+
+Native is the web and product team for companies who value speed and quality
+above all else. One team covering strategy, design, and development.
+
+Native funds Ship Studio's running costs and contributes
+development hours to the app itself. It's also part-owned by Ship Studio's
+founders, so when you hire Native for a project, you're directly supporting
+this one too.
+
+- **Need a website or product?** [Work with Native ↗](https://www.native.agency/contact)
+- **Agency or freelancer?** Native teams up on projects too — [reach out ↗](https://www.native.agency/contact)
+
+### Support Ship Studio
+
+Want to support the project with contributions or financially?
+[Reach out](mailto:juliangalluzzois@gmail.com) — `juliangalluzzois@gmail.com`.
+
 ## Community
 
 - [GitHub Discussions](https://github.com/ship-studio/ship-studio/discussions) — questions, ideas, show-and-tell
-- [Community Slack](https://join.slack.com/t/shipstudiocommunity/shared_invite/zt-3ommmu2w4-jtYZzzc9T~9lsEeKQ4E2AQ) — real-time chat with maintainers and users
+- [Community Slack](https://ship.studio/slack) — real-time chat with maintainers and users
 - [Issues](https://github.com/ship-studio/ship-studio/issues) — bug reports and feature requests
 - [@galluzzo_julian](https://x.com/galluzzo_julian) — follow along on X
+- [YouTube](https://www.youtube.com/@shipstudio_app) — tutorials, demos, and walkthroughs
 
 ## License
 

@@ -11,7 +11,9 @@
 import { useState, useEffect, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { trackEvent, trackError } from '../lib/analytics';
+import { asCommandError, formatCommandError } from '../lib/errors';
 import { logger } from '../lib/logger';
+import type { ToastType } from './useToasts';
 
 /** Represents an environment file in the project */
 export interface EnvFile {
@@ -29,6 +31,60 @@ export interface EnvVar {
   value: string;
 }
 
+/**
+ * What `write_env_file` (src-tauri/src/commands/env.rs) accepts as a variable
+ * name: ASCII letters, digits and underscores, never leading with a digit.
+ * Mirrored here so the editor can refuse a bad name inline instead of letting
+ * the save fail with the backend's raw validation string (issue #824).
+ */
+const VALID_ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** Matches `MAX_ENV_KEY_LENGTH` in src-tauri/src/commands/env.rs. */
+const MAX_ENV_KEY_LENGTH = 256;
+
+/**
+ * Split a pasted `KEY=value` entry into its two halves (surrounding quotes
+ * stripped from the value, as {@link parseEnvContent} does).
+ *
+ * The value is null when the text carries NO value to apply — either no `=` at
+ * all, or a trailing `=` with nothing after it (the `.env.example` shape,
+ * `API_KEY=`). Both mean "the name is all that was typed", so callers keep the
+ * row's existing value instead of overwriting a stored secret with an empty
+ * string.
+ */
+export function splitEnvEntry(raw: string): { key: string; value: string | null } {
+  const eq = raw.indexOf('=');
+  if (eq === -1) return { key: raw.trim(), value: null };
+  const key = raw.slice(0, eq).trim();
+  let value = raw.slice(eq + 1).trim();
+  if (
+    value.length >= 2 &&
+    ((value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'")))
+  ) {
+    value = value.slice(1, -1);
+  }
+  return { key, value: value === '' ? null : value };
+}
+
+/**
+ * Plain-language reason a variable name would be rejected, or null when it's
+ * fine. Keeps the backend's raw "Invalid environment variable name: …" string
+ * (which reads like an app malfunction) off the save path (issue #824).
+ */
+export function describeInvalidEnvKey(key: string): string | null {
+  if (key.trim().length === 0) return 'Every variable needs a name.';
+  if (key.length > MAX_ENV_KEY_LENGTH) {
+    return `"${key.slice(0, 40)}…" is too long for a variable name (max ${MAX_ENV_KEY_LENGTH} characters).`;
+  }
+  if (/^[0-9]/.test(key))
+    return `"${key}" can't be used — a variable name can't start with a number.`;
+  if (!VALID_ENV_KEY_PATTERN.test(key)) {
+    return `"${key}" isn't a valid variable name. Use letters, numbers and underscores only — no spaces, quotes or "=".`;
+  }
+  return null;
+}
+
 /** Params for the useEnvEditor hook */
 interface UseEnvEditorParams {
   /** Absolute path to the project directory */
@@ -38,7 +94,7 @@ interface UseEnvEditorParams {
   /** Callback to close the editor */
   onClose: () => void;
   /** Optional callback to show toast notifications */
-  onToast?: (message: string, type?: 'success' | 'error') => void;
+  onToast?: (message: string, type?: ToastType) => void;
 }
 
 /** Sync status between .env.local and .env.example */
@@ -56,6 +112,8 @@ export interface UseEnvEditorReturn {
   isLoading: boolean;
   isSaving: boolean;
   error: string | null;
+  /** Friendly inline note about the variable-name field (issue #824). */
+  keyNotice: string | null;
   showNewFileInput: boolean;
   setShowNewFileInput: React.Dispatch<React.SetStateAction<boolean>>;
   newFileName: string;
@@ -105,6 +163,7 @@ export function useEnvEditor({
   const [isLoading, setIsLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [keyNotice, setKeyNotice] = useState<string | null>(null);
   const [showNewFileInput, setShowNewFileInput] = useState(false);
   const [newFileName, setNewFileName] = useState('.env.local');
   const [editingKey, setEditingKey] = useState<string | null>(null);
@@ -143,7 +202,7 @@ export function useEnvEditor({
       }
     } catch (e) {
       logger.error('Failed to check sync status', {
-        error: e instanceof Error ? e.message : String(e),
+        error: formatCommandError(asCommandError(e)),
       });
       setSyncStatus(null);
     }
@@ -165,7 +224,7 @@ export function useEnvEditor({
       void checkSyncStatus(files);
     } catch (e) {
       logger.error('Failed to load env files', {
-        error: e instanceof Error ? e.message : String(e),
+        error: formatCommandError(asCommandError(e)),
       });
     }
   }, [projectPath, selectedFile, checkSyncStatus]);
@@ -185,7 +244,7 @@ export function useEnvEditor({
       trackError('env_read', e, 'Workspace');
       setError(`Failed to read ${selectedFile.name}`);
       logger.error('Failed to read env file', {
-        error: e instanceof Error ? e.message : String(e),
+        error: formatCommandError(asCommandError(e)),
       });
     } finally {
       setIsLoading(false);
@@ -207,8 +266,23 @@ export function useEnvEditor({
   const handleSave = async () => {
     if (!selectedFile) return;
 
+    // Catch a name the backend would reject before the write, so the user
+    // gets an inline explanation instead of write_env_file's raw validation
+    // string in an error toast (which also auto-files a bug report — this is
+    // a typo, not a malfunction; issue #824).
+    for (const v of vars) {
+      const reason = describeInvalidEnvKey(v.key);
+      if (reason) {
+        setError(reason);
+        setKeyNotice(null);
+        onToast?.(reason, 'info');
+        return;
+      }
+    }
+
     setIsSaving(true);
     setError(null);
+    setKeyNotice(null);
     try {
       await invoke('write_env_file', { filePath: selectedFile.path, vars });
       setHasChanges(false);
@@ -225,7 +299,7 @@ export function useEnvEditor({
       setError(`Failed to save ${selectedFile.name}`);
       onToast?.(`Failed to save ${selectedFile.name}`, 'error');
       logger.error('Failed to save env file', {
-        error: e instanceof Error ? e.message : String(e),
+        error: formatCommandError(asCommandError(e)),
       });
     } finally {
       setIsSaving(false);
@@ -294,13 +368,31 @@ export function useEnvEditor({
     setHasChanges(true);
     setShowPasteModal(false);
     setPasteContent('');
-    void trackEvent('env_vars_pasted', { var_count: parsed.length, $screen_name: 'Workspace' });
     onToast?.(`Added ${parsed.length} variable${parsed.length > 1 ? 's' : ''}`, 'success');
   };
 
   const handleUpdateVar = (index: number, field: 'key' | 'value', newValue: string) => {
     const updated = [...vars];
-    updated[index] = { ...updated[index], [field]: newValue };
+    if (field === 'key' && newValue.includes('=')) {
+      // Pasting a whole `KEY=value` line into the name field is the obvious
+      // thing to try, and it used to be accepted silently — then the save
+      // failed with write_env_file's raw "Invalid environment variable name"
+      // string, which reads like an app bug (issue #824). Split it the same
+      // way the bulk-paste flow does and say what happened.
+      const { key, value } = splitEnvEntry(newValue);
+      // A null value means the text carried no value to apply (a bare
+      // `.env.example`-style `API_KEY=`). Keep the row's existing value — an
+      // empty string here would silently wipe a stored secret on the next Save.
+      updated[index] = { key, value: value ?? updated[index].value };
+      setKeyNotice(
+        value === null
+          ? `Took "${key}" as the variable name — the name field takes just the name, so the value was left as it was.`
+          : `Split "${newValue.trim()}" into the name and value fields — the name field takes just the variable name.`
+      );
+    } else {
+      updated[index] = { ...updated[index], [field]: newValue };
+      if (field === 'key') setKeyNotice(null);
+    }
     setVars(updated);
     setHasChanges(true);
   };
@@ -370,7 +462,7 @@ export function useEnvEditor({
       setError('Failed to sync to .env.example');
       onToast?.('Failed to sync to .env.example', 'error');
       logger.error('Failed to sync to .env.example', {
-        error: e instanceof Error ? e.message : String(e),
+        error: formatCommandError(asCommandError(e)),
       });
     }
   };
@@ -414,7 +506,7 @@ export function useEnvEditor({
       setError('Failed to sync to .env.local');
       onToast?.('Failed to sync to .env.local', 'error');
       logger.error('Failed to sync to .env.local', {
-        error: e instanceof Error ? e.message : String(e),
+        error: formatCommandError(asCommandError(e)),
       });
     }
   };
@@ -438,7 +530,7 @@ export function useEnvEditor({
       onToast?.(`Created ${fileName}`, 'success');
     } catch (e) {
       trackError('env_file_create', e, 'Workspace');
-      setError(e as string);
+      setError(formatCommandError(asCommandError(e)));
       onToast?.(`Failed to create ${fileName}`, 'error');
     }
   };
@@ -473,6 +565,7 @@ export function useEnvEditor({
     isLoading,
     isSaving,
     error,
+    keyNotice,
     showNewFileInput,
     setShowNewFileInput,
     newFileName,

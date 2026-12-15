@@ -3,115 +3,16 @@
 //! Commands for GitHub/agent authentication flows, auth process cleanup,
 //! version rewinding (download + install), and system architecture detection.
 
-use super::{is_mock_installed, is_mock_mode, mock_install, AUTH_PIDS};
+use super::{is_mock_installed, is_mock_mode, AUTH_PIDS};
 use crate::agent::{get_active_agent, get_agent_by_id};
+use crate::commands::accounts::{
+    agent_auth_dir, claude_cli_auth_status, get_active_account_id, resolve_claude_identity,
+    ClaudeConnState, DEFAULT_ACCOUNT_ID,
+};
 use crate::commands::claude::find_binary_by_name;
 use crate::errors::CommandError;
-use crate::utils::{create_command, find_executable};
+use crate::utils::create_command;
 use tauri::Emitter;
-
-/// Start GitHub authentication (opens browser)
-#[tauri::command]
-#[tracing::instrument(skip(app))]
-pub async fn start_github_auth(app: tauri::AppHandle) -> Result<String, CommandError> {
-    let _ = app.emit(
-        "setup-progress",
-        serde_json::json!({
-            "itemId": "gh_auth",
-            "message": "Opening browser..."
-        }),
-    );
-
-    if is_mock_mode() {
-        tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
-        mock_install("gh_auth");
-        return Ok("Mock auth completed".to_string());
-    }
-
-    let gh_path = find_executable("gh").ok_or("GitHub CLI not installed")?;
-
-    let child = create_command(&gh_path)
-        .args([
-            "auth",
-            "login",
-            "--web",
-            "--git-protocol",
-            "https",
-            "--clipboard",
-        ])
-        .spawn()
-        .map_err(|e| format!("Failed to start GitHub auth: {e}"))?;
-
-    // Store the process PID for potential cleanup instead of forgetting it
-    let pid = child.id();
-    if let Ok(mut pids) = AUTH_PIDS.lock() {
-        pids.insert("github".to_string(), pid);
-    }
-    // Spawn a thread to wait for the process and clean up the registry when it exits
-    std::thread::spawn(move || {
-        let _ = child.wait_with_output();
-        if let Ok(mut pids) = AUTH_PIDS.lock() {
-            pids.remove("github");
-        }
-    });
-
-    Ok("A code has been copied to your clipboard. Paste it in the browser to connect.".to_string())
-}
-
-/// Start agent authentication.
-/// If `agent_id` is provided, authenticate that specific agent. Otherwise, use the active agent.
-#[tauri::command]
-#[tracing::instrument(skip(app))]
-pub async fn start_claude_auth(
-    app: tauri::AppHandle,
-    agent_id: Option<String>,
-) -> Result<String, CommandError> {
-    let agent = match agent_id.as_deref() {
-        Some(id) => get_agent_by_id(id),
-        None => get_active_agent(),
-    };
-
-    let _ = app.emit(
-        "setup-progress",
-        serde_json::json!({
-            "itemId": agent.setup_item_ids.1,
-            "message": "Opening browser..."
-        }),
-    );
-
-    if is_mock_mode() {
-        tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
-        mock_install(agent.setup_item_ids.1);
-        return Ok("Mock auth completed".to_string());
-    }
-
-    let agent_path = find_binary_by_name(agent.binary_name)
-        .ok_or(format!("{} not installed", agent.display_name))?;
-
-    let child = create_command(&agent_path)
-        .args(agent.auth_trigger_args)
-        .spawn()
-        .map_err(|e| format!("Failed to start {} auth: {}", agent.display_name, e))?;
-
-    // Store the process PID for potential cleanup instead of forgetting it
-    let pid = child.id();
-    if let Ok(mut pids) = AUTH_PIDS.lock() {
-        pids.insert(agent.id.to_string(), pid);
-    }
-    // Spawn a thread to wait for the process and clean up the registry when it exits
-    let agent_id_str = agent.id.to_string();
-    std::thread::spawn(move || {
-        let _ = child.wait_with_output();
-        if let Ok(mut pids) = AUTH_PIDS.lock() {
-            pids.remove(&agent_id_str);
-        }
-    });
-
-    Ok(format!(
-        "Browser opened. Log in to your {} account to continue.",
-        agent.display_name
-    ))
-}
 
 /// Check if an agent is authenticated.
 /// If `agent_id` is provided, check that specific agent. Otherwise, use the active agent.
@@ -131,15 +32,59 @@ pub async fn check_claude_auth_status(agent_id: Option<String>) -> bool {
         return false;
     }
 
-    if let Some(home) = dirs::home_dir() {
-        let agent_dir = home.join(agent.auth_config_dir);
-        return agent.auth_indicators.iter().any(|indicator| {
-            let path = agent_dir.join(indicator);
-            path.exists()
-        });
+    // Keychain-based agents (Cursor): ask the CLI rather than checking files.
+    if let Some(authed) = crate::commands::setup::agents::agent_command_auth_status(agent) {
+        return authed;
     }
 
-    false
+    let active_account_id = get_active_account_id().unwrap_or_else(|_| "default".to_string());
+
+    if agent.id == "claude-code" {
+        return claude_auth_truth(&active_account_id).await;
+    }
+
+    let agent_dir = agent_auth_dir(&active_account_id, agent);
+    agent.auth_indicators.iter().any(|indicator| {
+        let path = agent_dir.join(indicator);
+        path.exists()
+    })
+}
+
+/// THE single source of truth for "is Claude signed in" for an account.
+///
+/// Every surface that answers this question (the onboarding checklist item in
+/// `get_full_setup_status`, the wizard pre-checks, the dashboard) must go
+/// through here — two probes with different answers deadlock the UI: the
+/// "Connect" button trusts one and skips the login terminal, the checklist
+/// trusts the other and never turns green (issue #159, and its fresh-machine
+/// mirror where a mid-OAuth CLI says logged-in before any indicator files
+/// exist).
+///
+/// Order of truth: isolated workspaces are vault-driven; the Default
+/// workspace asks the CLI's native keychain login; file indicators are only
+/// the fallback for when the CLI can't answer (e.g. an older binary without
+/// `auth status`). The verdict and which source produced it are logged so a
+/// field report with a log file answers "which probe lied" immediately.
+pub async fn claude_auth_truth(account_id: &str) -> bool {
+    if account_id != DEFAULT_ACCOUNT_ID {
+        // NeedsReconnect (expired token) counts as not authenticated so the
+        // wizard prompts a reconnect instead of green-lighting a dead token.
+        let identity = resolve_claude_identity(account_id).await;
+        let authed = identity.state == ClaudeConnState::Connected;
+        tracing::info!(account_id, authed, source = "vault", "claude auth verdict");
+        return authed;
+    }
+    if let Some((logged_in, _email)) = claude_cli_auth_status().await {
+        tracing::info!(authed = logged_in, source = "cli", "claude auth verdict");
+        return logged_in;
+    }
+    let agent_dir = agent_auth_dir(account_id, crate::agent::get_agent_by_id("claude-code"));
+    let authed = crate::agent::get_agent_by_id("claude-code")
+        .auth_indicators
+        .iter()
+        .any(|indicator| agent_dir.join(indicator).exists());
+    tracing::info!(authed, source = "file_fallback", "claude auth verdict");
+    authed
 }
 
 /// Kill all tracked auth processes (synchronous helper).
@@ -179,23 +124,6 @@ pub fn cleanup_auth_processes_sync() -> u32 {
     }
 
     count
-}
-
-/// Kill all tracked auth processes (Tauri command wrapper).
-///
-/// This is useful for cleanup when closing the app to prevent orphaned processes.
-/// Returns the number of processes that were killed.
-#[tauri::command]
-#[tracing::instrument]
-pub async fn cleanup_auth_processes() -> Result<u32, CommandError> {
-    Ok(cleanup_auth_processes_sync())
-}
-
-/// Get the system CPU architecture (e.g., "aarch64" or "x86_64").
-#[tauri::command]
-#[tracing::instrument]
-pub fn get_system_arch() -> String {
-    std::env::consts::ARCH.to_string()
 }
 
 /// Download and install a specific app version (for downgrading/rewinding).

@@ -49,6 +49,14 @@ export interface TerminalTab {
   sessionId: string;
   /** Whether this tab should resume a previous session on spawn */
   shouldResume?: boolean;
+  /**
+   * Opens the agent with this already asked, via its argv.
+   *
+   * Set once, when the tab is created for a specific request — "Send to agent"
+   * from the Inbox. Cleared as soon as the agent spawns, so restarting the tab
+   * later does not silently ask the same thing a second time.
+   */
+  initialPrompt?: string;
 }
 
 interface ProjectTerminalState {
@@ -102,7 +110,12 @@ export interface UseTerminalManagementReturn {
   terminalRefsMap: React.MutableRefObject<Map<string, TerminalHandle | null>>;
   maxTerminalTabs: number;
   setActiveTerminalTab: (tabId: number) => void;
-  addTerminalTab: (agentId?: string) => void;
+  addTerminalTab: (
+    agentId?: string,
+    options?: { initialPrompt?: string; projectPath?: string }
+  ) => void;
+  /** Forget a tab's opening prompt once its agent has spawned with it. */
+  clearInitialPrompt: (tabId: number, projectPath?: string) => void;
   closeTerminalTab: (tabId: number) => void;
   /** Destroy every tab + PTY for a specific project (explicit close). */
   closeAllTerminalsForProject: (projectPath: string) => void;
@@ -112,8 +125,12 @@ export interface UseTerminalManagementReturn {
   resetTerminals: () => void;
   getActiveTerminalRef: () => TerminalHandle | null;
   focusActiveTerminal: () => void;
-  pasteToActiveTerminal: (text: string) => void;
+  /** Returns false when no terminal is mounted yet, so callers can retry. */
+  pasteToActiveTerminal: (text: string) => boolean;
   switchTabAgent: (tabId: number, agentId: string) => void;
+  /** Relaunch a tab's agent with a fresh session (used after it exits).
+   *  Defaults to the current project; pass a path to target a background one. */
+  restartTerminalTab: (tabId: number, projectPath?: string) => void;
   getActiveTabAgent: () => AgentConfig;
   /** Seed a project's tabs from persisted state. Idempotent — no-op if
    *  the project already has tabs tracked (prevents clobbering running
@@ -246,8 +263,10 @@ export function useTerminalManagement(
   );
 
   const addTerminalTab = useCallback(
-    (agentId?: string) => {
-      const path = currentPathRef.current;
+    (agentId?: string, options?: { initialPrompt?: string; projectPath?: string }) => {
+      // A caller may target a project that is still becoming current — the
+      // Inbox opens a project and asks for a tab in the same breath.
+      const path = options?.projectPath ?? currentPathRef.current;
       if (!path) return;
       const s = getOrCreate(path);
       if (s.tabs.length >= MAX_TERMINAL_TABS) {
@@ -258,7 +277,10 @@ export function useTerminalManagement(
       const newTabId = s.counter;
       const sessionId = crypto.randomUUID();
       const resolvedAgent = agentId ?? getDefaultAgentId();
-      s.tabs = [...s.tabs, { id: newTabId, agentId: resolvedAgent, sessionId }];
+      s.tabs = [
+        ...s.tabs,
+        { id: newTabId, agentId: resolvedAgent, sessionId, initialPrompt: options?.initialPrompt },
+      ];
       s.activeTabId = newTabId;
       bump();
       void trackEvent('terminal_tab_added', {
@@ -268,6 +290,29 @@ export function useTerminalManagement(
       });
     },
     [bump, getOrCreate]
+  );
+
+  /**
+   * Forget a tab's opening prompt once its agent has spawned with it.
+   *
+   * The prompt lives in the tab record only long enough to reach the argv. If
+   * it stayed, restarting the tab after the agent exited would silently ask
+   * the same question again — from a click the user made once, minutes ago.
+   */
+  const clearInitialPrompt = useCallback(
+    (tabId: number, projectPath?: string) => {
+      const path = projectPath ?? currentPathRef.current;
+      if (!path) return;
+      const s = statesRef.current.get(path);
+      if (!s) return;
+      const tab = s.tabs.find((candidate) => candidate.id === tabId);
+      if (!tab?.initialPrompt) return;
+      s.tabs = s.tabs.map((candidate) =>
+        candidate.id === tabId ? { ...candidate, initialPrompt: undefined } : candidate
+      );
+      bump();
+    },
+    [bump]
   );
 
   const closeTerminalTab = useCallback(
@@ -307,7 +352,6 @@ export function useTerminalManagement(
         dispatchTerminalResize();
       }
       bump();
-      void trackEvent('terminal_tab_closed', { $screen_name: 'Workspace' });
     },
     [bump]
   );
@@ -347,9 +391,13 @@ export function useTerminalManagement(
     getActiveTerminalRef()?.focus();
   }, [getActiveTerminalRef]);
 
+  /** Returns false when no terminal is mounted yet, so callers can retry. */
   const pasteToActiveTerminal = useCallback(
-    (text: string) => {
-      getActiveTerminalRef()?.paste(text);
+    (text: string): boolean => {
+      const ref = getActiveTerminalRef();
+      if (!ref) return false;
+      ref.paste(text);
+      return true;
     },
     [getActiveTerminalRef]
   );
@@ -371,6 +419,38 @@ export function useTerminalManagement(
       s.sessionEpoch += 1;
       bump();
       void trackEvent('agent_switched', { agent_id: agentId, $screen_name: 'Workspace' });
+    },
+    [bump]
+  );
+
+  const restartTerminalTab = useCallback(
+    (tabId: number, projectPath?: string) => {
+      const path = projectPath ?? currentPathRef.current;
+      if (!path) return;
+      const s = statesRef.current.get(path);
+      if (!s) return;
+
+      // No-op while the agent is still running: restart only recovers a tab
+      // whose process has exited. This guards every entry point (in-terminal
+      // Enter, toolbar, palette) so a stray "Restart" can't kill a live agent
+      // and drop its conversation. A missing ref means nothing is mounted to
+      // kill, so we let the relaunch proceed.
+      const ref = terminalRefsMap.current.get(refKey(path, tabId));
+      if (ref && !ref.isExited()) return;
+
+      // Kill the (exited) PTY, then mint a fresh session id so the relaunch
+      // never collides with the prior conversation's id. Same agent — only the
+      // session changes. Bumping sessionEpoch forces a clean xterm remount,
+      // matching switchTabAgent.
+      if (ref) ref.kill();
+      terminalRefsMap.current.delete(refKey(path, tabId));
+
+      s.tabs = s.tabs.map((t) =>
+        t.id === tabId ? { ...t, sessionId: crypto.randomUUID(), shouldResume: false } : t
+      );
+      s.sessionEpoch += 1;
+      bump();
+      void trackEvent('terminal_tab_restarted', { $screen_name: 'Workspace' });
     },
     [bump]
   );
@@ -451,7 +531,6 @@ export function useTerminalManagement(
     s.splitPaneSizes = null;
     bump();
     dispatchTerminalResize();
-    void trackEvent('split_view_disabled', { $screen_name: 'Workspace' });
   }, [bump, getCurrent]);
 
   const setSplitPaneTab = useCallback(
@@ -561,6 +640,7 @@ export function useTerminalManagement(
     maxTerminalTabs: MAX_TERMINAL_TABS,
     setActiveTerminalTab,
     addTerminalTab,
+    clearInitialPrompt,
     closeTerminalTab,
     closeAllTerminalsForProject,
     killAllTerminals,
@@ -569,6 +649,7 @@ export function useTerminalManagement(
     focusActiveTerminal,
     pasteToActiveTerminal,
     switchTabAgent,
+    restartTerminalTab,
     getActiveTabAgent,
     restoreTerminalTabs,
     ensureProjectSeeded,

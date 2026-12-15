@@ -12,6 +12,8 @@
  * @module lib/educationContent
  */
 
+import { kbd } from './shortcuts';
+
 export interface EducationItem {
   /** Short title displayed in the tooltip header */
   title: string;
@@ -28,8 +30,7 @@ export const educationContent: Record<string, EducationItem> = {
 
   'search-projects': {
     title: 'Search Projects',
-    description:
-      'Quickly find any project by name. Press ⌘K to jump straight to search from anywhere on this screen.',
+    description: `Quickly find any project by name. Press ${kbd('mod', 'K')} to jump straight to search from anywhere on this screen.`,
   },
   'import-button': {
     title: 'Import Project',
@@ -54,12 +55,12 @@ export const educationContent: Record<string, EducationItem> = {
   'settings-button': {
     title: 'Settings',
     description:
-      'Customize your dashboard — show or hide the activity calendar and community banner, and manage analytics preferences.',
+      'Customize your dashboard — show or hide the home screen header, activity calendar, and community banner, and manage analytics preferences.',
   },
-  'integration-bar': {
-    title: 'Integrations',
+  'machine-tools': {
+    title: 'Tools on this Mac',
     description:
-      'See which tools are connected and ready. Click to expand and check the status of your coding agent, GitHub, and other services.',
+      'The tools installed once on your machine and shared by every workspace — Homebrew, Node, Git, and the agent CLIs. Click to expand and check what is installed.',
   },
   'changelog-sidebar': {
     title: "What's New",
@@ -184,10 +185,20 @@ export const educationContent: Record<string, EducationItem> = {
     description:
       'Reload the preview to see the latest changes. Usually happens automatically, but click here if the preview seems outdated.',
   },
+  'preview-iframe-error': {
+    title: 'Preview Not Rendering',
+    description:
+      'Your dev server is running, but the page failed to render inside the embedded preview. Auth middleware is a common cause: development keys (like Clerk dev instances) redirect through a sign-in handshake that embedded previews block, so the page loops until it gives up. Scope the middleware to protected routes or use production keys — the site usually still works in a normal browser.',
+  },
   breakpoints: {
     title: 'Device Sizes',
     description:
       'See how your website looks on different devices - desktop, tablet, or mobile phone.',
+  },
+  'breakpoint-canvas': {
+    title: 'Every Breakpoint at Once',
+    description:
+      'Lay all four device sizes side by side instead of switching between them. The frames scroll together, so you can walk the whole page at every width. Click a frame to work in it, or its label to zoom in. Pinch or ⌘-scroll to zoom, space-drag to pan.',
   },
   'compact-button': {
     title: 'Compact Mode',

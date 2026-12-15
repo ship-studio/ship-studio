@@ -10,7 +10,7 @@
 
 import { memo } from 'react';
 import { DashboardProject } from '../../lib/project';
-import { BranchIcon } from '../icons';
+import { BranchIcon } from '@/components/icons';
 import { ProjectCardMenu } from './ProjectCardMenu';
 
 /** Props for the ProjectCard component */
@@ -21,7 +21,9 @@ interface ProjectCardProps {
   thumbnailData: string | null;
   /** Callback when the card is clicked to open the project */
   onSelect: () => void;
-  /** Callback when delete button is clicked */
+  /** Callback to open settings for this project */
+  onOpenSettings?: () => void;
+  /** Callback when deleting project files from disk is clicked */
   onDelete: () => void;
   /** Callback when main branch warning is toggled */
   onToggleMainBranchWarning: (hidden: boolean) => void;
@@ -29,28 +31,32 @@ interface ProjectCardProps {
   onRename?: () => void;
   /** Callback to move project to a folder */
   onMoveToFolder?: () => void;
+  /** Callback to move project to a different workspace */
+  onMoveToWorkspace?: () => void;
   /** Callback to export project as a template zip */
   onExportAsTemplate?: () => void;
   /** Callback to upload a custom thumbnail. Parent owns the file picker. */
   onUploadThumbnail?: () => void;
   /** Whether this is an external project */
   isExternal?: boolean;
-  /** Callback when remove from list is clicked (for external projects) */
+  /** Callback when remove from Ship Studio is clicked */
   onRemove?: () => void;
   /** Whether the project is currently pinned to the rail. */
   isPinned?: boolean;
   /** Toggle pin state. Receives the desired new state. */
-  onTogglePin?: (pinned: boolean) => void;
+  onTogglePin?: (pinned: boolean) => void | Promise<void>;
 }
 
 export const ProjectCard = memo(function ProjectCard({
   project,
   thumbnailData,
   onSelect,
+  onOpenSettings,
   onDelete,
   onToggleMainBranchWarning,
   onRename,
   onMoveToFolder,
+  onMoveToWorkspace,
   onExportAsTemplate,
   onUploadThumbnail,
   isExternal,
@@ -87,14 +93,17 @@ export const ProjectCard = memo(function ProjectCard({
       <div className="project-card-info">
         <div className="project-card-details" onClick={onSelect}>
           <div className="project-card-name-row">
-            <span className="project-card-name">{project.name}</span>
+            <span className="project-card-name text-style-body-medium">{project.name}</span>
             {project.workspace_subpath && (
-              <span className="project-card-workspace" title={project.workspace_subpath}>
+              <span
+                className="project-card-workspace text-style-body-medium"
+                title={project.workspace_subpath}
+              >
                 · {project.workspace_subpath}
               </span>
             )}
           </div>
-          <div className="project-card-meta">
+          <div className="project-card-meta text-style-body-medium">
             {project.git_branch && (
               <span className="project-card-branch">
                 <BranchIcon />
@@ -104,13 +113,20 @@ export const ProjectCard = memo(function ProjectCard({
             {hasChanges && (
               <span className="project-card-changes">{project.uncommitted_count} uncommitted</span>
             )}
+            {project.worktree_count != null && project.worktree_count > 0 && (
+              <span className="project-card-worktrees">
+                · {project.worktree_count} {project.worktree_count === 1 ? 'worktree' : 'worktrees'}
+              </span>
+            )}
           </div>
         </div>
         <ProjectCardMenu
+          onOpenSettings={onOpenSettings}
           hideMainBranchWarning={hideMainBranchWarning}
           onToggleMainBranchWarning={onToggleMainBranchWarning}
           onRename={onRename}
           onMoveToFolder={onMoveToFolder}
+          onMoveToWorkspace={onMoveToWorkspace}
           onExportAsTemplate={onExportAsTemplate}
           onUploadThumbnail={onUploadThumbnail}
           onDelete={onDelete}

@@ -4,18 +4,22 @@
 //! Uses the agent abstraction layer to support multiple AI coding agents.
 
 use crate::agent::get_active_agent;
-use crate::commands::setup::is_mock_mode;
-use crate::errors::CommandError;
 use crate::external_command::run_with_timeout;
 use crate::types::AgentCliStatus;
 use crate::utils::{create_command, get_extended_path};
 
 /// Check whether a Claude CLI session exists on disk for the given project.
 ///
-/// Claude CLI stores conversations under `~/.claude/projects/<sanitized-path>/`,
-/// where each session is either `<session-id>.jsonl` or a directory named
-/// `<session-id>`. Sanitization replaces `/` with `-` (so `/Users/foo/bar`
-/// becomes `-Users-foo-bar`).
+/// Claude CLI stores conversations under `~/.claude/projects/<sanitized-path>/`
+/// as `<session-id>.jsonl`. Sanitization replaces `/` with `-` (so
+/// `/Users/foo/bar` becomes `-Users-foo-bar`).
+///
+/// Only that transcript counts. Claude also keeps a sidecar directory named
+/// `<session-id>/` (holding `subagents/`, `tool-results/`) alongside it, and
+/// that directory outlives the transcript when Claude prunes it. Treating the
+/// directory as proof of a session made this return `true` for a conversation
+/// the CLI would reject with "No conversation found", so every resume failed
+/// and retried forever.
 ///
 /// Used by the frontend before passing `--resume <session-id>` to the Claude
 /// CLI. Without this check, we optimistically try resume on every project
@@ -25,25 +29,33 @@ use crate::utils::{create_command, get_extended_path};
 #[tauri::command]
 #[tracing::instrument(skip(project_path, session_id), fields(project = %project_path, session_id = %session_id))]
 pub fn claude_session_exists(project_path: String, session_id: String) -> bool {
-    let Some(home) = dirs::home_dir() else {
-        return false;
-    };
+    // Resolve the claude config dir from THIS project's workspace, not the
+    // globally active one. Otherwise resume probing looks in the wrong dir for
+    // any project whose workspace isn't currently active, and resume silently
+    // fails (falls back to a fresh session) for non-active-workspace projects.
+    let account_id =
+        crate::commands::projects::project_account_id_sync(std::path::Path::new(&project_path));
+    let claude_dir = crate::commands::accounts::claude_config_dir(&account_id);
     // Claude CLI's path sanitization: replace path separators with `-`.
     // The leading `/` also becomes `-`, hence the leading dash in directory names.
     let sanitized: String = project_path
         .chars()
         .map(|c| if c == '/' || c == '\\' { '-' } else { c })
         .collect();
-    let project_dir = home.join(".claude").join("projects").join(&sanitized);
+    let project_dir = claude_dir.join("projects").join(&sanitized);
     if !project_dir.is_dir() {
         return false;
     }
-    let jsonl = project_dir.join(format!("{session_id}.jsonl"));
-    if jsonl.is_file() {
-        return true;
-    }
-    let dir = project_dir.join(&session_id);
-    dir.is_dir()
+    session_transcript_exists(&project_dir, &session_id)
+}
+
+/// Whether Claude has a resumable transcript for `session_id` in `project_dir`.
+///
+/// Split out from [`claude_session_exists`] so the rule can be tested without
+/// a real home directory: the transcript file is the only evidence that counts,
+/// never the same-named sidecar directory.
+fn session_transcript_exists(project_dir: &std::path::Path, session_id: &str) -> bool {
+    project_dir.join(format!("{session_id}.jsonl")).is_file()
 }
 
 /// Lightweight detection timeout — version checks should be near-instant.
@@ -131,40 +143,86 @@ fn binary_runs(path: &std::path::Path, version_flag: &str) -> bool {
 /// present. `which::which` comes first so we honor whatever the user's shell
 /// would resolve, then we fall through to well-known locations.
 fn candidate_paths_for(binary_name: &str) -> Vec<std::path::PathBuf> {
+    use std::collections::HashSet;
+
     let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    let mut seen: HashSet<std::path::PathBuf> = HashSet::new();
 
     if let Ok(path) = which::which(binary_name) {
-        paths.push(path);
+        push_candidate(&mut paths, &mut seen, path);
     }
+
+    add_extended_path_candidates(&mut paths, &mut seen, binary_name, &get_extended_path());
 
     #[cfg(windows)]
     {
         let exe_name = format!("{binary_name}.exe");
         let cmd_name = format!("{binary_name}.cmd");
         if let Ok(path) = which::which(&exe_name) {
-            paths.push(path);
+            push_candidate(&mut paths, &mut seen, path);
         }
+        if let Ok(path) = which::which(&cmd_name) {
+            push_candidate(&mut paths, &mut seen, path);
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let exe_name = format!("{binary_name}.exe");
+        let cmd_name = format!("{binary_name}.cmd");
 
         if let Some(home) = dirs::home_dir() {
-            paths.extend([
+            for path in [
                 home.join(format!("AppData\\Local\\Programs\\Claude\\{}", exe_name)),
                 home.join(format!(
                     "AppData\\Local\\Programs\\Claude Code\\{}",
                     exe_name
                 )),
                 home.join(format!(r".local\bin\{}", exe_name)),
-            ]);
+                // Node version managers / alt package managers not on the GUI
+                // PATH (issue #242: "installed but shows as not installed").
+                home.join(format!(r".volta\bin\{}", exe_name)),
+                home.join(format!(r"scoop\shims\{}", exe_name)),
+                home.join(format!(r"scoop\shims\{}", cmd_name)),
+            ] {
+                push_candidate(&mut paths, &mut seen, path);
+            }
+        }
+
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            for path in [
+                std::path::PathBuf::from(&local_app_data).join(format!("pnpm\\{}", cmd_name)),
+                std::path::PathBuf::from(&local_app_data).join(format!("pnpm\\{}", exe_name)),
+                std::path::PathBuf::from(&local_app_data).join(format!("Volta\\bin\\{}", exe_name)),
+            ] {
+                push_candidate(&mut paths, &mut seen, path);
+            }
+        }
+
+        // pnpm's global bin dir is configurable — trust $PNPM_HOME when set.
+        if let Ok(pnpm_home) = std::env::var("PNPM_HOME") {
+            for name in [&cmd_name, &exe_name] {
+                push_candidate(
+                    &mut paths,
+                    &mut seen,
+                    std::path::PathBuf::from(&pnpm_home).join(name),
+                );
+            }
         }
 
         if let Ok(app_data) = std::env::var("APPDATA") {
-            paths.extend([
+            for path in [
                 std::path::PathBuf::from(&app_data).join(format!("npm\\{}", cmd_name)),
                 std::path::PathBuf::from(&app_data).join(format!("npm\\{}", exe_name)),
-            ]);
+            ] {
+                push_candidate(&mut paths, &mut seen, path);
+            }
         }
 
         if let Ok(program_files) = std::env::var("ProgramFiles") {
-            paths.push(
+            push_candidate(
+                &mut paths,
+                &mut seen,
                 std::path::PathBuf::from(&program_files).join(format!("Claude\\{}", exe_name)),
             );
         }
@@ -176,7 +234,11 @@ fn candidate_paths_for(binary_name: &str) -> Vec<std::path::PathBuf> {
         {
             if output.status.success() {
                 let prefix = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                paths.push(std::path::PathBuf::from(&prefix).join(&cmd_name));
+                push_candidate(
+                    &mut paths,
+                    &mut seen,
+                    std::path::PathBuf::from(&prefix).join(&cmd_name),
+                );
             }
         }
     }
@@ -184,18 +246,78 @@ fn candidate_paths_for(binary_name: &str) -> Vec<std::path::PathBuf> {
     #[cfg(not(windows))]
     {
         if let Some(home) = dirs::home_dir() {
-            paths.extend([
+            for path in [
                 home.join(format!(".local/bin/{binary_name}")),
                 home.join(format!(".npm-global/bin/{binary_name}")),
-                home.join(".nvm/versions/node")
-                    .join("*")
-                    .join(format!("bin/{binary_name}")),
                 home.join(format!("n/bin/{binary_name}")),
                 home.join(format!(".{binary_name}/bin/{binary_name}")),
                 home.join(format!(".bun/bin/{binary_name}")),
+                // Node version managers / alt package managers not on the GUI
+                // PATH (issue #242: "installed but shows as not installed").
+                home.join(format!(".volta/bin/{binary_name}")),
+                home.join(format!(".yarn/bin/{binary_name}")),
+                home.join(format!(".asdf/shims/{binary_name}")),
+                home.join(format!(".nodenv/shims/{binary_name}")),
+                home.join(format!("Library/pnpm/{binary_name}")),
+                home.join(format!(".local/share/pnpm/{binary_name}")),
                 std::path::PathBuf::from(format!("/usr/local/bin/{binary_name}")),
                 std::path::PathBuf::from(format!("/opt/homebrew/bin/{binary_name}")),
-            ]);
+            ] {
+                push_candidate(&mut paths, &mut seen, path);
+            }
+
+            // pnpm's global bin dir is configurable — trust $PNPM_HOME when set.
+            if let Ok(pnpm_home) = std::env::var("PNPM_HOME") {
+                push_candidate(
+                    &mut paths,
+                    &mut seen,
+                    std::path::PathBuf::from(pnpm_home).join(binary_name),
+                );
+            }
+
+            // fnm keeps each Node version's global installs under its own dir,
+            // like NVM below. Default FNM_DIR differs per platform.
+            for fnm_base in [
+                home.join(".local/share/fnm/node-versions"),
+                home.join("Library/Application Support/fnm/node-versions"),
+                home.join(".fnm/node-versions"),
+            ] {
+                if let Ok(entries) = std::fs::read_dir(&fnm_base) {
+                    for entry in entries.flatten().filter(|e| e.path().is_dir()) {
+                        push_candidate(
+                            &mut paths,
+                            &mut seen,
+                            entry.path().join("installation/bin").join(binary_name),
+                        );
+                    }
+                }
+            }
+
+            // Enumerate *every* installed Node version's bin dir (newest first),
+            // not just the latest. `get_extended_path()` (utils.rs) only adds the
+            // single most-recent NVM version to PATH, so an agent CLI installed
+            // under an older Node would be missed there — we walk them all here.
+            let nvm_versions = home.join(".nvm/versions/node");
+            if let Ok(entries) = std::fs::read_dir(&nvm_versions) {
+                let mut versions: Vec<_> =
+                    entries.flatten().filter(|e| e.path().is_dir()).collect();
+                versions.sort_by_key(|entry| {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    let parts: Vec<u64> = name
+                        .trim_start_matches('v')
+                        .split('.')
+                        .map(|p| p.parse().unwrap_or(0))
+                        .collect();
+                    std::cmp::Reverse(parts)
+                });
+                for entry in versions {
+                    push_candidate(
+                        &mut paths,
+                        &mut seen,
+                        entry.path().join("bin").join(binary_name),
+                    );
+                }
+            }
 
             // Claude desktop app's bundled CLI (latest version dir wins).
             let claude_app_base = home.join("Library/Application Support/Claude/claude-code");
@@ -213,7 +335,7 @@ fn candidate_paths_for(binary_name: &str) -> Vec<std::path::PathBuf> {
                         std::cmp::Reverse(parts)
                     });
                     for entry in versions {
-                        paths.push(entry.path().join(binary_name));
+                        push_candidate(&mut paths, &mut seen, entry.path().join(binary_name));
                     }
                 }
             }
@@ -225,14 +347,53 @@ fn candidate_paths_for(binary_name: &str) -> Vec<std::path::PathBuf> {
             {
                 if output.status.success() {
                     let prefix = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    paths
-                        .push(std::path::PathBuf::from(&prefix).join(format!("bin/{binary_name}")));
+                    push_candidate(
+                        &mut paths,
+                        &mut seen,
+                        std::path::PathBuf::from(&prefix).join(format!("bin/{binary_name}")),
+                    );
                 }
             }
         }
     }
 
     paths
+}
+
+// Walks every dir in `path_env`, emitting a candidate per dir (with the
+// platform's executable extensions on Windows). This intentionally mirrors the
+// dir-walk in `utils::find_executable`, but unlike that helper — which returns
+// the first hit — we collect the *full* candidate list so the caller's
+// validation/shadowing logic (`find_validated_binary`) can inspect every match.
+fn add_extended_path_candidates(
+    paths: &mut Vec<std::path::PathBuf>,
+    seen: &mut std::collections::HashSet<std::path::PathBuf>,
+    binary_name: &str,
+    path_env: &str,
+) {
+    for dir in std::env::split_paths(path_env) {
+        #[cfg(windows)]
+        for name in [
+            binary_name.to_string(),
+            format!("{binary_name}.exe"),
+            format!("{binary_name}.cmd"),
+        ] {
+            push_candidate(paths, seen, dir.join(name));
+        }
+
+        #[cfg(not(windows))]
+        push_candidate(paths, seen, dir.join(binary_name));
+    }
+}
+
+fn push_candidate(
+    paths: &mut Vec<std::path::PathBuf>,
+    seen: &mut std::collections::HashSet<std::path::PathBuf>,
+    path: std::path::PathBuf,
+) {
+    if seen.insert(path.clone()) {
+        paths.push(path);
+    }
 }
 
 #[tauri::command]
@@ -276,56 +437,31 @@ pub async fn check_claude_cli_status() -> AgentCliStatus {
     }
 }
 
-#[tauri::command]
-#[tracing::instrument]
-pub async fn install_claude_cli() -> Result<(), CommandError> {
-    let agent = get_active_agent();
-
-    if is_mock_mode() {
-        tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-        crate::commands::setup::mock_install(agent.setup_item_ids.0);
-        return Ok(());
-    }
-
-    #[cfg(windows)]
-    {
-        if let Some(msg) = agent.install_message_windows {
-            return Err((msg.to_string()).into());
-        }
-        return Err((format!(
-            "{} does not support automatic installation on Windows.",
-            agent.display_name
-        ))
-        .into());
-    }
-
-    #[cfg(not(windows))]
-    {
-        let install_cmd = agent.install_command_unix.ok_or_else(|| {
-            format!(
-                "{} does not support automatic installation.",
-                agent.display_name
-            )
-        })?;
-
-        let output = create_command("bash")
-            .args(["-c", install_cmd])
-            .env("PATH", get_extended_path())
-            .output()
-            .map_err(|e| format!("Failed to run installer: {e}"))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err((format!("Failed to install {}: {}", agent.display_name, stderr)).into());
-        }
-
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_transcript_exists_requires_the_jsonl() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "5c920cd0-7d84-4d03-9973-1c9c24a0d531";
+        assert!(!session_transcript_exists(dir.path(), id));
+        std::fs::write(dir.path().join(format!("{id}.jsonl")), b"{}").unwrap();
+        assert!(session_transcript_exists(dir.path(), id));
+    }
+
+    #[test]
+    fn session_sidecar_directory_alone_is_not_a_session() {
+        // Regression: Claude leaves `<session-id>/` (subagents/, tool-results/)
+        // behind after pruning the transcript. Counting that directory made
+        // resume claim a session the CLI rejects, and the terminal retried the
+        // doomed resume in a tight loop until the webview locked up.
+        let dir = tempfile::tempdir().unwrap();
+        let id = "5c920cd0-7d84-4d03-9973-1c9c24a0d531";
+        std::fs::create_dir(dir.path().join(id)).unwrap();
+        std::fs::create_dir(dir.path().join(id).join("tool-results")).unwrap();
+        assert!(!session_transcript_exists(dir.path(), id));
+    }
 
     #[test]
     fn binary_runs_returns_false_for_nonexistent_path() {
@@ -360,5 +496,56 @@ mod tests {
         // Should include at least one entry — at minimum the built-in fallbacks
         // even on a machine without a `claude` install.
         assert!(!paths.is_empty());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn candidate_paths_for_covers_node_version_managers() {
+        // Issue #242: installs via volta / pnpm / asdf / nodenv were invisible
+        // to detection. Guard the fixed candidate list against regressing.
+        let home = dirs::home_dir().expect("home dir");
+        let paths = candidate_paths_for("codex");
+        for expected in [
+            home.join(".volta/bin/codex"),
+            home.join(".yarn/bin/codex"),
+            home.join(".asdf/shims/codex"),
+            home.join(".nodenv/shims/codex"),
+            home.join("Library/pnpm/codex"),
+            home.join(".local/share/pnpm/codex"),
+        ] {
+            assert!(
+                paths.contains(&expected),
+                "candidate list is missing {}",
+                expected.display()
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn add_extended_path_candidates_walks_shell_path_dirs() {
+        let mut paths = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        add_extended_path_candidates(
+            &mut paths,
+            &mut seen,
+            "codex",
+            "/tmp/shipstudio-a:/tmp/shipstudio-b",
+        );
+
+        assert!(paths.contains(&std::path::PathBuf::from("/tmp/shipstudio-a/codex")));
+        assert!(paths.contains(&std::path::PathBuf::from("/tmp/shipstudio-b/codex")));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn candidate_paths_for_does_not_emit_unexpanded_nvm_glob() {
+        let paths = candidate_paths_for("codex");
+        assert!(
+            paths
+                .iter()
+                .all(|p| !p.to_string_lossy().contains("/.nvm/versions/node/*/")),
+            "candidate paths must contain real NVM directories, not a literal wildcard"
+        );
     }
 }

@@ -13,10 +13,18 @@ import { invoke } from '@tauri-apps/api/core';
 import { spawn, IPty } from 'tauri-pty';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { homeDir } from '@tauri-apps/api/path';
-import { readTextFile } from '@tauri-apps/plugin-fs';
 import { logger } from './logger';
+import { readProjectFile } from './code';
+import { asCommandError, formatCommandError, isProjectFolderGoneError } from './errors';
 import { trackError } from './analytics';
 import { isWindows } from './setup';
+import { detectPackageManager } from './github';
+import {
+  PackageManager,
+  execScriptCommand,
+  normalizePackageManager,
+  runScriptCommand,
+} from './package-manager';
 
 /** Basic project information */
 export interface Project {
@@ -53,6 +61,8 @@ export interface DashboardProject {
   is_external: boolean;
   /** Active monorepo workspace subpath (e.g. `apps/admin`), or null. */
   workspace_subpath: string | null;
+  /** Number of linked git worktrees under `~/ShipStudio/.worktrees/<name>`, or null. */
+  worktree_count: number | null;
 }
 
 /**
@@ -79,6 +89,17 @@ export async function listProjects(): Promise<{ name: string; path: string }[]> 
  */
 export async function ensureShipStudioDir(): Promise<string> {
   return invoke<string>('ensure_shipstudio_dir');
+}
+
+/**
+ * Whether a file or folder already exists at `path` inside an allowed projects
+ * root. Backend-validated — the Tauri `fs` plugin scope doesn't whitelist
+ * arbitrary `~/ShipStudio` paths for `exists`, and this also covers custom
+ * project roots. Used by the import flow's name-collision check.
+ * @param path - Absolute path to probe (inside the projects root)
+ */
+export async function projectPathExists(path: string): Promise<boolean> {
+  return invoke<boolean>('project_path_exists', { path });
 }
 
 /**
@@ -135,6 +156,14 @@ export async function uploadProjectThumbnail(
  */
 export async function deleteProject(path: string): Promise<void> {
   return invoke<void>('delete_project', { path });
+}
+
+/**
+ * Remove a project from Ship Studio without deleting its files.
+ * @param path - Absolute path to the project directory to hide from the dashboard
+ */
+export async function removeProjectFromApp(path: string): Promise<void> {
+  return invoke<void>('remove_project_from_app', { path });
 }
 
 /**
@@ -209,21 +238,22 @@ function hasShellSyntax(script: string): boolean {
 }
 
 /**
- * Parse a dev script command and return args for npx to run it with correct port.
- * Handles scripts like "vite dev --port 3000" or "next dev -p 3000".
- * Uses npx to ensure local node_modules/.bin executables are found.
+ * Parse a dev script command and return its tokens, with any hardcoded port
+ * replaced. Handles scripts like "vite dev --port 3000" or "next dev -p 3000".
+ * The caller executes the tokens through the project's own package manager
+ * (see execScriptCommand) so local node_modules/.bin executables are found.
  *
- * Falls back to returning null for complex shell scripts (with &&, ||, |, ;, or env vars)
- * which should be run via npm instead.
+ * Returns null for complex shell scripts (with &&, ||, |, ;, or env vars)
+ * which should be run via the package manager's script runner instead.
  *
  * @param script - The npm script command (e.g., "vite dev --port 3000")
  * @param desiredPort - The port we want to use
- * @returns Args array for npx command, with port replaced, or null if shell syntax detected
+ * @returns Tokens [binary, ...args] with the port replaced, or null if shell syntax detected
  */
-function parseDevScriptForNpx(script: string, desiredPort: number): string[] | null {
+function parseDevScriptCommand(script: string, desiredPort: number): string[] | null {
   // Check for shell syntax that can't be safely parsed
   if (hasShellSyntax(script)) {
-    logger.info('[DevServer] Dev script contains shell syntax, falling back to npm run dev', {
+    logger.info('[DevServer] Dev script contains shell syntax, falling back to script runner', {
       script,
     });
     return null;
@@ -265,6 +295,36 @@ function parseDevScriptForNpx(script: string, desiredPort: number): string[] | n
 }
 
 /**
+ * Get the extended shell PATH from the backend (includes nvm, Homebrew, the
+ * Claude desktop app, etc.) so spawned processes resolve the same tools the
+ * user's login shell would.
+ */
+export async function getShellPath(): Promise<string> {
+  return invoke<string>('get_shell_path');
+}
+
+/**
+ * Get the backend process's system environment variables. Needed on Windows,
+ * where a spawned process's env replaces (rather than merges with) the parent
+ * environment, so essential vars (SystemRoot, COMSPEC, PATHEXT, ...) must be
+ * passed through explicitly.
+ */
+export async function getSystemEnv(): Promise<Record<string, string>> {
+  return invoke<Record<string, string>>('get_system_env');
+}
+
+/**
+ * True when file content contains an unresolved git merge-conflict marker
+ * (a line starting with `<<<<<<<`). Used to explain a package.json that
+ * fails to parse because a merge conflict was left in it (issue #577) —
+ * git's conflict markers are the overwhelmingly common way a JSON file
+ * comes to start with `<`.
+ */
+export function hasMergeConflictMarkers(content: string): boolean {
+  return /^<{7}( |\r?$)/m.test(content);
+}
+
+/**
  * Start the development server for a project.
  * Intelligently handles different frameworks (Vite, Next.js, etc.)
  * by parsing the dev script and ensuring the correct port is used.
@@ -288,10 +348,33 @@ export async function startDevServer(
   // Get extended PATH from backend (includes nvm, Homebrew, etc.)
   const home = await homeDir();
   const homeNormalized = home.endsWith('/') ? home : `${home}/`;
-  const fullPath = await invoke<string>('get_shell_path');
+  const fullPath = await getShellPath();
 
-  let command = 'npm';
-  let args: string[] = ['run', 'dev', '--', '--port', port.toString()];
+  // Spawn the dev server with the project's own package manager. npm's
+  // runners parse npm-only manifest fields before anything runs — a project
+  // with an `overrides` block npm rejects dies with EOVERRIDE at launch even
+  // though it installs with bun — and `npx bash …` fails outright because
+  // npx never falls back to PATH. Detection walks up from the cwd, so
+  // monorepo workspace subpaths resolve to the repo-root lockfile.
+  let packageManager: PackageManager = 'npm';
+  try {
+    packageManager = normalizePackageManager(await detectPackageManager(projectPath));
+    if (packageManager !== 'npm') {
+      logger.info('[DevServer] Detected non-npm package manager', {
+        projectPath,
+        packageManager,
+      });
+    }
+  } catch (e) {
+    logger.warn('[DevServer] detectPackageManager failed; assuming npm', {
+      projectPath,
+      error: e instanceof Error ? e.message : String(e),
+    });
+  }
+
+  const fallbackRunner = runScriptCommand(packageManager, 'dev', ['--port', port.toString()]);
+  let command = fallbackRunner.command;
+  let args = fallbackRunner.args;
 
   if (customCommand) {
     // Custom command provided — split into command + args, bypass package.json parsing
@@ -307,47 +390,96 @@ export async function startDevServer(
     }
   } else {
     // Try to read package.json to get the dev script and parse it to use correct port
-    // We use npx to run the command so that local node_modules/.bin executables are found
+    // We run it through the project's package manager so local binaries are found
     try {
-      const packageJsonPath = `${projectPath}/package.json`;
-      logger.info('[DevServer] Reading package.json', { path: packageJsonPath, desiredPort: port });
-      const packageJson = await readTextFile(packageJsonPath);
-      const pkg = JSON.parse(packageJson) as { scripts?: { dev?: string } };
-      const devScript = pkg.scripts?.dev;
-
-      if (devScript) {
-        // Parse the dev script and replace any hardcoded port with our desired port
-        // Use npx to run the command so local binaries are found
-        // Returns null if the script contains shell syntax (&&, ||, |, ;, or env vars)
-        const npxArgs = parseDevScriptForNpx(devScript, port);
-        if (npxArgs) {
-          command = 'npx';
-          args = npxArgs;
-          logger.info('[DevServer] Parsed dev script successfully', {
-            original: devScript,
-            command,
-            args: args.join(' '),
-            port,
-          });
-        } else {
-          // Script has shell syntax - use npm run dev which respects the PORT env var
-          logger.info('[DevServer] Using npm run dev for shell script', {
-            original: devScript,
-            port,
-          });
-        }
+      logger.info('[DevServer] Reading package.json', { projectPath, desiredPort: port });
+      // Read through the backend rather than plugin-fs: validate_project_path
+      // accepts registered external projects anywhere on disk, while the
+      // static fs scope only covers $HOME and /Volumes — so projects in e.g.
+      // /Applications/XAMPP lost dev-script parsing (issue #264). It also
+      // sidesteps Windows mixed-separator concatenation (issue #257).
+      const file = await readProjectFile(projectPath, 'package.json');
+      if (hasMergeConflictMarkers(file.content)) {
+        // An unresolved git merge conflict in package.json: JSON.parse would
+        // throw "Unrecognized token '<'" and telemetry recorded an app bug
+        // for what is a user-actionable repo state (issue #577). Surface the
+        // real cause in the dev-server log instead — the script-runner
+        // fallback below still spawns (and prints the manager's own
+        // EJSONPARSE), so the user sees both messages where they're looking.
+        logger.warn(
+          '[DevServer] package.json contains unresolved merge conflict markers; falling back to script runner',
+          { projectPath }
+        );
+        onOutput?.(
+          '[Ship Studio] package.json has an unresolved merge conflict — resolve it (Branches → Resolve conflicts) and restart the dev server.\r\n'
+        );
       } else {
-        logger.warn('[DevServer] No dev script found in package.json, using npm run dev');
+        const pkg = JSON.parse(file.content) as { scripts?: { dev?: string } };
+        const devScript = pkg.scripts?.dev;
+
+        if (devScript) {
+          // Parse the dev script and replace any hardcoded port with our desired port.
+          // Returns null if the script contains shell syntax (&&, ||, |, ;, or env vars).
+          const scriptTokens = parseDevScriptCommand(devScript, port);
+          if (scriptTokens) {
+            const runner = execScriptCommand(
+              packageManager,
+              scriptTokens[0],
+              scriptTokens.slice(1)
+            );
+            command = runner.command;
+            args = runner.args;
+            logger.info('[DevServer] Parsed dev script successfully', {
+              original: devScript,
+              command,
+              args: args.join(' '),
+              port,
+            });
+          } else {
+            // Script has shell syntax - use the package manager's script
+            // runner, which respects the PORT env var
+            logger.info('[DevServer] Using script runner for shell script', {
+              packageManager,
+              original: devScript,
+              port,
+            });
+          }
+        } else {
+          logger.warn('[DevServer] No dev script found in package.json, using script runner');
+        }
       }
     } catch (e) {
-      // Fall back to npm run dev with port forwarded via -- --port
-      // This handles external projects where readTextFile is blocked by Tauri scope
-      trackError('devserver_package_json', e, 'Workspace');
-      const errorMessage = e instanceof Error ? e.message : String(e);
-      logger.error('[DevServer] Failed to read/parse package.json, falling back to npm run dev', {
-        error: errorMessage,
-        projectPath,
-      });
+      // Fall back to the package manager's script runner with the port
+      // forwarded as an argument (e.g. package.json genuinely missing, or
+      // not valid JSON). CommandError rejections are plain objects —
+      // String() renders them as "[object Object]" (issue #332); format
+      // them like the toasts do.
+      const errorMessage = formatCommandError(asCommandError(e));
+      if (errorMessage.includes('File not found: package.json')) {
+        // A project with no package.json at all (framework detected from its
+        // config file alone) is a known project state, not an app bug —
+        // useDevServer skips the spawn for the common case (issue #593), and
+        // remaining paths (restarts, monorepo cwd) must not page telemetry.
+        logger.warn('[DevServer] No package.json found; falling back to script runner', {
+          projectPath,
+        });
+      } else if (isProjectFolderGoneError(e)) {
+        // The project folder was moved, renamed, or deleted outside Ship Studio
+        // while its session stayed open — an environment state, not an app bug
+        // (issue #822). Same treatment as the missing-package.json case.
+        logger.warn('[DevServer] Project folder is gone; falling back to script runner', {
+          projectPath,
+        });
+      } else {
+        trackError('devserver_package_json', e, 'Workspace');
+        logger.error(
+          '[DevServer] Failed to read/parse package.json, falling back to script runner',
+          {
+            error: errorMessage,
+            projectPath,
+          }
+        );
+      }
     }
   }
 
@@ -363,7 +495,7 @@ export async function startDevServer(
   // Must pass all essential env vars since env replaces (not merges with) parent environment.
   // On Windows, many system env vars (SystemRoot, COMSPEC, PATHEXT, TEMP, etc.) are required
   // for Node.js and cmd.exe to function, so we fetch them from the backend.
-  const systemEnv = await invoke<Record<string, string>>('get_system_env');
+  const systemEnv = await getSystemEnv();
   const env: Record<string, string> = isWindows()
     ? {
         ...systemEnv,
@@ -634,6 +766,24 @@ export async function setCustomDevCommand(
 }
 
 /**
+ * Get the configured dev server port for a project.
+ * @param projectPath - Absolute path to the project directory
+ * @returns The saved port, or null when the project uses its derived default
+ */
+export async function getDevServerPort(projectPath: string): Promise<number | null> {
+  return invoke<number | null>('get_dev_server_port', { projectPath });
+}
+
+/**
+ * Set the dev server port for a project.
+ * @param projectPath - Absolute path to the project directory
+ * @param port - Port number to use
+ */
+export async function setDevServerPort(projectPath: string, port: number): Promise<void> {
+  return invoke<void>('set_dev_server_port', { projectPath, port });
+}
+
+/**
  * Get whether the project is forced to serve as a static site (overriding the
  * `generic` classification a root `package.json` would otherwise trigger).
  * @param projectPath - Absolute path to the project directory
@@ -709,17 +859,30 @@ export function resolveWorkspacePath(projectPath: string, subpath: string | null
 export interface DependencyStatus {
   /** True when `node_modules` is present (or the project has no package.json). */
   installed: boolean;
-  /** True when the project has a `package.json` at all. */
+  /** True when the project has a `package.json` at all (repo root OR workspace subpath). */
   hasPackageJson: boolean;
+  /**
+   * True when a `package.json` exists at the resolved dev-server cwd — the
+   * workspace subpath for monorepo projects, the repo root otherwise. This is
+   * the flag that answers "will `npm run dev` at the cwd find a package.json";
+   * `hasPackageJson` only answers "does an install make sense somewhere"
+   * (issue #656).
+   */
+  workspaceHasPackageJson: boolean;
 }
 
 /** Check whether dependencies are installed for a project. */
 export async function checkDependenciesInstalled(projectPath: string): Promise<DependencyStatus> {
-  const raw = await invoke<{ installed: boolean; has_package_json: boolean }>(
-    'check_dependencies_installed',
-    { projectPath }
-  );
-  return { installed: raw.installed, hasPackageJson: raw.has_package_json };
+  const raw = await invoke<{
+    installed: boolean;
+    has_package_json: boolean;
+    workspace_has_package_json: boolean;
+  }>('check_dependencies_installed', { projectPath });
+  return {
+    installed: raw.installed,
+    hasPackageJson: raw.has_package_json,
+    workspaceHasPackageJson: raw.workspace_has_package_json,
+  };
 }
 
 /**

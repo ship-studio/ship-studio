@@ -9,6 +9,7 @@
  * @module lib/plugin-loader
  */
 
+import { asCommandError, formatCommandError } from './errors';
 import { readPluginBundle } from './plugins';
 import { trackError } from './analytics';
 import { logger } from './logger';
@@ -28,6 +29,12 @@ export interface PluginModule {
   onDeactivate?: () => void;
 }
 
+/**
+ * Called when a plugin's onActivate/onDeactivate lifecycle hook throws.
+ * Lets callers surface the failure (toast) — the loader itself only logs.
+ */
+export type PluginLifecycleErrorHandler = (pluginName: string, error: unknown) => void;
+
 /** Maximum time (ms) to wait for a plugin's dynamic import to resolve */
 const PLUGIN_LOAD_TIMEOUT_MS = 10_000;
 
@@ -36,6 +43,18 @@ const moduleCache = new Map<string, PluginModule>();
 
 /** Cache of blob URLs for cleanup */
 const blobUrlCache = new Map<string, string>();
+
+/**
+ * Tombstones for unloaded plugin modules, keyed like `moduleCache`.
+ *
+ * `onDeactivate` can't cancel work that's already in flight (a timer tick
+ * that fired just before deactivation, a promise awaiting a backend round
+ * trip), so those calls reject after the plugin is gone — e.g. with
+ * "Plugin 'x' not found" on project switch or uninstall (issue #288).
+ * Callers check `wasPluginUnloaded` to treat such late rejections as an
+ * expected transient state instead of a user-facing error.
+ */
+const unloadedKeys = new Set<string>();
 
 function cacheKey(projectPath: string, pluginId: string): string {
   return `${projectPath}:${pluginId}`;
@@ -51,7 +70,8 @@ function cacheKey(projectPath: string, pluginId: string): string {
  */
 export async function loadPluginModule(
   projectPath: string,
-  pluginId: string
+  pluginId: string,
+  onError?: PluginLifecycleErrorHandler
 ): Promise<PluginModule> {
   const key = cacheKey(projectPath, pluginId);
 
@@ -92,6 +112,7 @@ export async function loadPluginModule(
     };
 
     moduleCache.set(key, pluginModule);
+    unloadedKeys.delete(key);
 
     // Call onActivate lifecycle hook
     if (pluginModule.onActivate) {
@@ -100,8 +121,9 @@ export async function loadPluginModule(
       } catch (e) {
         trackError('plugin_onactivate', e, 'Workspace');
         logger.error(`Plugin ${pluginId} onActivate failed`, {
-          error: e instanceof Error ? e.message : String(e),
+          error: formatCommandError(asCommandError(e)),
         });
+        onError?.(pluginModule.name, e);
       }
     }
 
@@ -110,14 +132,18 @@ export async function loadPluginModule(
     // Clean up blob URL on failure
     URL.revokeObjectURL(blobUrl);
     blobUrlCache.delete(key);
-    throw new Error(`Failed to load plugin ${pluginId}: ${String(e)}`);
+    throw new Error(`Failed to load plugin ${pluginId}: ${formatCommandError(asCommandError(e))}`);
   }
 }
 
 /**
  * Unload a plugin module, cleaning up its Blob URL and cache entry.
  */
-export function unloadPluginModule(projectPath: string, pluginId: string): void {
+export function unloadPluginModule(
+  projectPath: string,
+  pluginId: string,
+  onError?: PluginLifecycleErrorHandler
+): void {
   const key = cacheKey(projectPath, pluginId);
 
   const mod = moduleCache.get(key);
@@ -127,18 +153,29 @@ export function unloadPluginModule(projectPath: string, pluginId: string): void 
     } catch (e) {
       trackError('plugin_ondeactivate', e, 'Workspace');
       logger.error(`Plugin ${pluginId} onDeactivate failed`, {
-        error: e instanceof Error ? e.message : String(e),
+        error: formatCommandError(asCommandError(e)),
       });
+      onError?.(mod.name, e);
     }
   }
 
   moduleCache.delete(key);
+  unloadedKeys.add(key);
 
   const blobUrl = blobUrlCache.get(key);
   if (blobUrl) {
     URL.revokeObjectURL(blobUrl);
     blobUrlCache.delete(key);
   }
+}
+
+/**
+ * Whether a plugin module was unloaded (and not since re-loaded) for this
+ * project. Used to recognize backend rejections from calls that were already
+ * in flight when the plugin was deactivated (issue #288).
+ */
+export function wasPluginUnloaded(projectPath: string, pluginId: string): boolean {
+  return unloadedKeys.has(cacheKey(projectPath, pluginId));
 }
 
 /** Plugins that crashed at render time. Checked synchronously by PluginSlot to skip them. */

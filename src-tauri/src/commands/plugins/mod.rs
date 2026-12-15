@@ -2,7 +2,9 @@
  * Plugin management commands for Ship Studio.
  *
  * Plugins are project-level: each project has its own plugins directory
- * at <project>/.shipstudio/plugins/.
+ * at <project>/.shipstudio/plugins/. Git worktrees of one repository all
+ * resolve to the MAIN worktree's directory (see `plugins_owner_root`), so
+ * installing a plugin from any worktree makes it available in every one.
  *
  * Provides commands for:
  * - Listing, installing, uninstalling, and updating plugins
@@ -22,11 +24,11 @@ pub use plugin_lifecycle::*;
 pub use plugin_storage::*;
 
 use crate::errors::CommandError;
-use crate::utils::{create_command, get_extended_path, validate_project_path};
+use crate::utils::{create_command, find_executable, get_extended_path, validate_project_path};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use tauri::AppHandle;
 
@@ -264,14 +266,79 @@ pub struct ShellResult {
 
 // ── Shared helpers ──────────────────────────────────────────────────────────
 
-/// Get the plugins directory for a project: <project>/.shipstudio/plugins/
-pub(crate) fn get_plugins_dir(project_path: &str) -> Result<PathBuf, String> {
+/// Maps a checkout path to the directory that owns its plugins. Cached
+/// forever: a path's main worktree never changes while the path exists.
+static PLUGINS_OWNER_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, PathBuf>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Resolves the project directory that owns plugins for this checkout: the
+/// repository's MAIN worktree. Plugins belong to the project, not the
+/// checkout — an install from any linked git worktree must be visible in all
+/// of them, exactly like git shares refs/config via the common dir. Non-git
+/// directories and main worktrees resolve to themselves.
+fn plugins_owner_root(validated: &Path) -> PathBuf {
+    // Only a LINKED git worktree has a `.git` pointer file; main checkouts
+    // have a `.git` directory and everything else has none. Anything that
+    // isn't a linked worktree owns its own plugins — resolving via git for
+    // those would walk up to an unrelated enclosing repo (e.g. a dotfiles
+    // repo at $HOME) and relocate plugin storage there.
+    if !validated.join(".git").is_file() {
+        return validated.to_path_buf();
+    }
+    if let Ok(cache) = PLUGINS_OWNER_CACHE.lock() {
+        if let Some(owner) = cache.get(validated) {
+            return owner.clone();
+        }
+    }
+    let resolved = (|| {
+        let output = crate::utils::git_command_in(validated)
+            .ok()?
+            .args(["rev-parse", "--git-common-dir"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if raw.is_empty() {
+            return None;
+        }
+        // The common dir may be reported relative to the cwd.
+        let common = if Path::new(&raw).is_absolute() {
+            PathBuf::from(raw)
+        } else {
+            validated.join(raw)
+        };
+        // <main>/.git → <main>. Anything else (bare repos) keeps per-dir plugins.
+        if common.file_name().is_some_and(|n| n == ".git") {
+            common.parent().map(Path::to_path_buf)
+        } else {
+            None
+        }
+    })()
+    .unwrap_or_else(|| validated.to_path_buf());
+    if let Ok(mut cache) = PLUGINS_OWNER_CACHE.lock() {
+        cache.insert(validated.to_path_buf(), resolved.clone());
+    }
+    resolved
+}
+
+/// Get the plugins directory for a project: `<main worktree>/.shipstudio/plugins/`.
+/// All git worktrees of one repository share a single plugin store.
+///
+/// Returns `CommandError` rather than `String`: `validate_project_path`
+/// classifies a vanished project folder as `Expected`, and round-tripping that
+/// through `String` collapsed it back to `Other`, so every plugin command
+/// auto-reported "folder no longer exists" to telemetry (issue #831).
+pub(crate) fn get_plugins_dir(project_path: &str) -> Result<PathBuf, CommandError> {
     let validated = validate_project_path(project_path)?;
-    Ok(validated.join(".shipstudio").join("plugins"))
+    Ok(plugins_owner_root(&validated)
+        .join(".shipstudio")
+        .join("plugins"))
 }
 
 /// Read the plugin registry for a project
-pub(crate) fn read_registry(project_path: &str) -> Result<Registry, String> {
+pub(crate) fn read_registry(project_path: &str) -> Result<Registry, crate::errors::CommandError> {
     let plugins_dir = get_plugins_dir(project_path)?;
     let registry_path = plugins_dir.join("registry.json");
 
@@ -279,22 +346,33 @@ pub(crate) fn read_registry(project_path: &str) -> Result<Registry, String> {
         return Ok(Registry::default());
     }
 
-    let content =
-        fs::read_to_string(&registry_path).map_err(|e| format!("Failed to read registry: {e}"))?;
+    // classify_fs_error: macOS TCC's EPERM (project under Desktop/Documents/
+    // iCloud …) becomes an actionable Expected, not telemetry noise (#545).
+    let content = fs::read_to_string(&registry_path).map_err(|e| {
+        crate::utils::classify_fs_error("read this project's plugin registry", &registry_path, &e)
+    })?;
 
-    serde_json::from_str(&content).map_err(|e| format!("Failed to parse registry: {e}"))
+    serde_json::from_str(&content)
+        .map_err(|e| crate::errors::CommandError::from(format!("Failed to parse registry: {e}")))
 }
 
 /// Write the plugin registry for a project
-pub(crate) fn write_registry(project_path: &str, registry: &Registry) -> Result<(), String> {
+pub(crate) fn write_registry(
+    project_path: &str,
+    registry: &Registry,
+) -> Result<(), crate::errors::CommandError> {
     let plugins_dir = get_plugins_dir(project_path)?;
-    fs::create_dir_all(&plugins_dir).map_err(|e| format!("Failed to create plugins dir: {e}"))?;
+    fs::create_dir_all(&plugins_dir).map_err(|e| {
+        crate::utils::classify_fs_error("create this project's plugins folder", &plugins_dir, &e)
+    })?;
 
     let registry_path = plugins_dir.join("registry.json");
     let content = serde_json::to_string_pretty(registry)
         .map_err(|e| format!("Failed to serialize registry: {e}"))?;
 
-    fs::write(&registry_path, content).map_err(|e| format!("Failed to write registry: {e}"))
+    fs::write(&registry_path, content).map_err(|e| {
+        crate::utils::classify_fs_error("write this project's plugin registry", &registry_path, &e)
+    })
 }
 
 /// Read a plugin's manifest from its directory
@@ -312,7 +390,13 @@ pub(crate) fn read_manifest(plugin_dir: &std::path::Path) -> Result<PluginManife
 
 /// Read the HEAD commit hash from a git repo directory
 pub(crate) fn read_git_head(repo_dir: &PathBuf) -> String {
-    let output = create_command("git")
+    // Resolve git to a full path — a bare "git" with an overridden PATH can fail
+    // to spawn on Windows even when git is installed. A missing commit hash is
+    // non-fatal here (update checks fall back to "update available").
+    let Some(git) = find_executable("git") else {
+        return String::new();
+    };
+    let output = create_command(&git)
         .args(["rev-parse", "HEAD"])
         .current_dir(repo_dir)
         .env("PATH", get_extended_path())
@@ -345,8 +429,12 @@ pub(crate) fn validate_plugin_id(plugin_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Get the storage file path for a plugin
-pub(crate) fn get_storage_path(plugin_id: &str, project_path: &str) -> Result<PathBuf, String> {
+/// Get the storage file path for a plugin. `CommandError` for the same reason
+/// as [`get_plugins_dir`] — a `String` hop erases `Expected` (issue #831).
+pub(crate) fn get_storage_path(
+    plugin_id: &str,
+    project_path: &str,
+) -> Result<PathBuf, CommandError> {
     validate_plugin_id(plugin_id)?;
 
     let plugins_dir = get_plugins_dir(project_path)?;
@@ -379,8 +467,17 @@ pub fn read_plugin_bundle(project_path: String, plugin_id: String) -> Result<Str
             .join("index.js")
     };
 
+    // Expected, not Other: a missing bundle is a broken-install machine state
+    // the frontend already handles (usePlugins' self-heal re-installs from
+    // source, then warns). `Other` auto-reported it at the IPC boundary before
+    // any of that ran, so every session re-filed the same bug (issue #770).
+    // The message text is load-bearing — usePlugins' `isMissingBundleError`
+    // matches on it — so it stays byte-identical.
     if !bundle_path.exists() {
-        return Err((format!("Plugin bundle not found: {}", bundle_path.display())).into());
+        return Err(CommandError::expected(format!(
+            "Plugin bundle not found: {}",
+            bundle_path.display()
+        )));
     }
 
     fs::read_to_string(&bundle_path).map_err(|e| CommandError::Io {
@@ -454,6 +551,21 @@ mod tests {
         assert!(manifest.setup.is_empty());
     }
 
+    /// Issue #831: these helpers used to return `Result<_, String>`, which
+    /// collapsed `validate_project_path`'s `Expected` ("folder no longer
+    /// exists") into `Other` — auto-reporting a vanished project folder as a
+    /// bug from every plugin command.
+    #[test]
+    fn plugins_dir_keeps_expected_for_a_vanished_project() {
+        let gone = std::env::temp_dir().join("shipstudio-not-a-real-project-831");
+        assert!(!gone.exists());
+        let err = get_plugins_dir(&gone.to_string_lossy()).unwrap_err();
+        assert!(matches!(err, CommandError::Expected { .. }), "got: {err:?}");
+
+        let err = get_storage_path("vercel", &gone.to_string_lossy()).unwrap_err();
+        assert!(matches!(err, CommandError::Expected { .. }), "got: {err:?}");
+    }
+
     #[test]
     fn test_storage_path_invalid_plugin_id() {
         let result = get_storage_path("../evil", "/tmp/test");
@@ -461,5 +573,45 @@ mod tests {
 
         let result = get_storage_path(".hidden", "/tmp/test");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn plugins_owner_root_resolves_worktrees_to_main() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let main = tmp.path().join("repo");
+        std::fs::create_dir_all(&main).unwrap();
+        let run = |args: &[&str], cwd: &std::path::Path| {
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .expect("git")
+                .status
+                .success());
+        };
+        run(&["init", "-q", "-b", "main"], &main);
+        run(&["config", "user.email", "t@t"], &main);
+        run(&["config", "user.name", "t"], &main);
+        run(&["commit", "-q", "--allow-empty", "-m", "init"], &main);
+        let wt = tmp.path().join("wt-feature");
+        run(
+            &["worktree", "add", "-b", "feature", wt.to_str().unwrap()],
+            &main,
+        );
+
+        let canon = |p: &std::path::Path| dunce::canonicalize(p).unwrap();
+        // A linked worktree resolves to the main worktree...
+        assert_eq!(canon(&plugins_owner_root(&canon(&wt))), canon(&main));
+        // ...the main worktree resolves to itself...
+        assert_eq!(canon(&plugins_owner_root(&canon(&main))), canon(&main));
+        // ...and a non-git directory falls back to itself.
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(plugins_owner_root(&canon(&plain)), canon(&plain));
+        // ...even when that non-git directory sits INSIDE a repo (dotfiles
+        // repos at $HOME): plugins must not relocate to the enclosing repo.
+        let nested = main.join("not-a-repo-itself");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(plugins_owner_root(&canon(&nested)), canon(&nested));
     }
 }

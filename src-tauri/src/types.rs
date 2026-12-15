@@ -55,7 +55,7 @@ pub struct ProjectInfo {
 }
 
 /// Enhanced project info for dashboard display
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct DashboardProject {
     pub name: String,
     pub path: String,
@@ -75,6 +75,9 @@ pub struct DashboardProject {
     /// single-package projects. Surfaced on the dashboard card so the user
     /// can tell two imports of the same repo apart.
     pub workspace_subpath: Option<String>,
+    /// Number of linked git worktrees under `<projects_root>/.worktrees/<name>`.
+    /// None when the project has none — the card shows no hint.
+    pub worktree_count: Option<usize>,
 }
 
 /// Next.js page route information
@@ -86,23 +89,26 @@ pub struct PageInfo {
     pub file_path: String,
 }
 
-// ============ Project Metadata (Publish State Persistence) ============
-
-/// Record of a single publish event (staging or production)
-#[derive(Serialize, Deserialize, Clone)]
-pub struct PublishRecord {
-    pub url: String,
-    pub state: String,
-    #[serde(rename = "publishedAt")]
-    pub published_at: u64,
-}
-
-/// Publish metadata for staging and production
-#[derive(Serialize, Deserialize, Clone, Default)]
-pub struct PublishMetadata {
-    pub staging: Option<PublishRecord>,
-    pub production: Option<PublishRecord>,
-}
+// ============ Project Metadata ============
+//
+// A `publish: { staging, production }` block used to live here, holding a URL
+// and a free-text state per environment. Nothing ever wrote it and nothing ever
+// read it, and its shape could not answer the question the hosting UI actually
+// asks — it carried no commit SHA, no provider, and no deployment id, so it
+// could not tell you whether *your* push went live. It was removed in schema
+// v4 in favour of `hosting` (see `commands::hosting::model`).
+//
+// What happens to an existing v3 file, verified end to end by
+// `migrating_a_real_v3_file_keeps_everything_and_invents_nothing` in
+// `commands::projects::metadata`: it parses, `migrate()` stamps it v4, and
+// every other field survives. The `publish` key is **not** dropped — it is
+// caught by the `extra` catch-all below and written back verbatim, so it stays
+// on disk indefinitely rather than "until the next write". That is inert
+// today, because nothing in Rust or TypeScript reads it, but it is the reason
+// `publish` must never be reintroduced as a field name: a future struct member
+// with that name would silently inherit a dead deployment URL and state from
+// before the upgrade, which is exactly the "never assume data" failure v4 was
+// meant to end.
 
 /// Information about stashed changes from a branch switch
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -139,7 +145,7 @@ pub struct RestoreResult {
 
 /// Current schema version for project metadata.
 /// Increment this when making breaking changes to the schema.
-pub const PROJECT_METADATA_SCHEMA_VERSION: u32 = 3;
+pub const PROJECT_METADATA_SCHEMA_VERSION: u32 = 4;
 
 /// A single saved terminal tab.
 #[derive(Serialize, Deserialize, Clone)]
@@ -172,7 +178,10 @@ pub struct ProjectMetadata {
     /// Schema version for migration support. Defaults to 1 if not present (legacy files).
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
-    pub publish: PublishMetadata,
+    /// Which provider(s) this project deploys to, and the last deployment we
+    /// saw, so the hosting section can paint before the network answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosting: Option<crate::commands::hosting::model::HostingMetadata>,
     /// Unix timestamp (ms) when project was last opened
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_opened: Option<u64>,
@@ -230,6 +239,23 @@ pub struct ProjectMetadata {
     /// connects a store via the preview-pane setup flow.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shopify_store: Option<String>,
+    /// ID of the Workspace (Account) this project belongs to — set the first
+    /// time the project is opened. `None` for projects opened before the
+    /// Workspace picker existed; these are treated as belonging to the
+    /// built-in "Default" account.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    /// Default base branch new branches are cut from and PRs merge into for this
+    /// project. Lets teams whose trunk is e.g. `develop` (with `main` reserved
+    /// for a formal release process) branch from and merge into the right place.
+    /// `None` = fall back to the repo's default branch (main/master).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_base_branch: Option<String>,
+    /// Records where each branch was cut from (branch name → base branch), set at
+    /// creation time. Powers the branch-graph visual's fork lineage; branches
+    /// created outside Ship Studio fall back to a `git merge-base` heuristic.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_lineage: Option<std::collections::HashMap<String, String>>,
     /// Keys this app version doesn't know about, preserved verbatim across
     /// read-modify-write cycles — an older build must never silently drop
     /// fields written by a newer one.
@@ -246,7 +272,7 @@ impl Default for ProjectMetadata {
         ProjectMetadata {
             description: "Ship Studio project metadata. Auto-generated - safe to delete if needed, will be recreated.".to_string(),
             schema_version: PROJECT_METADATA_SCHEMA_VERSION,
-            publish: PublishMetadata::default(),
+            hosting: None,
             last_opened: None,
             branch_prefix_username: None,
             stash_info: None,
@@ -261,6 +287,9 @@ impl Default for ProjectMetadata {
             workspace_subpath: None,
             assets_root: None,
             shopify_store: None,
+            account_id: None,
+            default_base_branch: None,
+            branch_lineage: None,
             extra: serde_json::Map::new(),
         }
     }
@@ -274,10 +303,14 @@ impl ProjectMetadata {
             return false;
         }
 
+        // v3 -> v4 dropped the `publish` block. No data work is needed: the
+        // field is gone from the struct, so it is ignored on read and simply
+        // absent from the next write. Nothing consumed it, so nothing is lost.
+
         // Future migrations go here:
-        // if self.schema_version < 2 {
-        //     // Migrate from v1 to v2
-        //     self.schema_version = 2;
+        // if self.schema_version < 5 {
+        //     // Migrate from v4 to v5
+        //     self.schema_version = 5;
         // }
 
         // Update to current version
@@ -341,12 +374,25 @@ pub struct GitHubCliStatus {
 /// GitHub connection status - verified against GitHub API
 #[derive(Serialize)]
 pub struct ProjectGitHubStatus {
-    /// "not-a-repo" | "no-remote" | "connected"
+    /// "not-a-repo" | "no-remote" | "other-remote" | "connected"
+    ///
+    /// `other-remote` means the project has an `origin` that parses fine but
+    /// isn't GitHub — a GitLab repo, a self-managed instance, any other forge.
+    /// It was folded into `no-remote` until this variant existed, which made
+    /// the UI tell those users their project had no remote and offer to create
+    /// a GitHub repo to fix it.
     pub status: String,
     /// e.g., "username/repo-name" - only set if connected
     pub github_repo: Option<String>,
     /// e.g., "https://github.com/username/repo-name" - only set if connected
     pub github_url: Option<String>,
+    /// Host of the configured `origin` - only set for "other-remote".
+    pub remote_host: Option<String>,
+    /// Display name of the forge that host identifies ("GitLab"), when it
+    /// identifies one at all. `None` for a host we can read but can't classify;
+    /// callers show [`remote_host`](Self::remote_host) rather than guessing a
+    /// vendor. Only set for "other-remote".
+    pub remote_forge: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -411,6 +457,38 @@ pub struct BranchInfo {
     pub last_commit_author: String,
     pub ahead_of_main: i32,
     pub behind_main: i32,
+    /// True when this branch exists on the remote (`origin/<name>`), i.e. it has
+    /// been published to GitHub. False for local-only branches.
+    pub pushed: bool,
+}
+
+/// Branch-graph payload: the rendered subset plus the true branch count, so
+/// the UI can say "showing N of M" when the graph was trimmed.
+#[derive(Serialize)]
+pub struct BranchGraphResult {
+    pub nodes: Vec<BranchGraphNode>,
+    pub total_branches: usize,
+}
+
+/// A node in the branch-graph visual: a branch plus the branch it was cut from.
+#[derive(Serialize)]
+pub struct BranchGraphNode {
+    pub name: String,
+    /// The branch this one was forked from (`None` for a root branch like main).
+    /// Resolved from recorded lineage, then a `git merge-base` heuristic, then
+    /// the project's default base branch.
+    pub base: Option<String>,
+    pub is_current: bool,
+    pub is_default: bool,
+    /// True when only a remote tracking ref exists locally (no local branch yet).
+    pub is_remote: bool,
+    /// Commits this branch is ahead of its `base` (0 when base is unknown).
+    pub ahead: i32,
+    /// Commits this branch is behind its `base` (0 when base is unknown).
+    pub behind: i32,
+    pub last_commit_date: u64,
+    /// True when this branch exists on the remote (published to GitHub).
+    pub pushed: bool,
 }
 
 /// Result of switching branches
@@ -466,6 +544,8 @@ pub struct PullRequestInfo {
     pub author: String,
     pub state: String,
     pub mergeable: Option<bool>,
+    /// GitHub draft flag — drafts can't be merged (issue #482).
+    pub is_draft: bool,
     pub url: String,
     pub created_at: String,
 }
@@ -500,6 +580,11 @@ pub struct ConflictedFile {
     pub conflicts: Vec<ConflictBlock>,
     pub ours_branch: String,
     pub theirs_branch: String,
+    /// Set when the conflicted path can't be resolved as a text merge in the
+    /// UI (submodule or file/folder type-change conflicts, issue #528).
+    /// `conflicts` is empty for such entries; the frontend shows this reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsupported_reason: Option<String>,
 }
 
 // ============ Folders ============
@@ -558,6 +643,34 @@ pub struct ExternalProject {
     pub registered_at: u64,
 }
 
+// ============ Shared Libraries ============
+
+/// Current schema version for the shared libraries config. v1 was a single
+/// flat list; v2 scopes libraries per workspace (account) so e.g. a
+/// per-client workspace carries its own set.
+pub const ATTACHED_LIBRARIES_CONFIG_SCHEMA_VERSION: u32 = 2;
+
+/// Configuration for shared libraries stored in
+/// ~/ShipStudio/.shipstudio/attached-libraries.json
+#[derive(Serialize, Deserialize, Default)]
+pub struct AttachedLibrariesConfig {
+    pub schema_version: u32,
+    /// Libraries keyed by workspace (account) id.
+    pub workspaces: std::collections::HashMap<String, Vec<AttachedLibrary>>,
+}
+
+/// A local directory the user attaches to every agent session in a workspace.
+/// Its skills load and its files become readable via the agent's
+/// additional-directory flag (e.g. Claude Code's `--add-dir`); its CLAUDE.md is
+/// deliberately not loaded, so a shared library can't override the project's
+/// own instructions.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct AttachedLibrary {
+    pub path: String,
+    /// Unix timestamp (ms) when the directory was attached
+    pub added_at: u64,
+}
+
 // ============ Assets ============
 
 /// Asset file/folder in the /public directory
@@ -584,10 +697,6 @@ pub struct SpawnPtyOptions {
     pub cwd: String,
     pub command: String,
     pub args: Vec<String>,
-    #[allow(dead_code)]
-    pub rows: u32,
-    #[allow(dead_code)]
-    pub cols: u32,
 }
 
 // ============ Code Health ============
@@ -726,8 +835,13 @@ pub struct QuickSetupCheck {
 }
 
 /// Persisted app-level state (stored in app data directory)
+///
+/// `#[serde(default)]` at the container level is load-bearing: when a newer
+/// build adds a field, reading an older `app_state.json` that lacks it must NOT
+/// fail the whole parse (which previously reset every setting, including saved
+/// Workspaces). Any missing field now falls back to its `Default` instead.
 #[derive(Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct AppState {
     /// Whether full setup has been completed at least once
     pub setup_complete: bool,
@@ -739,6 +853,15 @@ pub struct AppState {
     /// Default AI agent ID (e.g., "claude-code" or "codex"). None falls back to Claude Code.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_agent_id: Option<String>,
+    /// User opted to bring their own agent ("Other" in agent-led onboarding).
+    /// Satisfies the at-least-one-agent requirement in setup checks so they
+    /// aren't bounced back to onboarding on every launch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_agent: Option<bool>,
+    /// Default hosting provider chosen during onboarding ("vercel" or
+    /// "cloudflare"). Used as the workspace-wide default for new projects.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_host: Option<String>,
     /// Unique device identifier for anonymous analytics (generated on first launch)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_id: Option<String>,
@@ -751,11 +874,100 @@ pub struct AppState {
     /// Whether the Slack community CTA banner is hidden on the dashboard
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slack_cta_hidden: Option<bool>,
+    /// Whether the macOS Spotify widget is enabled. Opt-in, so `None`
+    /// (and every existing install) reads as disabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spotify_widget_enabled: Option<bool>,
+    /// Whether the dashboard home header is hidden
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dashboard_header_hidden: Option<bool>,
     /// Whether the terminal uses WebGL (GPU-accelerated) rendering. Defaults to true.
     /// Disable if the terminal renders corrupted/fragmented characters (known issue on some
     /// macOS beta / GPU-driver combinations).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terminal_gpu_enabled: Option<bool>,
+    /// Whether workspace actions are consolidated into the window titlebar.
+    /// Defaults to false so existing users retain the classic two-row layout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact_workspace_toolbar_enabled: Option<bool>,
+    /// Whether the selected element's DOM breadcrumb is shown in the preview.
+    /// Defaults to true so existing users retain the current preview layout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub element_breadcrumb_enabled: Option<bool>,
+    /// Whether commits Ship Studio makes carry the `Made-With` attribution
+    /// trailer. Defaults to on. It is a trailer rather than a subject-line
+    /// suffix, so `git log --oneline` reads exactly as it did before and the
+    /// cost of leaving it on is one line nobody reads twice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_attribution_enabled: Option<bool>,
+    /// Whether pushing from Ship Studio also writes a team record into
+    /// `.shipstudio-team/`. Defaults to on: a feed nobody writes to is the
+    /// GitHub half forever, which is the state the feature exists to improve.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_sharing_enabled: Option<bool>,
+    /// Consent for automatic project-thumbnail capture. `None` = the user has
+    /// never been asked (the in-app explainer is shown before the first
+    /// auto-capture), `Some(true)` = allowed, `Some(false)` = opted out or a
+    /// capture failed because macOS Screen Recording permission was denied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbnails_enabled: Option<bool>,
+    /// Selected app icon (`brand`, `dark`, or `light`). Defaults to `brand`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_icon: Option<String>,
+    /// Workspaces (org/client accounts) with isolated Claude/GitHub config and credentials
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<Account>,
+    /// The currently active workspace/account ID for this session
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_account_id: Option<String>,
+    /// User-configured root directory where projects are listed and created.
+    /// None falls back to the built-in default (`~/ShipStudio`). The default root
+    /// always stays valid even when a custom one is set, so projects already in
+    /// `~/ShipStudio` keep opening.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projects_root: Option<String>,
+}
+
+// ============ Accounts (Workspaces) ============
+
+/// A "Workspace" in the UI - an isolated org/client context with its own
+/// Claude Code login, GitHub CLI login, and credential vault.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Account {
+    pub id: String,
+    pub name: String,
+    /// Hex color used for the avatar, e.g. "#6b7280"
+    pub color: String,
+    /// The built-in "Default" account - cannot be deleted
+    pub is_default: bool,
+    /// Unix ms timestamp of creation
+    pub created_at: u64,
+    /// Folder this workspace lists/creates projects in. `None` falls back to the
+    /// built-in default (`~/ShipStudio`), or — for the Default workspace — the
+    /// legacy top-level `AppState.projects_root` for backward compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects_root: Option<String>,
+}
+
+/// Credential/auth status for an account's isolated config, used to populate
+/// the account settings modal without exposing secret values.
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountCredentialStatus {
+    pub claude_auth_email: Option<String>,
+    pub codex_auth_email: Option<String>,
+    pub opencode_auth_email: Option<String>,
+    pub github_auth_email: Option<String>,
+    /// Vercel identity (`vercel whoami`) verified with this workspace's injected
+    /// `VERCEL_TOKEN`. `None` when no token is set or the token is invalid.
+    pub vercel_username: Option<String>,
+    pub has_anthropic_base_url: bool,
+    pub has_vercel_token: bool,
+    pub has_cloudflare_api_token: bool,
+    pub has_netlify_auth_token: bool,
+    pub has_git_name: bool,
+    pub has_git_email: bool,
 }
 
 // ============ Compact Mode ============
@@ -814,5 +1026,39 @@ mod metadata_tests {
         assert!(!legacy_json.contains("force_static_serve"));
         let parsed: ProjectMetadata = serde_json::from_str(&legacy_json).unwrap();
         assert_eq!(parsed.force_static_serve, None);
+    }
+}
+
+#[cfg(test)]
+mod app_state_tests {
+    use super::AppState;
+
+    #[test]
+    fn partial_state_preserves_present_fields_and_defaults_missing() {
+        // A state file from a build that didn't yet have `setupComplete` (a
+        // non-Option field) must still parse: missing fields fall back to their
+        // default instead of failing the whole parse and wiping every setting.
+        let json = r##"{
+            "defaultAgentId": "codex",
+            "accounts": [
+                {"id":"abc","name":"Acme","color":"#fff","isDefault":false,"createdAt":1}
+            ],
+            "activeAccountId": "abc"
+        }"##;
+        let parsed: AppState = serde_json::from_str(json).expect("partial state must parse");
+        // Present fields survive.
+        assert_eq!(parsed.default_agent_id.as_deref(), Some("codex"));
+        assert_eq!(parsed.accounts.len(), 1);
+        assert_eq!(parsed.active_account_id.as_deref(), Some("abc"));
+        // Missing non-Option field gets its default rather than erroring.
+        assert!(!parsed.setup_complete);
+    }
+
+    #[test]
+    fn unknown_fields_are_ignored() {
+        // A field removed in a later schema must not break parsing of an older file.
+        let json = r#"{"setupComplete": true, "someRemovedField": 42}"#;
+        let parsed: AppState = serde_json::from_str(json).expect("unknown fields tolerated");
+        assert!(parsed.setup_complete);
     }
 }

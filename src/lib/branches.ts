@@ -12,6 +12,7 @@
  */
 
 import { invoke } from '@tauri-apps/api/core';
+import { syncAfterGitActivity } from './teamStore';
 
 /** Information about a git branch */
 export interface BranchInfo {
@@ -31,6 +32,8 @@ export interface BranchInfo {
   aheadOfMain: number;
   /** Number of commits behind main */
   behindOfMain: number;
+  /** Whether the branch exists on GitHub (origin/<name>) vs local-only */
+  pushed: boolean;
 }
 
 /** Result of switching branches */
@@ -39,6 +42,10 @@ export interface SwitchResult {
   success: boolean;
   /** Whether changes were stashed */
   stashedChanges: boolean;
+  /** When switching to a branch that has a pending stash, the source branch name */
+  pendingStashFrom: string | null;
+  /** Whether a stash was automatically applied during the switch */
+  stashApplied: boolean;
   /** Error message if switch failed */
   error: string | null;
 }
@@ -67,6 +74,7 @@ export async function listBranches(projectPath: string): Promise<BranchInfo[]> {
       last_commit_author: string;
       ahead_of_main: number;
       behind_main: number;
+      pushed: boolean;
     }>
   >('list_branches', { projectPath });
 
@@ -80,6 +88,7 @@ export async function listBranches(projectPath: string): Promise<BranchInfo[]> {
     lastCommitAuthor: b.last_commit_author,
     aheadOfMain: b.ahead_of_main,
     behindOfMain: b.behind_main,
+    pushed: b.pushed,
   }));
 }
 
@@ -107,12 +116,16 @@ export async function switchBranch(
   const result = await invoke<{
     success: boolean;
     stashed_changes: boolean;
+    pending_stash_from: string | null;
+    stash_applied: boolean;
     error: string | null;
   }>('switch_branch', { projectPath, branchName, autoStash });
 
   return {
     success: result.success,
     stashedChanges: result.stashed_changes,
+    pendingStashFrom: result.pending_stash_from,
+    stashApplied: result.stash_applied,
     error: result.error,
   };
 }
@@ -127,10 +140,74 @@ export async function discardChanges(projectPath: string): Promise<void> {
 }
 
 /**
+ * Byte cap for sanitized branch names. GitHub rejects refs longer than 255
+ * bytes (`GH005: Sorry, refs longer than 255 bytes are not allowed.`), and the
+ * limit applies to the full `refs/heads/<name>` string — auto-generated names
+ * derived from free text (task/issue descriptions) blew past it and the push
+ * failure was misreported as a push race (issue #636). 120 leaves generous
+ * headroom for the `refs/heads/` prefix and any `user/`-style namespacing a
+ * caller prepends.
+ */
+const MAX_BRANCH_NAME_BYTES = 120;
+
+/**
+ * Sanitize user input into a valid git branch name.
+ *
+ * Rather than rejecting names like "adjust h2", we normalize them into
+ * something git accepts ("adjust-h2"):
+ * - trims and collapses whitespace runs into a single `-`
+ * - strips characters invalid in git refs (`~ ^ : ? * [ ] \` and `@{`)
+ * - collapses `..` runs into a single `.`
+ * - collapses repeated `-` / `/`
+ * - strips leading `-`, `/` and `.`, trailing `/` and `.`, and a trailing `.lock`
+ * - caps the result at {@link MAX_BRANCH_NAME_BYTES} bytes (GitHub's ref limit
+ *   is 255 bytes; free-text-derived names could exceed it — issue #636)
+ *
+ * An input with nothing salvageable returns an empty string — callers must
+ * treat that the same as an empty input.
+ *
+ * @param name - Raw user input
+ * @returns A git-safe branch name, or an empty string
+ */
+export function sanitizeBranchName(name: string): string {
+  let sanitized = name
+    .trim()
+    .replace(/\s+/g, '-') // whitespace runs → single dash
+    // eslint-disable-next-line no-control-regex
+    .replace(/[~^:?*[\]\\\x00-\x1f\x7f]/g, '') // chars git forbids in refs
+    .replace(/@\{/g, '') // "@{" sequence is invalid in refs
+    .replace(/\.\.+/g, '.') // ".." is invalid in refs
+    .replace(/-+/g, '-') // collapse repeated dashes
+    .replace(/\/+/g, '/'); // collapse repeated slashes
+
+  // Cap the byte length (git ref limits are in bytes, not characters).
+  // Truncate on the encoded bytes, then drop any replacement character left
+  // by cutting a multi-byte sequence in half.
+  if (new TextEncoder().encode(sanitized).length > MAX_BRANCH_NAME_BYTES) {
+    const bytes = new TextEncoder().encode(sanitized).slice(0, MAX_BRANCH_NAME_BYTES);
+    sanitized = new TextDecoder().decode(bytes).replace(/�+$/, '');
+  }
+
+  // Stripping one thing can expose another (e.g. "name..lock" → "name.lock"
+  // → "name"), so repeat until stable. Also tidies whatever the byte cap cut
+  // mid-word (a trailing `-`/`/`/`.` left at the cut point).
+  for (;;) {
+    const next = sanitized
+      .replace(/^[-/.]+/, '') // leading dashes/slashes/dots (git rejects leading "-")
+      .replace(/[-/.]+$/, '') // trailing dashes/slashes/dots
+      .replace(/\.lock$/, ''); // git refuses refs ending in ".lock"
+    if (next === sanitized) break;
+    sanitized = next;
+  }
+
+  return sanitized;
+}
+
+/**
  * Create a new branch from a base branch.
  * @param projectPath - Absolute path to the project directory
  * @param branchName - Name for the new branch
- * @param fromBranch - Base branch to create from (e.g., "main")
+ * @param fromBranch - Base branch to create from (e.g., "main" or "develop")
  */
 export async function createBranch(
   projectPath: string,
@@ -138,6 +215,108 @@ export async function createBranch(
   fromBranch: string
 ): Promise<void> {
   return invoke('create_branch', { projectPath, branchName, fromBranch });
+}
+
+/** A branch and its fork parent, for the branch-graph visual. */
+export interface BranchGraphNode {
+  /** Branch name (without origin/ prefix) */
+  name: string;
+  /** Branch this one was forked from; null for a root branch (e.g. main). */
+  base: string | null;
+  /** Whether this is the currently checked out branch */
+  isCurrent: boolean;
+  /** Whether this is the project's default/base branch */
+  isDefault: boolean;
+  /** Whether this branch only exists on remote */
+  isRemote: boolean;
+  /** Commits this branch is ahead of its base */
+  ahead: number;
+  /** Commits this branch is behind its base */
+  behind: number;
+  /** Unix timestamp (ms) of last commit */
+  lastCommitDate: number;
+  /** Whether the branch exists on GitHub (origin/<name>) vs local-only */
+  pushed: boolean;
+}
+
+/** The rendered branch-graph subset plus the true branch count. */
+export interface BranchGraphResult {
+  nodes: BranchGraphNode[];
+  /** Total branches in the repo — may exceed nodes.length when trimmed. */
+  totalBranches: number;
+}
+
+/**
+ * Build the branch-graph node list (branches + fork lineage + ahead/behind).
+ * Local git only — no network. PR arrows are overlaid by the caller from its
+ * existing (workspace-scoped) open-PR list.
+ * @param projectPath - Absolute path to the project directory
+ * @param limit - Cap on rendered branches (current + default always included)
+ */
+export async function getBranchGraph(
+  projectPath: string,
+  limit?: number
+): Promise<BranchGraphResult> {
+  const result = await invoke<{
+    nodes: Array<{
+      name: string;
+      base: string | null;
+      is_current: boolean;
+      is_default: boolean;
+      is_remote: boolean;
+      ahead: number;
+      behind: number;
+      last_commit_date: number;
+      pushed: boolean;
+    }>;
+    total_branches: number;
+  }>('get_branch_graph', { projectPath, limit: limit ?? null });
+
+  return {
+    totalBranches: result.total_branches,
+    nodes: result.nodes.map((n) => ({
+      name: n.name,
+      base: n.base,
+      isCurrent: n.is_current,
+      isDefault: n.is_default,
+      isRemote: n.is_remote,
+      ahead: n.ahead,
+      behind: n.behind,
+      lastCommitDate: n.last_commit_date,
+      pushed: n.pushed,
+    })),
+  };
+}
+
+/**
+ * Publish a single branch to GitHub without opening a PR (`git push -u origin`).
+ * @param projectPath - Absolute path to the project directory
+ * @param branchName - Local branch to push
+ */
+export async function pushBranch(projectPath: string, branchName: string): Promise<void> {
+  return invoke('push_branch', { projectPath, branchName });
+}
+
+/**
+ * Get the project's default base branch — the branch new branches are cut from
+ * and PRs merge into by default. Falls back to the repo's conventional default
+ * (main/master) when unset. May be null if none can be determined.
+ * @param projectPath - Absolute path to the project directory
+ */
+export async function getDefaultBaseBranch(projectPath: string): Promise<string | null> {
+  return invoke<string | null>('get_default_base_branch', { projectPath });
+}
+
+/**
+ * Set (or clear, with null) the project's default base branch.
+ * @param projectPath - Absolute path to the project directory
+ * @param branch - Branch name, or null to clear back to the repo default
+ */
+export async function setDefaultBaseBranch(
+  projectPath: string,
+  branch: string | null
+): Promise<void> {
+  return invoke('set_default_base_branch', { projectPath, branch });
 }
 
 /**
@@ -151,7 +330,13 @@ export async function publishBranch(
   projectPath: string,
   commitMessage?: string
 ): Promise<PublishResult> {
-  return invoke<PublishResult>('publish_branch', { projectPath, commitMessage });
+  const result = await invoke<PublishResult>('publish_branch', { projectPath, commitMessage });
+  // You have just proved you have network and credentials, and you are already
+  // waiting on the remote. Comments ride out on the back of that rather than
+  // waiting for a timer — this is the moment a teammate most expects to see
+  // what you said.
+  syncAfterGitActivity();
+  return result;
 }
 
 /**
@@ -184,6 +369,8 @@ export interface PullRequestInfo {
   state: string;
   /** Whether the PR can be merged */
   mergeable: boolean | null;
+  /** Whether the PR is a GitHub draft (drafts can't be merged) */
+  isDraft: boolean;
   /** URL to the PR on GitHub */
   url: string;
   /** ISO timestamp of creation */
@@ -205,6 +392,7 @@ export async function listPullRequests(projectPath: string): Promise<PullRequest
       author: string;
       state: string;
       mergeable: boolean | null;
+      is_draft: boolean;
       url: string;
       created_at: string;
     }>
@@ -218,6 +406,7 @@ export async function listPullRequests(projectPath: string): Promise<PullRequest
     author: pr.author,
     state: pr.state,
     mergeable: pr.mergeable,
+    isDraft: pr.is_draft,
     url: pr.url,
     createdAt: pr.created_at,
   }));
@@ -229,15 +418,25 @@ export async function listPullRequests(projectPath: string): Promise<PullRequest
  * @param title - PR title
  * @param body - Optional PR description
  * @param base - Target branch (e.g., "main")
+ * @param describedByAgent - Display name of the agent that wrote `body`, when
+ *   one did. Drives the attribution footer, which must not credit an agent for
+ *   a description that fell back to the branch name.
  * @returns URL of the created PR
  */
 export async function createPullRequest(
   projectPath: string,
   title: string,
   body: string | null,
-  base: string
+  base: string,
+  describedByAgent: string | null = null
 ): Promise<string> {
-  return invoke<string>('create_pull_request', { projectPath, title, body, base });
+  return invoke<string>('create_pull_request', {
+    projectPath,
+    title,
+    body,
+    base,
+    describedByAgent,
+  });
 }
 
 /**
@@ -273,10 +472,11 @@ export async function closePullRequest(projectPath: string, prNumber: number): P
  * This can result in merge conflicts if local and remote changes overlap.
  * @param projectPath - Absolute path to the project directory
  * @param mergeBranch - Optional branch to merge (e.g., "main"). If not provided, pulls from upstream.
+ * @returns Git's own summary output (e.g. "Already up to date." or merge/fast-forward stats)
  * @throws Error with MERGE_CONFLICT prefix if conflicts occur
  */
-export async function pullAndMerge(projectPath: string, mergeBranch?: string): Promise<void> {
-  return invoke('pull_and_merge', { projectPath, mergeBranch });
+export async function pullAndMerge(projectPath: string, mergeBranch?: string): Promise<string> {
+  return invoke<string>('pull_and_merge', { projectPath, mergeBranch });
 }
 
 /**

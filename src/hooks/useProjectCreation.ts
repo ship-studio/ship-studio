@@ -8,8 +8,8 @@
  * progress UI via `getStepStatus`): clone (`git clone` through a `spawn_pty`
  * PTY; zips go through `extract_template_zip`; blank uses
  * `create_blank_project`) → init (`remove_git_history` so the project
- * detaches from the template repo, gitignore `.shipstudio/`, fire-and-forget
- * Vercel plugin install) → install (`npm install` via PTY, gated on an npm
+ * detaches from the template repo, gitignore `.shipstudio/`) → install
+ * (`npm install` via PTY, gated on an npm
  * cache-permission pre-check) → done → `onComplete(projectPath)`, which the
  * caller turns into a project open. `retryInstall` re-runs just the install
  * step against `createdProjectPath`.
@@ -17,12 +17,14 @@
  * Consumed solely by `components/dashboard/CreateProject.tsx`.
  *
  * Boundaries: `spawn_pty` + the `pty-output`/`pty-exit` events (exit codes
- * mapped to friendly errors: 243 npm cache, 128 git auth, 69 Xcode license),
+ * mapped to friendly errors: 243 npm cache, 128 fatal git failure, 69 Xcode
+ * license),
  * `list_projects` (duplicate-name check), `ensure_shipstudio_dir`,
- * lib/setup (`checkNpmCachePermissions`), lib/plugins.
+ * lib/setup (`checkNpmCachePermissions`).
  *
  * Gotchas: `waitForPtyExit` treats a `null` exit code (process killed) as
- * SUCCESS, so a killed clone/install proceeds to the next step. The two zip
+ * SUCCESS, so a killed install proceeds to the next step; the clone step is
+ * the exception and treats `null` as an interruption (issue #342). The two zip
  * sources are mutually exclusive (`zipFile` from the browser vs `zipPath`
  * from Tauri drag-drop — selecting one clears the other), and the native
  * drag-drop listeners are only attached on the select-template step while
@@ -35,13 +37,35 @@ import { useState, useRef, useCallback, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { trackError } from '../lib/analytics';
+import { buildMigrationPrompt, initMigration } from '../lib/migration';
+import { getDevServerPort } from '../lib/project';
+import { queueHandoff } from '../lib/workflowHandoff';
+import { friendlyProcessError } from '../lib/errors';
 import { getWindowLabel } from '../lib/window';
 import { checkNpmCachePermissions } from '../lib/setup';
-import { installPlugin, VERCEL_PLUGIN_REPO } from '../lib/plugins';
+import { basename } from '../lib/paths';
+import { logger } from '../lib/logger';
 
 // ---------------------------------------------------------------------------
 // Types & Constants
 // ---------------------------------------------------------------------------
+
+/** Extra PTY exit-code mappings specific to the creation flow (template scaffolds). */
+const CREATE_FLOW_EXIT_MESSAGES: Record<number, string> = {
+  69: 'Xcode Command Line Tools license has not been accepted. Open Terminal and run:\nsudo xcodebuild -license accept\n\nThen try creating the project again.',
+  // Git exits 128 for many fatal reasons. The shared table maps it to "Git
+  // authentication failed. Make sure you're signed into GitHub." — true for
+  // the import flow's private-repo clones, but wrong here: every template is
+  // a public repo cloned anonymously, so no GitHub sign-in is involved and
+  // that advice sent a reporter chasing re-auth instead of the real (NAS)
+  // problem (issue #841). describeProcessError recognizes the specific
+  // filesystem/ownership causes before this; this is the honest fallback for
+  // everything it couldn't name.
+  128: "The template couldn't be downloaded — git stopped with a fatal error. Check that your projects folder is on a connected, writable drive and that this computer can reach github.com, then try again.",
+};
+
+/** Grouping for the template picker, so the grid isn't an undifferentiated list. */
+export type TemplateCategory = 'web' | 'mobile' | 'other';
 
 /** Template definition for project scaffolding */
 export interface Template {
@@ -53,6 +77,8 @@ export interface Template {
   description: string;
   /** GitHub repository URL to clone */
   repo: string;
+  /** Which section of the picker this template appears under */
+  category: TemplateCategory;
   /** Skip the npm install step (templates with no package.json, e.g. HTML/Flutter) */
   skipInstall?: boolean;
 }
@@ -65,74 +91,105 @@ function getDefaultTemplate(): Template {
     const found = TEMPLATES.find((t) => t.id === stored);
     if (found) return found;
   }
-  return TEMPLATES[0]; // Next.js
+  return TEMPLATES[0]; // Next.js (Tailwind)
 }
 
 /** Available project templates */
 export const TEMPLATES: Template[] = [
   {
     id: 'nextjs-basic',
-    name: 'Next.js',
-    description: 'A minimal Next.js starter with Tailwind CSS',
+    name: 'Next.js (Tailwind)',
+    description: 'The most flexible, especially for web apps. A great default if unsure.',
     repo: 'https://github.com/ship-studio/static-marketing-site-starter',
+    category: 'web',
+  },
+  {
+    id: 'nextjs-plain-css',
+    name: 'Next.js (Vanilla)',
+    description: 'Styled with vanilla CSS — best for people who write their own styles.',
+    repo: 'https://github.com/ship-studio/nextjs-plain-css-starter',
+    category: 'web',
+  },
+  {
+    id: 'astro-html',
+    name: 'Astro (Vanilla)',
+    description: 'Best for visual editing — a fast site styled with plain CSS, click to edit.',
+    repo: 'https://github.com/ship-studio/astro-html-starter',
+    category: 'web',
+  },
+  {
+    id: 'astro-basic',
+    name: 'Astro (Tailwind)',
+    description: 'Best for agent-first marketing sites, styled with Tailwind.',
+    repo: 'https://github.com/ship-studio/astro-static-marketing-site-starter',
+    category: 'web',
   },
   {
     id: 'sveltekit-basic',
     name: 'SvelteKit',
-    description: 'A minimal SvelteKit starter with Tailwind CSS',
+    description: 'Best for snappy, interactive apps with minimal JS and fast loads.',
     repo: 'https://github.com/ship-studio/sveltekit-static-marketing-site-starter',
-  },
-  {
-    id: 'astro-basic',
-    name: 'Astro',
-    description: 'A minimal Astro starter with Tailwind CSS',
-    repo: 'https://github.com/ship-studio/astro-static-marketing-site-starter',
-  },
-  {
-    id: 'nuxt-basic',
-    name: 'Nuxt',
-    description: 'A minimal Nuxt starter with Tailwind CSS',
-    repo: 'https://github.com/ship-studio/nuxt-static-marketing-site-starter',
+    category: 'web',
   },
   {
     id: 'html-basic',
     name: 'HTML/CSS/JS',
-    description: 'A plain HTML starter — no framework, no build step',
+    description: 'A plain site with no framework or build step — just HTML, CSS, and JS.',
     repo: 'https://github.com/ship-studio/html-starter',
-    skipInstall: true,
-  },
-  {
-    id: 'shopify-theme',
-    name: 'Shopify Theme',
-    description: 'An Online Store 2.0 theme — previews against your real store',
-    repo: 'https://github.com/ship-studio/shopify-theme-starter',
+    category: 'web',
     skipInstall: true,
   },
   {
     id: 'expo-mobile',
     name: 'Expo',
-    description: 'An iOS & Android app — the easiest mobile path',
+    description: 'An iOS and Android app. The easiest mobile path.',
     repo: 'https://github.com/ship-studio/expo-starter',
+    category: 'mobile',
   },
   {
     id: 'react-native-mobile',
     name: 'React Native',
-    description: 'An iOS & Android app with full native control',
+    description: 'An iOS and Android app with full native control.',
     repo: 'https://github.com/ship-studio/react-native-starter',
+    category: 'mobile',
   },
   {
     id: 'flutter-mobile',
     name: 'Flutter',
-    description: 'An iOS & Android app built with Flutter and Material 3',
+    description: 'An iOS and Android app built with Flutter.',
     repo: 'https://github.com/ship-studio/flutter-starter',
+    category: 'mobile',
     skipInstall: true,
+  },
+  {
+    id: 'shopify-theme',
+    name: 'Shopify Theme',
+    description: 'An online store theme that previews against your real store.',
+    repo: 'https://github.com/ship-studio/shopify-theme-starter',
+    category: 'other',
+    skipInstall: true,
+  },
+  {
+    id: 'eve-agent',
+    name: 'Eve Agent',
+    description: "An AI agent built on Vercel's Eve framework, with a web chat UI.",
+    repo: 'https://github.com/ship-studio/eve-agent-starter',
+    category: 'other',
   },
   {
     id: 'blank',
     name: 'Blank Project',
-    description: 'An empty folder — start from scratch',
+    description: 'An empty folder. Start completely from scratch.',
     repo: '',
+    category: 'other',
   },
+];
+
+/** Picker sections, in display order. */
+export const TEMPLATE_GROUPS: { id: TemplateCategory; label: string }[] = [
+  { id: 'web', label: 'Websites & web apps' },
+  { id: 'mobile', label: 'Mobile apps' },
+  { id: 'other', label: 'Other' },
 ];
 
 /** Form wizard steps before creation starts */
@@ -175,6 +232,15 @@ export function useProjectCreation({ onComplete, onCancel }: UseProjectCreationP
   const [currentStep, setCurrentStep] = useState<Step>('clone');
   const [error, setError] = useState<string | null>(null);
   const [createdProjectPath, setCreatedProjectPath] = useState<string | null>(null);
+  /**
+   * Set when this project is being created to rebuild a site into it.
+   *
+   * Carried through creation rather than applied afterwards because the
+   * hand-off has to happen in the same breath as `onComplete` — that call
+   * opens the workspace, and a prompt queued after it has already missed the
+   * terminal it was meant for.
+   */
+  const [migrationUrl, setMigrationUrl] = useState<string | null>(null);
 
   // Template zip state
   const [zipFile, setZipFile] = useState<File | null>(null); // From browser file picker
@@ -206,7 +272,7 @@ export function useProjectCreation({ onComplete, onCancel }: UseProjectCreationP
           if (event.payload.paths && event.payload.paths.length > 0) {
             const path = event.payload.paths[0];
             if (path.endsWith('.zip')) {
-              const fileName = path.split('/').pop() || 'template.zip';
+              const fileName = basename(path) || 'template.zip';
               setZipPath(path);
               setZipFileName(fileName);
               setZipFile(null); // Clear browser File object
@@ -281,26 +347,6 @@ export function useProjectCreation({ onComplete, onCancel }: UseProjectCreationP
     });
   };
 
-  /** Map PTY exit codes to user-friendly error messages */
-  const getFriendlyError = (err: unknown): string => {
-    const msg = String(err);
-    const codeMatch = msg.match(/Process exited with code (\d+)/);
-    if (codeMatch) {
-      const code = parseInt(codeMatch[1]);
-      if (code === 243) {
-        return "npm couldn't access its cache directory (~/.npm). This usually happens when npm was previously run with sudo.\n\nTo fix, open a terminal and run:\nsudo chown -R $(whoami) ~/.npm";
-      }
-      if (code === 128) {
-        return "Git authentication failed. Make sure you're signed into GitHub.";
-      }
-      if (code === 69) {
-        return 'Xcode Command Line Tools license has not been accepted. Open Terminal and run:\nsudo xcodebuild -license accept\n\nThen try creating the project again.';
-      }
-    }
-    // Strip the "Error: " prefix that comes from Error.toString()
-    return msg.replace(/^Error:\s*/, '');
-  };
-
   /** Run npm install via PTY, with a pre-check for permissions */
   const runNpmInstall = async (projectPath: string) => {
     // Pre-check: verify npm cache is writable
@@ -342,7 +388,7 @@ export function useProjectCreation({ onComplete, onCancel }: UseProjectCreationP
       onComplete(createdProjectPath);
     } catch (err) {
       trackError('project_install_retry', err, 'Dashboard');
-      setError(getFriendlyError(err));
+      setError(friendlyProcessError(err, CREATE_FLOW_EXIT_MESSAGES));
     }
   };
 
@@ -409,7 +455,18 @@ export function useProjectCreation({ onComplete, onCancel }: UseProjectCreationP
           windowLabel: getWindowLabel(),
         });
 
-        await waitForPtyExit(cloneId);
+        const cloneExitCode = await waitForPtyExit(cloneId);
+
+        // A null exit code means the clone PTY was killed (window closed,
+        // app reload) — possibly before git even created the target folder.
+        // Proceeding would run remove_git_history against a path that doesn't
+        // exist (issue #342). Unlike the install step below, a killed clone
+        // can never be treated as success.
+        if (cloneExitCode === null) {
+          throw new Error(
+            'Project creation was interrupted before the template finished downloading. Please try again.'
+          );
+        }
 
         // Remove .git folder so project starts fresh (not connected to template repo)
         setCurrentStep('init');
@@ -417,9 +474,6 @@ export function useProjectCreation({ onComplete, onCancel }: UseProjectCreationP
 
         // Ensure .shipstudio/ is gitignored to prevent phantom changes
         await invoke('ensure_gitignore_has_shipstudio', { projectPath: projectPath });
-
-        // Pre-install Vercel plugin (fire-and-forget, don't block creation)
-        installPlugin(projectPath, VERCEL_PLUGIN_REPO).catch(() => {});
 
         // Install dependencies (skip for templates with no package.json)
         setCreatedProjectPath(projectPath);
@@ -434,10 +488,36 @@ export function useProjectCreation({ onComplete, onCancel }: UseProjectCreationP
 
       // Small delay before opening
       await new Promise((r) => setTimeout(r, 800));
+
+      if (migrationUrl) {
+        // Write the starting status and drop the measuring tool into the
+        // project, then queue the brief. A failure here must not lose the
+        // project the user just waited for — they still have a scaffolded
+        // repo, and the migration can be restarted from the palette.
+        try {
+          await initMigration(projectPath, migrationUrl);
+          // Tell the agent where its own rebuild will be served, rather than
+          // leaving it to discover a port. The template decides this, and the
+          // project has just been scaffolded from one, so it is knowable now.
+          const port = await getDevServerPort(projectPath).catch(() => null);
+          queueHandoff(
+            projectPath,
+            buildMigrationPrompt(migrationUrl, port ? `http://localhost:${port}/` : undefined)
+          );
+        } catch (err) {
+          logger.warn('[ProjectCreation] Could not start the migration', {
+            error: String(err),
+          });
+          setError(
+            'The project was created, but the migration could not be started. Open it and try again from the command palette.'
+          );
+        }
+      }
+
       onComplete(projectPath);
     } catch (err) {
       trackError('project_create', err, 'Dashboard');
-      setError(getFriendlyError(err));
+      setError(friendlyProcessError(err, CREATE_FLOW_EXIT_MESSAGES));
     }
   };
 
@@ -525,7 +605,7 @@ export function useProjectCreation({ onComplete, onCancel }: UseProjectCreationP
       onComplete(projectPath);
     } catch (err) {
       trackError('project_create_zip', err, 'Dashboard');
-      setError(getFriendlyError(err));
+      setError(friendlyProcessError(err, CREATE_FLOW_EXIT_MESSAGES));
     }
   };
 
@@ -653,6 +733,8 @@ export function useProjectCreation({ onComplete, onCancel }: UseProjectCreationP
     error,
     createdProjectPath,
     isDragging,
+    migrationUrl,
+    setMigrationUrl,
 
     // Refs
     fileInputRef,
@@ -682,6 +764,7 @@ export function useProjectCreation({ onComplete, onCancel }: UseProjectCreationP
     // Zip state setters (for community template download flow)
     setZipPath,
     setZipFileName,
+    setError,
 
     // Default template
     saveDefaultTemplate,

@@ -1,39 +1,95 @@
 /* Main styles entry point - imports all component styles */
 
-/* Global tokens + base rules */
+/* Global tokens: order is governed by global/token-manifest.json. */
+@import './global/fonts.css';
+@import './global/tokens-core.css';
+@import './global/tokens-semantic.css';
+@import './global/tokens-components.css';
+@import './global/tokens-compatibility.css';
+
+/* Global base rules */
 @import './global/base.css';
+@import './global/typography.css';
+
+/* Plugin-stable class shims (legacy `.btn-primary` / `.btn-secondary`).
+   Loaded after base.css so it reads as an addendum to the button recipe. */
+@import './global/classes-compatibility.css';
 
 /* Components (primitives) */
+@import './components/modal-frame.css';
+@import './components/property-field.css';
+@import './components/empty-state.css';
+@import './components/dropdown.css';
+@import './components/context-menu.css';
+@import './components/spinner.css';
+@import './components/progress.css';
+@import './components/pixel-loader.css';
+@import './components/text-field.css';
+@import './components/checkbox.css';
 @import './components/modal.css';
 @import './components/command-palette.css';
+@import './components/code-overlay.css';
+@import './components/dockable-panel.css';
+@import './components/panel-resize-handle.css';
+@import './components/tabs.css';
+@import './components/text-button.css';
+@import './components/segmented-control.css';
+@import './components/tooltip.css';
+@import './components/middle-truncate.css';
+@import './components/value-field.css';
+@import './components/error-boundary.css';
+@import './components/breadcrumb.css';
 
 /* Features */
 @import './features/setup.css';
+@import './features/setup-agent-led.css';
 @import './features/project-list.css';
 @import './features/project-grid.css';
 @import './features/create-project.css';
 @import './features/import-project.css';
 @import './features/import-picker.css';
+@import './features/migration.css';
 @import './features/workspace/main.css';
 @import './features/workspace/split-pane.css';
 @import './features/workspace/tabs.css';
 @import './features/workspace/terminal.css';
 @import './features/workspace/sidebar.css';
+@import './features/workspace/spotify-widget.css';
+@import './features/workspace/account-switcher.css';
 @import './features/workspace/connect-overlay.css';
 @import './features/workspace/compact-workspace.css';
 @import './features/toolbar.css';
 @import './features/pomodoro.css';
 @import './features/preview.css';
-@import './features/visual-editor.css';
+@import './features/preview-toolbar.css';
+@import './features/preview-size.css';
+@import './features/preview-canvas.css';
+@import './features/agent-activity.css';
+@import './features/thumbnail-consent.css';
+@import './features/visual-editor/panel.css';
+@import './features/visual-editor/controls.css';
+@import './features/visual-editor/usage.css';
+@import './features/visual-editor/properties.css';
 @import './features/visual-editor-image.css';
+@import './features/visual-editor-classes.css';
+@import './features/css-cascade/main.css';
+@import './features/css-cascade/chips.css';
+@import './features/css-cascade/popovers.css';
+@import './features/css-cascade/declarations.css';
+@import './features/css-cascade/settings.css';
+@import './features/css-cascade/interactions.css';
+@import './features/css-globals.css';
+@import './features/css-predict.css';
 @import './features/element-tree.css';
+@import './features/element-structure.css';
 @import './features/device-mirror.css';
 @import './features/browser-tools.css';
 @import './features/github.css';
 @import './features/publish/dropdown.css';
+@import './features/publish/deployments.css';
+@import './features/publish/hosting.css';
 @import './features/publish/rows.css';
 @import './features/publish/states.css';
-@import './features/publish/sites.css';
 @import './features/publish/toasts.css';
 @import './features/env-editor.css';
 @import './features/assets-panel.css';
@@ -43,25 +99,35 @@
 @import './features/dashboard/projects.css';
 @import './features/dashboard/folders.css';
 @import './features/dashboard/move-folder.css';
-@import './features/update-banner.css';
 @import './features/branches/main.css';
 @import './features/branches/pr-list.css';
 @import './features/branches/branch-actions.css';
+@import './features/branches/branch-graph.css';
+@import './features/branches/worktrees.css';
 @import './features/conflicts.css';
-@import './features/health.css';
 @import './features/health-tab.css';
 @import './features/diff-modal.css';
 @import './features/help-modal.css';
 @import './features/backups-modal.css';
 @import './features/languages-modal.css';
+@import './features/extensions.css';
 @import './features/skills-modal.css';
 @import './features/mcp-modal.css';
 @import './features/plugins.css';
 @import './features/changelog.css';
 @import './features/settings.css';
-@import './features/support-panel.css';
+@import './features/settings-forms.css';
+@import './features/attached-libraries.css';
 @import './features/project-rail.css';
 @import './features/shopify.css';
+@import './features/workflows.css';
+@import './features/workflow-templates.css';
+@import './features/inbox.css';
+@import './features/team/base.css';
+@import './features/team/updates.css';
+@import './features/team/people.css';
+@import './features/team/threads.css';
+@import './features/team/workspace.css';
 
 /* Modes */
 @import './modes/education-mode.css';

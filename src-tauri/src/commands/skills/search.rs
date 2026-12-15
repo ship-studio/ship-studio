@@ -1,8 +1,7 @@
 //! Skill listing and search commands.
 
-use super::strip_ansi_codes;
+use super::{npx_command, skills_cli_spawn_error, strip_ansi_codes};
 use crate::errors::CommandError;
-use crate::utils::{create_command, get_extended_path};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -130,13 +129,13 @@ pub fn list_claude_skills(
         .map(crate::agent::get_agent_by_id)
         .unwrap_or_else(crate::agent::get_active_agent);
 
-    let Some(home) = dirs::home_dir() else {
-        return all_skills;
-    };
+    let active_account_id = crate::commands::accounts::get_active_account_id()
+        .unwrap_or_else(|_| "default".to_string());
+    let agent_config_dir = crate::commands::accounts::agent_auth_dir(&active_account_id, agent);
 
     // 1. Check ~/{auth_config_dir}/skills/ for skills installed via skills CLI (user scope)
     let skills_dir_name = agent.skills_dir_name.unwrap_or("skills");
-    let skills_dir = home.join(agent.auth_config_dir).join(skills_dir_name);
+    let skills_dir = agent_config_dir.join(skills_dir_name);
     if skills_dir.exists() && skills_dir.is_dir() {
         if let Ok(entries) = fs::read_dir(&skills_dir) {
             for entry in entries.flatten() {
@@ -200,8 +199,7 @@ pub fn list_claude_skills(
     }
 
     // 3. Check installed_plugins.json for legacy plugin-based skills
-    let plugins_json = home
-        .join(agent.auth_config_dir)
+    let plugins_json = agent_config_dir
         .join("plugins")
         .join("installed_plugins.json");
 
@@ -263,9 +261,8 @@ pub async fn check_skills_cli() -> bool {
         .map(|h| h.to_string_lossy().to_string())
         .unwrap_or_default();
 
-    let output = create_command("npx")
+    let output = npx_command()
         .args(["--yes", "skills", "--version"])
-        .env("PATH", get_extended_path())
         .env("HOME", &home)
         .output();
 
@@ -286,15 +283,14 @@ pub async fn search_skills(query: String) -> Result<Vec<SkillSearchResult>, Comm
         .unwrap_or_default();
 
     // Use --yes to ensure we always run the latest version
-    let output = create_command("npx")
+    let output = npx_command()
         .args(["--yes", "skills", "find", &query])
-        .env("PATH", get_extended_path())
         .env("HOME", &home)
         .env_remove("npm_config__jsr-registry")
         .env_remove("npm_config_npm-globalconfig")
         .env_remove("npm_config_verify-deps-before-run")
         .output()
-        .map_err(|e| format!("Failed to run skills CLI: {e}"))?;
+        .map_err(|e| skills_cli_spawn_error(&e))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);

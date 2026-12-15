@@ -91,6 +91,7 @@ pub(super) fn kill_process(pid: u32) {
 /// Get the reserved port for a `(window, project)` pair, if any.
 /// Returns None if no port is reserved for this pair.
 #[tauri::command]
+#[tracing::instrument]
 pub fn get_reserved_port_for_window(window_label: String, project_path: String) -> Option<u16> {
     tracing::info!(
         "get_reserved_port_for_window called: window='{}', project='{}'",
@@ -107,42 +108,12 @@ pub fn get_reserved_port_for_window(window_label: String, project_path: String) 
     result
 }
 
-/// Find an available port starting from the preferred port.
-///
-/// Tries the preferred port first, then increments until finding an available one.
-/// Also checks against reserved ports to avoid race conditions in multi-window scenarios.
-/// Returns the first available port found.
-#[tauri::command]
-pub fn find_available_port(preferred_port: u16) -> Result<u16, CommandError> {
-    use std::net::TcpListener;
-
-    // Try ports starting from preferred, up to preferred + 100
-    for port in preferred_port..preferred_port.saturating_add(100) {
-        // Check if port is reserved by another window (prevents race condition)
-        if crate::state::is_port_reserved(port) {
-            tracing::debug!("Port {} is reserved by another window, skipping", port);
-            continue;
-        }
-
-        // Check if port is actually available (not bound by another process)
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return Ok(port);
-        }
-    }
-
-    Err((format!(
-        "Could not find available port in range {}-{}",
-        preferred_port,
-        preferred_port.saturating_add(99)
-    ))
-    .into())
-}
-
 /// Find and reserve an available port for a `(window, project)` pair.
 /// Atomically finds a port and reserves it. If the pair already holds one,
 /// returns it (idempotent) — different projects in the same window each get
 /// their own port independently.
 #[tauri::command]
+#[tracing::instrument]
 pub fn find_and_reserve_port(
     window_label: String,
     project_path: String,
@@ -204,6 +175,7 @@ pub fn find_and_reserve_port(
 /// is being torn down. For window-wide cleanup on close, the backend calls
 /// `release_port_for_window` directly.
 #[tauri::command]
+#[tracing::instrument]
 pub fn release_reserved_port(
     window_label: String,
     project_path: String,
@@ -221,6 +193,7 @@ pub fn release_reserved_port(
 ///
 /// This is needed for the frontend PTY spawn since macOS apps don't inherit shell PATH.
 #[tauri::command]
+#[tracing::instrument]
 pub fn get_shell_path() -> String {
     get_extended_path()
 }
@@ -232,6 +205,7 @@ pub fn get_shell_path() -> String {
 /// that Node.js and cmd.exe require to function.
 /// On macOS/Linux, returns an empty map (the Unix env vars are hardcoded in the frontend).
 #[tauri::command]
+#[tracing::instrument]
 pub fn get_system_env() -> std::collections::HashMap<String, String> {
     #[allow(unused_mut)]
     let mut env = std::collections::HashMap::new();

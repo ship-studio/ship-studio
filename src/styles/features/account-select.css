@@ -1,0 +1,623 @@
+/* ── Workspace (Account) Select Screen ───────────────────────────────────── */
+
+/* Same vocabulary as the dashboard hero and the onboarding agent picker: a
+   centred column, one display title, square pick-cards, a quiet footnote. */
+
+:root {
+  --account-select-paragraph-line-height: var(--line-height-medium);
+}
+
+/* Drag region — fixed strip at the very top so the window is movable anywhere
+ * on the screen, not just over content. Mirrors dashboard-drag-region. */
+.account-select-drag-region {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 48px;
+  z-index: var(--z-dropdown);
+  cursor: default;
+}
+
+.account-select-screen {
+  position: relative;
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  margin: 0 auto;
+  overflow: hidden;
+}
+
+.account-select-content {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: calc(100% - var(--spacing-2xl));
+  max-width: 720px;
+  max-height: calc(100% - var(--spacing-2xl));
+  margin: 0;
+  padding: var(--spacing-xl) 0;
+  overflow-y: auto;
+  transform: translate(-50%, -50%);
+}
+
+/* Keep Back in the same traffic-light-safe titlebar inset as Home/Sidebar. */
+.account-select-back {
+  position: fixed;
+  top: var(--spacing-sm);
+  left: calc(
+    var(--spacing-2xl) + var(--spacing-2xl) + var(--spacing-md) + var(--button-gap) +
+      var(--spacing-sm)
+  );
+  z-index: var(--z-workspace-header);
+}
+
+.account-select-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--spacing-md);
+  padding: var(--spacing-xl) 0;
+  margin-bottom: var(--spacing-lg);
+  text-align: center;
+}
+
+.account-select-hero-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  /* css-ok: matches the dashboard hero's 48px mark */
+  width: 48px;
+  height: 48px;
+  border-radius: var(--radius-card);
+  background: var(--tint-subtle);
+  color: var(--text-secondary);
+}
+
+.account-select-title {
+  margin: 0;
+  color: var(--text-primary);
+}
+
+.account-select-subtitle.text-style-body-medium {
+  /* Explicit width so the box (not just the text inside it) is what the
+     flex column centres — WebKit's balanced wrap shrinks a fit-content box
+     and leaves it hugging the left of the column otherwise. */
+  width: 100%;
+  max-width: 520px;
+  margin: 0;
+  color: var(--text-secondary);
+  line-height: var(--account-select-paragraph-line-height);
+  text-align: center;
+  text-wrap: balance;
+}
+
+.account-select-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 176px;
+  /* The spinner draws in currentColor. */
+  color: var(--text-muted);
+}
+
+.account-select-footnote.text-style-hint {
+  width: 100%;
+  max-width: 520px;
+  margin: var(--spacing-2xl) 0 0;
+  line-height: var(--account-select-paragraph-line-height);
+  text-align: center;
+  text-wrap: balance;
+}
+
+.account-select-footnote strong {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.account-select-overlay {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--overlay-30);
+  z-index: var(--z-modal-overlay);
+}
+
+/* ── Workspace pick-cards ─────────────────────────────────────────────────── */
+
+.account-pick-grid {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--spacing-md);
+  width: 100%;
+}
+
+.account-pick-card {
+  position: relative;
+  /* css-ok: fixed square card size, not a spacing-scale value */
+  width: 176px;
+  height: 176px;
+}
+
+/* The whole tile is the button. */
+.account-pick-card-main {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--spacing-2xs);
+  padding: var(--spacing-md);
+  background: var(--surface-panel);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  color: var(--text-primary);
+  font: inherit;
+  cursor: pointer;
+  text-align: center;
+  transition: all var(--transition-interaction);
+}
+
+.account-pick-card-main:hover:not(:disabled) {
+  background: var(--surface-control);
+  border-color: var(--accent-active);
+  transform: translateY(-1px); /* css-ok: hover lift, not spacing */
+}
+
+.account-pick-card-main:focus-visible {
+  outline: var(--focus-ring-width) solid var(--accent-focus);
+  outline-offset: var(--spacing-2xs);
+}
+
+.account-pick-card-main:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.account-pick-card.is-current .account-pick-card-main {
+  border-color: rgba(var(--accent-active-rgb), 0.5);
+}
+
+/* Identity tile: the workspace colour as a rounded square with its initial,
+   the same 48px footprint as the agent picker's icon tile. */
+.account-pick-card-avatar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  /* css-ok: icon tile size */
+  width: 48px;
+  height: 48px;
+  margin-bottom: var(--spacing-md);
+  border-radius: var(--radius-card);
+  background: var(--account-color, var(--surface-control));
+  /* Button-like edge: the same hairline and shadow the Button primitive
+     wears, so the tile reads as a physical object rather than a flat swatch. */
+  border: var(--border-width-default) solid var(--tint-strong);
+  box-shadow: var(--shadow-button);
+  color: var(--text-white);
+  font-size: var(--font-size-h4);
+  font-weight: 600;
+  line-height: 1;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+.account-pick-card-avatar--new {
+  background: var(--tint-subtle);
+  color: var(--text-secondary);
+}
+
+.account-pick-card-name {
+  max-width: 100%;
+  font-size: var(--font-size-body-sm);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.account-pick-card-desc {
+  max-width: 100%;
+  font-size: var(--font-size-badge);
+  color: var(--text-muted);
+  line-height: var(--line-height-compact);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: color var(--transition-interaction);
+}
+
+.account-pick-card-main:hover .account-pick-card-desc {
+  color: var(--text-secondary);
+}
+
+/* Quiet caption, no pill — as the agent picker marks "Ready". */
+.account-pick-card-status {
+  margin-top: var(--spacing-2xs);
+  font-size: var(--font-size-badge);
+  color: var(--accent-active);
+}
+
+/* Settings gear: a sibling of the tile button, shown on hover or focus so the
+   tile reads as one target at rest. */
+.account-pick-card-settings {
+  position: absolute;
+  top: var(--spacing-xs);
+  right: var(--spacing-xs);
+  opacity: 0;
+  transition: opacity var(--transition-interaction);
+}
+
+.account-pick-card:hover .account-pick-card-settings,
+.account-pick-card:focus-within .account-pick-card-settings {
+  opacity: 1;
+}
+
+/* The "new workspace" tile is an invitation, not an item: dashed and quieter. */
+.account-pick-card--new .account-pick-card-main {
+  background: transparent;
+  border-style: dashed;
+  color: var(--text-secondary);
+}
+
+.account-pick-card--new .account-pick-card-main:hover:not(:disabled) {
+  background: var(--surface-panel);
+  color: var(--text-primary);
+}
+
+/* ── Account modal (New Workspace) shared body ───────────────────────────── */
+
+.account-modal-body {
+  padding: var(--spacing-lg);
+  display: flex;
+  flex-direction: column;
+}
+
+.account-settings-hint {
+  margin-top: var(--spacing-sm);
+  font-size: var(--font-size-badge);
+  color: var(--text-muted);
+}
+
+.account-settings-loader {
+  margin: var(--spacing-md) 0;
+}
+
+.account-settings-hint code {
+  background: var(--surface-control);
+  border-radius: var(--radius-sm);
+  padding: 1px 4px;
+  font-family: var(--font-code);
+}
+
+/* ── Account Settings Modal ──────────────────────────────────────────────── */
+
+.account-modal-frame {
+  width: 90%;
+  max-width: 560px;
+  max-height: 70vh;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+}
+
+.account-detail {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.account-detail-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: var(--spacing-lg);
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-lg);
+}
+
+.account-detail-footer {
+  border-top: 1px solid var(--border-default);
+  padding: var(--spacing-sm) var(--spacing-lg);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.account-detail-footer-note {
+  color: var(--text-muted);
+  font-size: var(--font-size-badge);
+}
+
+/* Inline delete confirmation (replaces a non-blocking window.confirm). */
+.account-delete-confirm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-md);
+  width: 100%;
+}
+
+.account-delete-confirm-text {
+  font-size: var(--font-size-badge);
+  color: var(--text-secondary);
+  min-width: 0;
+}
+
+.account-delete-confirm-actions {
+  display: flex;
+  gap: var(--spacing-sm);
+  flex-shrink: 0;
+}
+
+.account-section-title {
+  font-size: var(--font-size-badge);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  margin-bottom: var(--spacing-sm);
+}
+
+.account-header-row {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-md);
+}
+
+.account-name-input {
+  flex: 1;
+  background: var(--surface-panel);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  font-size: var(--font-size-body-md);
+  font-weight: 600;
+  padding: var(--spacing-xs) var(--spacing-sm);
+}
+
+.account-name-input:focus {
+  outline: none;
+  border-color: var(--accent-active);
+}
+
+.account-name-input:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* ── Color picker ─────────────────────────────────────────────────────────── */
+
+.account-color-picker {
+  display: flex;
+  gap: var(--button-gap);
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.account-color-swatch.button {
+  width: var(--size-control-compact);
+  min-width: var(--size-control-compact);
+  height: var(--size-control-compact);
+  min-height: var(--size-control-compact);
+  padding: 0;
+  border-radius: var(--radius-sm);
+  border: var(--focus-ring-width) solid transparent;
+  box-shadow: none;
+  transition:
+    transform var(--transition),
+    border-color var(--transition);
+}
+
+.account-color-swatch.button:hover:not(:disabled) {
+  transform: scale(1.15);
+}
+
+.account-color-swatch.button:active:not(:disabled) {
+  transform: scale(var(--button-active-scale));
+}
+
+.account-color-swatch.button.selected {
+  border-color: var(--text-primary);
+}
+
+/* ── Credential rows ──────────────────────────────────────────────────────── */
+
+.account-cred-list {
+  display: flex;
+  flex-direction: column;
+  /* One grouped card with hairline dividers between rows, instead of a stack
+     of individually-bordered boxes (which read as visual noise). */
+  background: var(--surface-panel);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-card);
+  overflow: hidden;
+}
+
+.account-cred-row {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm);
+  padding: var(--spacing-sm) var(--spacing-md);
+  border-bottom: 1px solid var(--border-default);
+  min-height: 44px;
+}
+
+.account-cred-row:last-child {
+  border-bottom: none;
+}
+
+.account-cred-label {
+  flex: 0 0 200px;
+  font-size: var(--font-size-body-sm);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Vault rows pair a label with a one-line explanation, stacked, taking the
+   left side; the status/actions sit content-width on the right. */
+.account-cred-info {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.account-cred-info .account-cred-label {
+  flex: none;
+  white-space: normal;
+}
+
+.account-cred-description {
+  font-size: var(--font-size-badge);
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.account-cred-status {
+  flex: 0 0 auto;
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--spacing-xs);
+  min-width: 0;
+}
+
+.account-service-row .account-cred-status {
+  flex: 1 1 auto;
+}
+
+.account-service-row .account-cred-badge {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-cred-badge {
+  font-size: var(--font-size-body-sm);
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  font-weight: 500;
+}
+
+.account-cred-badge.set {
+  background: rgba(var(--accent-success-rgb), 0.15);
+  color: var(--accent-success);
+}
+
+.account-cred-badge.unset {
+  background: transparent;
+  color: var(--text-muted);
+  padding: 0;
+}
+
+.account-cred-input-row {
+  flex: 1;
+  display: flex;
+  /* Stretch so the input and Show button match the Save/Cancel button height. */
+  align-items: stretch;
+  gap: var(--spacing-xs);
+  min-width: 0;
+}
+
+/* Keep Save/Cancel at their natural button height inside the stretched row. */
+.account-cred-input-row .account-cred-actions {
+  align-items: center;
+}
+
+.account-cred-input {
+  flex: 1;
+  min-width: 0;
+  background: var(--surface-app);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  font-size: var(--font-size-body-sm);
+  padding: 5px var(--spacing-sm);
+  font-family: var(--font-code);
+}
+
+.account-cred-input:focus {
+  outline: none;
+  border-color: var(--accent-active);
+}
+
+.account-cred-actions {
+  display: flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+/* ── Switch Workspace button (sidebar footer) ────────────────────────────── */
+
+.workspace-switch-account {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: calc(100% - var(--spacing-sm) * 2);
+  margin: 0 var(--spacing-sm) var(--spacing-sm);
+  padding: 4px var(--spacing-sm);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--surface-panel);
+  cursor: pointer;
+  font-size: var(--font-size-badge);
+  color: var(--text-secondary);
+  transition:
+    background var(--transition),
+    border-color var(--transition);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.workspace-switch-account:hover {
+  background: var(--surface-control);
+  border-color: var(--accent-active);
+  color: var(--text-primary);
+}
+
+.workspace-switch-account-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.workspace-switch-account-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── Responsive ───────────────────────────────────────────────────────────── */
+
+@media (max-width: 550px) {
+  .account-pick-card {
+    /* css-ok: two tiles per row on a narrow window */
+    width: 156px;
+    height: 156px;
+  }
+
+  .account-service-row {
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+
+  .account-service-row .account-cred-status {
+    flex: 1 1 calc(100% - 200px - var(--spacing-sm));
+  }
+}

@@ -16,23 +16,29 @@ import {
   type DomNode,
   type DomSnapshot,
 } from '../../lib/inspectStore';
+import {
+  VOID_ELEMENTS,
+  formatConsoleForAgent,
+  formatNetworkForAgent,
+  formatElementsForAgent,
+} from '../../lib/inspectFormat';
 import { trackEvent } from '../../lib/analytics';
+import { Tabs, TabsList, TabsPanel, TabsTab } from '../primitives/Tabs';
+import { Button } from '../primitives/Button';
 
 type InnerTab = 'console' | 'network' | 'elements';
 
 interface BrowserToolsProps {
   /** Pipe the currently active tab's serialized content into the agent terminal. */
   onSendToAgent?: (text: string) => void;
+  /** Whether this panel is actually visible (panel open AND Browser tab
+   *  selected). BrowserTools stays mounted in a hidden slot, so visibility
+   *  must come from the parent — it gates the live DOM subscription. */
+  active?: boolean;
 }
 
-export function BrowserTools({ onSendToAgent }: BrowserToolsProps) {
-  const [tab, setTabRaw] = useState<InnerTab>('console');
-  const setTab = (next: InnerTab) => {
-    if (next !== tab) {
-      void trackEvent('browser_tools_subtab_switched', { from_tab: tab, to_tab: next });
-    }
-    setTabRaw(next);
-  };
+export function BrowserTools({ onSendToAgent, active = true }: BrowserToolsProps) {
+  const [tab, setTab] = useState<InnerTab>('console');
 
   const consoleEntries = useSyncExternalStore(
     inspectStore.subscribe,
@@ -44,21 +50,22 @@ export function BrowserTools({ onSendToAgent }: BrowserToolsProps) {
   );
   const domSnapshot = useSyncExternalStore(inspectStore.subscribe, inspectStore.getDomSnapshot);
 
-  // Refresh DOM whenever the Elements tab activates so the user always sees
-  // current state (auto-refresh from the shim is debounced at 300ms).
+  // Live DOM snapshots only while the Elements view is actually visible —
+  // the shim's mutation observer re-serializes the page's DOM on changes,
+  // which is too expensive to leave running invisibly (see inspectStore).
+  // Subscribing also triggers an immediate fresh tree.
   useEffect(() => {
-    if (tab === 'elements') inspectStore.refreshDom();
-  }, [tab]);
+    if (!active || tab !== 'elements') return;
+    inspectStore.setDomSubscription(true);
+    return () => inspectStore.setDomSubscription(false);
+  }, [active, tab]);
 
   const handleClear = () => {
     if (tab === 'console') {
-      void trackEvent('browser_tools_cleared', { tab: 'console' });
       inspectStore.clearConsole();
     } else if (tab === 'network') {
-      void trackEvent('browser_tools_cleared', { tab: 'network' });
       inspectStore.clearNetwork();
     } else if (tab === 'elements') {
-      void trackEvent('browser_tools_dom_refreshed');
       inspectStore.refreshDom();
     }
   };
@@ -96,61 +103,61 @@ export function BrowserTools({ onSendToAgent }: BrowserToolsProps) {
 
   return (
     <div className="browser-tools">
-      <div className="browser-tools-tabs" role="tablist">
-        <TabButton
-          label="Console"
-          count={consoleEntries.length}
-          active={tab === 'console'}
-          onClick={() => setTab('console')}
-        />
-        <TabButton
-          label="Network"
-          count={networkEntries.length}
-          active={tab === 'network'}
-          onClick={() => setTab('network')}
-        />
-        <TabButton
-          label="Elements"
-          active={tab === 'elements'}
-          onClick={() => setTab('elements')}
-        />
-        <div className="browser-tools-tabs-spacer" />
-        <div className="browser-tools-actions">
-          {onSendToAgent && (
-            <button
-              type="button"
-              className="browser-tools-send"
-              onClick={handleSendToAgent}
-              disabled={sendDisabled}
-              title={`Send current ${tab} contents to the active agent`}
+      <Tabs value={tab} onValueChange={(next) => setTab(next as InnerTab)}>
+        <TabsList className="browser-tools-tabs" aria-label="Browser tools">
+          <TabButton label="Console" count={consoleEntries.length} value="console" />
+          <TabButton label="Network" count={networkEntries.length} value="network" />
+          <TabButton label="Elements" value="elements" />
+          <div className="browser-tools-tabs-spacer" />
+          <div className="browser-tools-actions">
+            {onSendToAgent && (
+              <Button
+                variant="primary"
+                size="compact"
+                onClick={handleSendToAgent}
+                disabled={sendDisabled}
+                title={`Send current ${tab} contents to the active agent`}
+              >
+                Send to agent
+              </Button>
+            )}
+            <Button
+              variant="ghost"
+              size="compact"
+              onClick={handleClear}
+              title={tab === 'elements' ? 'Refresh DOM' : `Clear ${tab}`}
             >
-              Send to agent
-            </button>
-          )}
-          <button
-            type="button"
-            className="browser-tools-clear"
-            onClick={handleClear}
-            title={tab === 'elements' ? 'Refresh DOM' : `Clear ${tab}`}
+              {tab === 'elements' ? 'Refresh' : 'Clear'}
+            </Button>
+          </div>
+        </TabsList>
+        {/* All three views stay mounted and stack in the same grid cell.
+            Swapping `is-active` via opacity preserves scroll position and
+            state; TabsPanel also makes inactive slots inert. */}
+        <div className="browser-tools-body">
+          <TabsPanel
+            value="console"
+            keepMounted
+            className={`browser-tools-slot ${tab === 'console' ? 'is-active' : ''}`}
           >
-            {tab === 'elements' ? 'Refresh' : 'Clear'}
-          </button>
+            <ConsoleView entries={consoleEntries} />
+          </TabsPanel>
+          <TabsPanel
+            value="network"
+            keepMounted
+            className={`browser-tools-slot ${tab === 'network' ? 'is-active' : ''}`}
+          >
+            <NetworkView entries={networkEntries} />
+          </TabsPanel>
+          <TabsPanel
+            value="elements"
+            keepMounted
+            className={`browser-tools-slot ${tab === 'elements' ? 'is-active' : ''}`}
+          >
+            <ElementsView snapshot={domSnapshot} />
+          </TabsPanel>
         </div>
-      </div>
-      {/* All three views stay mounted and stack in the same grid cell.
-          Swapping `is-active` via opacity preserves scroll position and
-          state; `inert` on inactive slots blocks focus + pointer events. */}
-      <div className="browser-tools-body">
-        <div className={`browser-tools-slot ${tab === 'console' ? 'is-active' : ''}`}>
-          <ConsoleView entries={consoleEntries} />
-        </div>
-        <div className={`browser-tools-slot ${tab === 'network' ? 'is-active' : ''}`}>
-          <NetworkView entries={networkEntries} />
-        </div>
-        <div className={`browser-tools-slot ${tab === 'elements' ? 'is-active' : ''}`}>
-          <ElementsView snapshot={domSnapshot} />
-        </div>
-      </div>
+      </Tabs>
     </div>
   );
 }
@@ -158,22 +165,15 @@ export function BrowserTools({ onSendToAgent }: BrowserToolsProps) {
 interface TabButtonProps {
   label: string;
   count?: number;
-  active: boolean;
-  onClick: () => void;
+  value: InnerTab;
 }
 
-function TabButton({ label, count, active, onClick }: TabButtonProps) {
+function TabButton({ label, count, value }: TabButtonProps) {
   return (
-    <button
-      type="button"
-      role="tab"
-      aria-selected={active}
-      className={`browser-tools-tab ${active ? 'is-active' : ''}`}
-      onClick={onClick}
-    >
+    <TabsTab value={value} className="browser-tools-tab">
       {label}
       {count !== undefined && count > 0 && <span className="browser-tools-tab-count">{count}</span>}
-    </button>
+    </TabsTab>
   );
 }
 
@@ -373,100 +373,3 @@ function NodeAttrs({ attrs }: { attrs: Record<string, string> }) {
 }
 
 const indent = (depth: number) => `${depth * 14 + 6}px`;
-
-const VOID_ELEMENTS = new Set([
-  'area',
-  'base',
-  'br',
-  'col',
-  'embed',
-  'hr',
-  'img',
-  'input',
-  'link',
-  'meta',
-  'param',
-  'source',
-  'track',
-  'wbr',
-]);
-
-// ============================================================================
-// Agent-send serializers
-// ============================================================================
-
-function formatConsoleForAgent(entries: ConsoleEntry[]): string {
-  if (entries.length === 0) return 'Here is the current browser console (empty).';
-  const lines = entries.map((e) => `[${e.level}] ${e.args.join(' ')}`);
-  return (
-    "Here's the current browser console from the preview:\n\n```\n" + lines.join('\n') + '\n```'
-  );
-}
-
-function formatNetworkForAgent(entries: NetworkEntry[]): string {
-  if (entries.length === 0) return 'Here are the preview network requests (none yet).';
-  const rows = entries.map((e) => {
-    const status = e.pending ? 'pending' : e.status === 0 ? 'ERR' : String(e.status);
-    const duration = e.duration != null ? `${e.duration}ms` : '-';
-    const err = e.error ? ` [${e.error}]` : '';
-    return `${e.method.padEnd(6)} ${status.padEnd(7)} ${duration.padEnd(7)} ${e.url}${err}`;
-  });
-  return (
-    "Here's the current network activity from the preview:\n\n```\n" +
-    'METHOD STATUS  TIME    URL\n' +
-    rows.join('\n') +
-    '\n```'
-  );
-}
-
-function formatElementsForAgent(snapshot: DomSnapshot | null): string {
-  if (!snapshot) return 'The preview DOM snapshot is not available yet.';
-  const buf: string[] = [];
-  serializeDomForAgent(snapshot.tree, 0, buf);
-  const header = snapshot.truncated
-    ? "Here's the current preview DOM (truncated at 1500 nodes):"
-    : "Here's the current preview DOM:";
-  return `${header}\n\n\`\`\`html\n${buf.join('\n')}\n\`\`\``;
-}
-
-/* Escape for HTML text context: & < > so a literal `<script>` or
-   `a && b` in page content doesn't produce invalid markup when the
-   agent re-parses what we send. */
-function escapeHtmlText(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
-
-/* Escape for HTML attribute-value context (double-quoted). & and "
-   are required by spec; < is belt-and-suspenders. */
-function escapeHtmlAttr(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
-}
-
-function serializeDomForAgent(node: DomNode, depth: number, out: string[]): void {
-  const pad = '  '.repeat(depth);
-  if (node.kind === 'text') {
-    if (node.text.trim()) out.push(pad + escapeHtmlText(node.text));
-    return;
-  }
-  if (node.kind === 'comment') {
-    // `-->` inside a comment would terminate it prematurely; neutralize.
-    const safe = node.text.replace(/-->/g, '-- >');
-    out.push(`${pad}<!-- ${safe} -->`);
-    return;
-  }
-  const attrs = Object.entries(node.attrs)
-    .map(([k, v]) => `${k}="${escapeHtmlAttr(v)}"`)
-    .join(' ');
-  const open = attrs ? `<${node.tag} ${attrs}>` : `<${node.tag}>`;
-  if (VOID_ELEMENTS.has(node.tag)) {
-    out.push(pad + open.replace('>', ' />'));
-    return;
-  }
-  if (node.children.length === 0) {
-    out.push(`${pad}${open}</${node.tag}>`);
-    return;
-  }
-  out.push(pad + open);
-  for (const c of node.children) serializeDomForAgent(c, depth + 1, out);
-  out.push(`${pad}</${node.tag}>`);
-}

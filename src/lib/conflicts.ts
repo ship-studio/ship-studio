@@ -26,6 +26,22 @@ export interface ConflictedFile {
   conflicts: ConflictBlock[];
   oursBranch: string;
   theirsBranch: string;
+  /**
+   * Set when the conflicted path can't be resolved as a text merge (submodule
+   * or file/folder type-change conflicts). `conflicts` is empty for these.
+   */
+  unsupportedReason?: string;
+}
+
+/**
+ * Whether the working tree currently has unmerged paths.
+ *
+ * The cheap question, for callers that only need to know a merge is in
+ * progress — the command palette asks it on the branch poll. `getConflictInfo`
+ * parses every hunk of every conflicted file and is for the resolution UI.
+ */
+export async function hasConflicts(projectPath: string): Promise<boolean> {
+  return invoke<boolean>('has_conflicts', { projectPath });
 }
 
 /**
@@ -47,6 +63,7 @@ export async function getConflictInfo(projectPath: string): Promise<ConflictedFi
       }>;
       ours_branch: string;
       theirs_branch: string;
+      unsupported_reason?: string | null;
     }>
   >('get_conflict_info', { projectPath });
 
@@ -64,6 +81,7 @@ export async function getConflictInfo(projectPath: string): Promise<ConflictedFi
     })),
     oursBranch: file.ours_branch,
     theirsBranch: file.theirs_branch,
+    unsupportedReason: file.unsupported_reason ?? undefined,
   }));
 }
 

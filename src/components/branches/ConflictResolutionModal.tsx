@@ -15,19 +15,26 @@ import {
   abortMerge,
   completeMerge,
 } from '../../lib/conflicts';
-import { WarningIcon, CopyIcon, ChevronIcon, InfoIcon } from '../icons';
+import { WarningIcon, CopyIcon, ChevronIcon, InfoIcon } from '@/components/icons';
 import { trackEvent, trackError } from '../../lib/analytics';
+import { asCommandError, formatCommandError } from '../../lib/errors';
 import { ModalFrame } from '../primitives/ModalFrame';
 import { Button } from '../primitives/Button';
 import { Spinner } from '../primitives/Spinner';
 import { useAsyncState } from '../../hooks/useAsyncState';
-import { useCopyToClipboard } from '../../hooks/useCopyToClipboard';
+import { describeClipboardError, useCopyToClipboard } from '../../hooks/useCopyToClipboard';
 import { useOptionalToast } from '../../contexts/ToastContext';
 
 interface ConflictResolutionModalProps {
   projectPath: string;
   onClose: () => void;
   onResolved: () => void;
+  /**
+   * Sends a prompt to the agent terminal. When provided, the callout gains a
+   * "Send to Agent" button that hands the whole merge to the agent and closes
+   * the modal (leaving the merge in progress for the agent to finish).
+   */
+  onSendToAgent?: (prompt: string) => void;
 }
 
 /** Maximum lines to show before truncating with "and X more lines" */
@@ -37,6 +44,7 @@ export function ConflictResolutionModal({
   projectPath,
   onClose,
   onResolved,
+  onSendToAgent,
 }: ConflictResolutionModalProps) {
   const { showToast } = useOptionalToast();
   // Wrapped in useCallback so downstream useCallback deps stay stable.
@@ -60,7 +68,8 @@ export function ConflictResolutionModal({
   const error = loadError ? loadError.message : null;
   const { copy } = useCopyToClipboard({
     onCopy: () => onToast?.('Copied to clipboard', 'success'),
-    onError: () => onToast?.('Failed to copy to clipboard', 'error'),
+    onError: (err) =>
+      onToast?.(`Failed to copy to clipboard (${describeClipboardError(err)})`, 'error'),
   });
 
   const loadConflicts = useCallback(async () => {
@@ -99,7 +108,6 @@ export function ConflictResolutionModal({
         await resolveConflict(projectPath, currentFile.filePath, currentConflictIndex, resolution);
         void trackEvent('conflict_resolved', {
           resolution,
-          file: currentFile.filePath,
           $screen_name: 'Conflict Resolution',
         });
 
@@ -138,7 +146,7 @@ export function ConflictResolutionModal({
         }
       } catch (e) {
         trackError('conflict_resolve', e, 'Conflict Resolution');
-        onToast?.(e instanceof Error ? e.message : 'Failed to resolve conflict', 'error');
+        onToast?.(formatCommandError(asCommandError(e)) || 'Failed to resolve conflict', 'error');
       } finally {
         setIsApplying(false);
       }
@@ -170,7 +178,7 @@ export function ConflictResolutionModal({
       onClose();
     } catch (e) {
       trackError('merge_abort', e, 'Conflict Resolution');
-      onToast?.(e instanceof Error ? e.message : 'Failed to abort merge', 'error');
+      onToast?.(formatCommandError(asCommandError(e)) || 'Failed to abort merge', 'error');
     } finally {
       setIsApplying(false);
     }
@@ -204,6 +212,31 @@ Please help me understand what each version does and recommend which one to keep
     void copy(prompt);
   }, [currentFile, currentConflict, copy]);
 
+  // Hand the whole merge to the agent: it has file access, so the prompt
+  // lists the conflicted files and asks it to resolve and complete the merge.
+  // Closes via onClose directly (NOT handleClose) so the in-progress merge is
+  // left intact for the agent instead of being aborted.
+  const handleSendToAgent = useCallback(() => {
+    if (!onSendToAgent) return;
+
+    const fileList = (filesData ?? []).map((f) => `- ${f.filePath}`).join('\n');
+    const prompt = `This project has git merge conflicts that I need you to resolve.
+
+Conflicted files:
+${fileList}
+
+Please:
+1. Open each conflicted file and resolve the conflict markers (<<<<<<< / ======= / >>>>>>>), preserving the intent of both sides where possible
+2. Stage the resolved files
+3. Complete the merge with a commit
+
+If a resolution is genuinely ambiguous, show me the options and ask before choosing.`;
+
+    onSendToAgent(prompt);
+    onToast?.('Sent to your agent — continue in the terminal', 'success');
+    onClose();
+  }, [onSendToAgent, filesData, onToast, onClose]);
+
   const truncateContent = (content: string): { text: string; truncated: number } => {
     const lines = content.split('\n');
     if (lines.length <= MAX_PREVIEW_LINES) {
@@ -217,7 +250,13 @@ Please help me understand what each version does and recommend which one to keep
 
   if (isLoading) {
     return (
-      <ModalFrame isOpen onClose={handleClose} showCloseButton={false} className="conflict-content">
+      <ModalFrame
+        isOpen
+        onClose={handleClose}
+        ariaLabel="Conflict resolution"
+        showCloseButton={false}
+        className="conflict-content"
+      >
         <div className="conflict-loading">
           <Spinner size="lg" />
           <p>Analyzing conflicts...</p>
@@ -228,7 +267,13 @@ Please help me understand what each version does and recommend which one to keep
 
   if (error) {
     return (
-      <ModalFrame isOpen onClose={handleClose} showCloseButton={false} className="conflict-content">
+      <ModalFrame
+        isOpen
+        onClose={handleClose}
+        ariaLabel="Conflict resolution"
+        showCloseButton={false}
+        className="conflict-content"
+      >
         <div className="conflict-error">
           <WarningIcon size={32} />
           <p>{error}</p>
@@ -236,6 +281,61 @@ Please help me understand what each version does and recommend which one to keep
             Close
           </Button>
         </div>
+      </ModalFrame>
+    );
+  }
+
+  // Files the UI can't text-merge carry no conflict blocks: binary files,
+  // and non-regular paths (submodule / file-vs-folder type-change conflicts,
+  // issue #528) which arrive with a per-file `unsupportedReason`. Render the
+  // notice before the currentConflict guard below — these entries would
+  // otherwise fall through to `return null` and leave the modal blank.
+  const fileNotice =
+    currentFile && !currentConflict
+      ? (currentFile.unsupportedReason ??
+        (currentFile.isBinary
+          ? "This is a binary file. You'll need to resolve this conflict manually."
+          : null))
+      : null;
+
+  if (currentFile && fileNotice) {
+    return (
+      <ModalFrame
+        isOpen
+        onClose={handleClose}
+        dismissable={!isApplying}
+        showCloseButton={false}
+        className="conflict-content"
+        ariaLabel="Resolve file conflict"
+      >
+        <>
+          <div className="conflict-header">
+            <div className="conflict-header-icon">
+              <WarningIcon size={20} />
+            </div>
+            <div className="conflict-header-text">
+              <h2>This conflict can&apos;t be resolved here</h2>
+              <p className="conflict-file-info">
+                <span className="conflict-file-name">{currentFile.filePath}</span>
+              </p>
+            </div>
+          </div>
+          <div className="conflict-binary">
+            <p>{fileNotice}</p>
+            {onSendToAgent && (
+              <button className="conflict-send-btn" onClick={handleSendToAgent}>
+                Send to Agent
+              </button>
+            )}
+            <button
+              className="conflict-btn secondary"
+              onClick={() => void handleAbort()}
+              disabled={isApplying}
+            >
+              Abort Merge
+            </button>
+          </div>
+        </>
       </ModalFrame>
     );
   }
@@ -255,6 +355,7 @@ Please help me understand what each version does and recommend which one to keep
     <ModalFrame
       isOpen
       onClose={handleClose}
+      ariaLabel={`Resolve conflicts in ${currentFile.filePath}`}
       dismissable={!isApplying}
       showCloseButton={false}
       className="conflict-content conflict-content-wide"
@@ -362,13 +463,18 @@ Please help me understand what each version does and recommend which one to keep
                 <InfoIcon size={16} />
               </span>
               <span>
-                If this is a more complicated conflict and you need both changes, copy the details
-                and ask Claude to help merge them manually.
+                If this is a more complicated conflict and you need both changes, hand it to your
+                agent to merge them manually.
               </span>
               <button className="conflict-copy-btn" onClick={handleCopyForClaude}>
                 <CopyIcon size={12} />
-                Copy for Claude
+                Copy Prompt
               </button>
+              {onSendToAgent && (
+                <button className="conflict-send-btn" onClick={handleSendToAgent}>
+                  Send to Agent
+                </button>
+              )}
             </div>
 
             {/* More information section */}

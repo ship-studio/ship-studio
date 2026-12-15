@@ -20,6 +20,10 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { exposeReactGlobals, lookupBlobOwner, markPluginCrashed } from './lib/plugin-loader';
 import { uninstallPlugin } from './lib/plugins';
 import { exposePluginContextRef } from './contexts/PluginContext';
+import { reportError } from './lib/errorReporting';
+import { classifyRejection, describeRejectionReason } from './lib/globalErrorFilters';
+import { createScrollbarScanner, rootsFromMutations } from './lib/scrollbarScan';
+import { isExpectedCommandError } from './lib/errors';
 import { OverlayScrollbars } from 'overlayscrollbars';
 import 'overlayscrollbars/overlayscrollbars.css';
 
@@ -37,7 +41,21 @@ window.addEventListener('error', (event) => {
     event.filename?.startsWith('blob:') ||
     msg.includes('Plugin context') ||
     msg.includes('plugin-sdk');
-  if (!isPluginError) return;
+  if (!isPluginError) {
+    // A backend-classified Expected value thrown synchronously is the same
+    // non-bug it is on the rejection path (issue #916) — never file it.
+    if (isExpectedCommandError(event.error)) {
+      console.warn('[Ship Studio] Uncaught Expected backend error — not reported:', msg);
+      return;
+    }
+    // App bug (not third-party plugin code) — report to the admin agent.
+    reportError({
+      message: msg,
+      stack: event.error instanceof Error ? event.error.stack : undefined,
+      source: 'window-error',
+    });
+    return;
+  }
 
   event.preventDefault();
   console.error('[Ship Studio] Plugin error caught by global handler:', msg);
@@ -54,28 +72,34 @@ window.addEventListener('error', (event) => {
 });
 window.addEventListener('unhandledrejection', (event) => {
   const reason: unknown = event.reason;
-  const stack = reason instanceof Error ? reason.stack || '' : String(reason);
-  const message = reason instanceof Error ? reason.message : String(reason);
+  const message = reason instanceof Error ? reason.message : describeRejectionReason(reason);
 
-  if (stack.includes('blob:')) {
-    event.preventDefault();
-    console.error('[Ship Studio] Plugin unhandled rejection caught by global handler:', reason);
-    return;
-  }
+  switch (classifyRejection(reason)) {
+    case 'plugin':
+      event.preventDefault();
+      console.error('[Ship Studio] Plugin unhandled rejection caught by global handler:', reason);
+      return;
 
-  // Silently drop Tauri's internal race: when a plugin:pty|read invoke's
-  // response arrives after the component that issued it unmounted (common
-  // during rapid project switches), the runtime looks up a listener that
-  // was already garbage-collected and throws TypeError accessing
-  // `listeners[eventId].handlerId` from its injected bootstrap script.
-  // This is a Tauri v2 runtime bug — not our code — and doesn't affect
-  // functionality. Suppressing to keep the console clean.
-  if (
-    message.includes('listeners[eventId]') ||
-    stack.includes('listeners[eventId]') ||
-    (message.includes('handlerId') && stack.includes('user-script'))
-  ) {
-    event.preventDefault();
+    case 'tauri-race':
+      // Inert Tauri v2 runtime race — suppressed to keep the console clean.
+      event.preventDefault();
+      return;
+
+    case 'expected':
+      // The backend already classified this a recognized environment state
+      // with a user-side fix. Nobody caught the promise, which is worth a
+      // local trace, but it is not a malfunction and must not be filed as
+      // one (issue #916).
+      console.warn('[Ship Studio] Uncaught Expected backend error — not reported:', message);
+      return;
+
+    case 'report':
+      // Genuine unhandled rejection from app code — report to the admin agent.
+      reportError({
+        message,
+        stack: reason instanceof Error ? reason.stack : undefined,
+        source: 'unhandled-rejection',
+      });
   }
 });
 
@@ -110,11 +134,14 @@ Node.prototype.insertBefore = function <T extends Node>(newNode: T, referenceNod
   return origInsertBefore.call(this, newNode, referenceNode) as T;
 };
 
-// Initialize OverlayScrollbars on scrollable elements.
-// Uses a debounced MutationObserver to catch dynamically added containers.
-// Skips elements with scrollbar-width: none (intentionally hidden scrollbars).
-const OS_ATTR = 'data-os-init';
+// Attach OverlayScrollbars to scrollable elements, wherever and whenever they
+// appear. The deciding — and, more to the point, the *not* re-deciding — lives
+// in `lib/scrollbarScan.ts`; this half owns the options and the observer.
 const OS_OPTS = { scrollbars: { theme: 'os-theme-shipstudio', autoHide: 'move' as const } };
+const ASSET_SCROLL_SELECTOR = '.assets-list-container';
+const ASSET_OS_OPTS = {
+  scrollbars: { theme: 'os-theme-shipstudio', autoHide: 'never' as const },
+};
 
 // Elements that should never get OverlayScrollbars (use CSS class matching).
 // Includes containers that hide native scrollbars via scrollbar-width: none /
@@ -129,50 +156,56 @@ const OS_SKIP_SELECTOR = [
   '.dashboard-with-changelog',
   '.dashboard-scroll-container',
   '.changelog-list',
-  '.support-panel',
+  // ValueField menus are fixed, body-portaled listboxes. OverlayScrollbars
+  // rewrites their children and collapses the menu's max-content width in
+  // WebKit, leaving an open listbox mounted but visually hidden.
+  '.value-field__menu',
   // Workspace sidebar scroll owns its own webkit scrollbar styling and
   // applies `!important` block layout to its direct children. Letting
   // OverlayScrollbars wrap it breaks the scrollbar entirely (the OS
   // viewport gets caught by the `> *` rule) and makes the list unscrollable
   // when several projects are open.
   '.workspace-sidebar-scroll',
+  // CodeMirror owns its own scrolling. Its `.cm-scroller` is overflow:auto, so
+  // OverlayScrollbars would otherwise grab it and relocate the gutter/content
+  // out of CodeMirror's flex row — the line-number gutter collapses to full
+  // width and the code stacks below it (Code tab editor, visual editor).
+  '.cm-editor',
+  // The Code file browser hides its native scrollbar and owns a flex layout.
+  // OverlayScrollbars changes the sidebar's child layout while relocating the
+  // tree into a viewport, which can leave visible file rows outside the
+  // clickable hit-test area in WKWebView.
+  '.code-tab-sidebar-content',
+  // PROTOTYPE (workflows/inbox): the two inbox panes are grid tracks with an
+  // explicit 0 minimum. OverlayScrollbars relocates their children into a
+  // viewport that is sized wider than the host track, so rows paint past the
+  // divider instead of eliding. Same reason .workspace-sidebar-scroll opts out.
+  '.inbox-list',
+  '.workflow-row-activity',
+  '.inbox-detail-pane',
+  // The breakpoint canvas is a design surface, not a document: it scrolls
+  // itself, positions its own content, and reads its own box to decide the fit
+  // scale and how far the canvas may be pushed past its frames. Relocating its
+  // children into a viewport wrapper breaks both halves of that — the scroll
+  // offsets are written to a node that no longer scrolls, and the host stops
+  // clipping, so the canvas's own height feeds back into the size it measures
+  // itself by and the surface runs away to millions of pixels.
+  '.preview-canvas',
+  // The comment list replaces its children often; preserve React's DOM
+  // ownership. It lives in the Team panel now rather than a floating one.
+  '.team-thread-list',
 ].join(', ');
 
-function initScrollbars() {
-  document.querySelectorAll<HTMLElement>('*').forEach((el) => {
-    // Skip elements already processed
-    if (el.hasAttribute(OS_ATTR)) return;
-    // Skip OverlayScrollbars internal elements (viewport, content, scrollbar wrappers).
-    // This is CRITICAL: OS creates a viewport with overflow:scroll inside the host.
-    // Without this guard, initScrollbars would detect that viewport, init OS on it,
-    // creating another viewport inside it — an infinite nesting loop that causes
-    // 100% CPU and ever-growing memory.
-    if (
-      el.hasAttribute('data-overlayscrollbars-viewport') ||
-      el.hasAttribute('data-overlayscrollbars-padding') ||
-      el.hasAttribute('data-overlayscrollbars-content') ||
-      el.hasAttribute('data-overlayscrollbars') ||
-      el.closest('[data-overlayscrollbars]')
-    )
-      return;
-    // Skip elements inside modals, overlays, dropdowns
-    if (el.closest(OS_SKIP_SELECTOR)) return;
-    // Skip non-HTML elements (SVG, etc.)
-    if (!(el instanceof HTMLElement)) return;
-
-    const style = getComputedStyle(el);
-    // Skip elements that intentionally hide scrollbars
-    if (style.scrollbarWidth === 'none') return;
-    const oy = style.overflowY;
-    if (oy === 'auto' || oy === 'scroll') {
-      el.setAttribute(OS_ATTR, '');
-      OverlayScrollbars(el, OS_OPTS);
-    }
-  });
-}
+const scrollbarScanner = createScrollbarScanner({
+  skipSelector: OS_SKIP_SELECTOR,
+  assetSelector: ASSET_SCROLL_SELECTOR,
+  attach: (el, isAssetScrollContainer) => {
+    OverlayScrollbars(el, isAssetScrollContainer ? ASSET_OS_OPTS : OS_OPTS);
+  },
+});
 
 requestAnimationFrame(() => {
-  initScrollbars();
+  scrollbarScanner.scan(document.body);
 
   // Disconnect previous observer if HMR reload
   // eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access
@@ -181,24 +214,52 @@ requestAnimationFrame(() => {
     prevObserver.disconnect();
   }
 
-  let timer: number;
+  // Records are collected across the debounce window rather than dropped,
+  // because they are now the whole input: a coalesced batch that forgot which
+  // subtrees arrived would have nothing left to scan but the document.
+  let timer: number | undefined;
+  let pending: MutationRecord[] = [];
   let running = false;
-  const observer = new MutationObserver(() => {
-    // Don't re-schedule if already running (prevents cascading mutations from re-triggering)
+
+  const flush = () => {
+    timer = undefined;
+    const records = pending;
+    pending = [];
+    running = true;
+    const { added, changed } = rootsFromMutations(records);
+    // A class or inline-style change can turn an element — or, through the
+    // cascade, one of its descendants — scrollable when it wasn't.
+    for (const el of changed) {
+      if (el.isConnected) scrollbarScanner.invalidate(el);
+    }
+    for (const el of changed) {
+      if (el.isConnected) scrollbarScanner.scan(el);
+    }
+    for (const el of added) {
+      if (el.isConnected) scrollbarScanner.scan(el);
+    }
+    // Cleared a frame later so the mutations this pass just caused (attaching
+    // OverlayScrollbars rewrites the host's children) don't re-trigger it.
+    requestAnimationFrame(() => {
+      running = false;
+    });
+  };
+
+  const observer = new MutationObserver((records) => {
     if (running) return;
-    clearTimeout(timer);
-    timer = window.setTimeout(() => {
-      running = true;
-      initScrollbars();
-      // Delay clearing the flag so mutations caused by initScrollbars itself are ignored
-      requestAnimationFrame(() => {
-        running = false;
-      });
-    }, 250);
+    pending.push(...records);
+    if (timer !== undefined) window.clearTimeout(timer);
+    timer = window.setTimeout(flush, 250);
   });
   // eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-member-access
   (window as any).__scrollbarObserver = observer;
-  observer.observe(document.body, { childList: true, subtree: true });
+  observer.observe(document.body, {
+    childList: true,
+    subtree: true,
+    // The only attributes that can change computed overflow.
+    attributes: true,
+    attributeFilter: ['class', 'style'],
+  });
 });
 
 // Parse project path from URL if present (for project windows)

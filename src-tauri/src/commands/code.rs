@@ -4,7 +4,7 @@
 //! Provides a read-only file browser that respects .gitignore.
 
 use crate::errors::CommandError;
-use crate::utils::validate_project_path;
+use crate::utils::{normalize_separators, validate_project_path};
 use ignore::WalkBuilder;
 use serde::Serialize;
 use std::path::Path;
@@ -35,7 +35,7 @@ const MAX_ENTRIES: usize = 10_000;
 const MAX_FILE_SIZE: u64 = 500 * 1024;
 
 /// Directories to always skip, even if not in .gitignore.
-const SKIP_DIRS: &[&str] = &[
+pub(crate) const SKIP_DIRS: &[&str] = &[
     ".git",
     "node_modules",
     ".shipstudio",
@@ -61,6 +61,14 @@ pub fn list_project_files(project_path: &str) -> Result<Vec<FileEntry>, CommandE
         .git_global(true)
         .git_exclude(true)
         .max_depth(Some(20))
+        // Prune always-skip directories during the walk by their own name.
+        // This matters most on Windows and for non-git projects: the `ignore`
+        // crate only applies .gitignore when a `.git` dir is present, so without
+        // this `node_modules` would be descended into and flood the tree.
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            !SKIP_DIRS.contains(&name.as_ref())
+        })
         .build();
 
     for result in walker {
@@ -86,10 +94,15 @@ pub fn list_project_files(project_path: &str) -> Result<Vec<FileEntry>, CommandE
             Err(_) => continue,
         };
 
-        let relative_str = relative.to_string_lossy().to_string();
+        // Emit forward slashes on every OS. On Windows `to_string_lossy()` yields
+        // backslash separators (`src\App.tsx`), but the frontend's tree builder
+        // and every path consumer split on `/`. Normalizing here keeps one path
+        // shape across platforms; Windows path joins accept `/` on the way back,
+        // so reads/saves still resolve. No-op on macOS/Linux.
+        let relative_str = normalize_separators(&relative.to_string_lossy());
 
         // Skip entries in always-skipped directories
-        if should_skip_path(&relative_str) {
+        if should_skip_path(relative) {
             continue;
         }
 
@@ -117,17 +130,30 @@ pub fn list_project_files(project_path: &str) -> Result<Vec<FileEntry>, CommandE
 }
 
 /// Check if a relative path should be skipped based on SKIP_DIRS.
-fn should_skip_path(relative_path: &str) -> bool {
-    for skip in SKIP_DIRS {
-        if relative_path == *skip
-            || relative_path.starts_with(&format!("{skip}/"))
-            || relative_path.contains(&format!("/{skip}/"))
-            || relative_path.ends_with(&format!("/{skip}"))
-        {
-            return true;
-        }
+///
+/// Matches on individual path components so it behaves identically on Windows
+/// (`\` separators) and Unix (`/`). The previous string-based matching on `/`
+/// silently failed on Windows and leaked `node_modules` contents into the tree.
+fn should_skip_path(relative: &Path) -> bool {
+    relative.components().any(|component| match component {
+        std::path::Component::Normal(name) => SKIP_DIRS
+            .iter()
+            .any(|skip| name == std::ffi::OsStr::new(skip)),
+        _ => false,
+    })
+}
+
+/// Map a failed canonicalize of a project-relative file to an error that names
+/// the file. A plain NotFound is usually a benign race — the frontend holds a
+/// stale reference (open tab, file-tree entry) to a file that a build tool,
+/// branch switch, or external editor removed — so it's `Expected` and stays
+/// out of telemetry; anything else keeps full context (issue #314).
+pub(crate) fn resolve_error(file_path: &str, e: &std::io::Error) -> CommandError {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        CommandError::expected(format!("File not found: {file_path}"))
+    } else {
+        CommandError::from(format!("Failed to resolve file '{file_path}': {e}"))
     }
-    false
 }
 
 /// Read a single file from the project.
@@ -137,14 +163,14 @@ pub fn read_project_file(project_path: &str, file_path: &str) -> Result<FileCont
     let project = validate_project_path(project_path)?;
 
     // Prevent path traversal
-    if file_path.contains("..") {
+    if crate::utils::has_parent_dir_component(file_path) {
         return Err(("Invalid path: path traversal not allowed".to_string()).into());
     }
 
     let full_path = project.join(file_path);
 
     // Verify the file is within the project
-    let canonical = dunce::canonicalize(&full_path).map_err(|e| format!("File not found: {e}"))?;
+    let canonical = dunce::canonicalize(&full_path).map_err(|e| resolve_error(file_path, &e))?;
     if !canonical.starts_with(&project) {
         return Err(("Security error: path is outside project directory".to_string()).into());
     }
@@ -168,8 +194,12 @@ pub fn read_project_file(project_path: &str, file_path: &str) -> Result<FileCont
         });
     }
 
-    // Read the file bytes
-    let bytes = std::fs::read(&canonical).map_err(|e| format!("Failed to read file: {e}"))?;
+    // Read the file bytes. `classify_fs_error` turns the environment shapes —
+    // a Windows access-denied while antivirus/cloud-sync holds the file, a
+    // cloud-drive timeout, a permissions problem — into actionable guidance
+    // instead of raw (and often localized) OS text (issue #837).
+    let bytes = std::fs::read(&canonical)
+        .map_err(|e| crate::utils::classify_fs_error("read this file", &canonical, &e))?;
 
     // Check for binary content (null bytes in first 8KB)
     let check_len = bytes.len().min(8192);
@@ -195,6 +225,54 @@ pub fn read_project_file(project_path: &str, file_path: &str) -> Result<FileCont
         size,
         language,
     })
+}
+
+/// Overwrite a single project file with new content.
+///
+/// Used by the Code tab's inline editor. Only edits files that already exist
+/// and live inside the project; refuses path traversal, symlink escapes, and
+/// oversized writes (matching the [`MAX_FILE_SIZE`] read limit). Directories
+/// and brand-new paths are intentionally out of scope — the editor only saves
+/// files it first opened via [`read_project_file`].
+#[tauri::command]
+// skip_all so the file `content` argument is never captured into the span/logs;
+// only the safe path fields are recorded.
+#[tracing::instrument(skip_all, fields(project = %project_path, file = %file_path))]
+pub fn save_project_file(
+    project_path: &str,
+    file_path: &str,
+    content: &str,
+) -> Result<(), CommandError> {
+    let project = validate_project_path(project_path)?;
+
+    // Prevent path traversal
+    if crate::utils::has_parent_dir_component(file_path) {
+        return Err(("Invalid path: path traversal not allowed".to_string()).into());
+    }
+
+    let full_path = project.join(file_path);
+
+    // Canonicalize the existing file and verify it stays within the project.
+    // The editor only ever saves a file it already opened, so the target must
+    // exist — this also resolves symlinks so we can reject escapes.
+    let canonical = dunce::canonicalize(&full_path).map_err(|e| resolve_error(file_path, &e))?;
+    if !canonical.starts_with(&project) {
+        return Err(("Security error: path is outside project directory".to_string()).into());
+    }
+
+    if !canonical.is_file() {
+        return Err(("Path is not a file".to_string()).into());
+    }
+
+    // Keep writes bounded to the same limit the reader enforces.
+    if content.len() as u64 > MAX_FILE_SIZE {
+        return Err(("File is too large to save".to_string()).into());
+    }
+
+    std::fs::write(&canonical, content)
+        .map_err(|e| crate::utils::classify_fs_error("save this file", &canonical, &e))?;
+
+    Ok(())
 }
 
 /// Infer the Shiki language identifier from a file path.
@@ -297,15 +375,58 @@ mod tests {
     }
 
     #[test]
+    fn test_save_project_file_roundtrip() {
+        // The path validator only trusts projects under the configured projects
+        // root (default ~/ShipStudio), so the fixture must live there.
+        let root = crate::utils::projects_root().expect("projects root");
+        let dir = root.join(format!("shipstudio-code-save-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let project = dir.to_string_lossy().to_string();
+        let file = dir.join("note.txt");
+        std::fs::write(&file, "original").unwrap();
+
+        // Happy path: existing file is overwritten.
+        save_project_file(&project, "note.txt", "updated").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "updated");
+
+        // Path traversal is rejected.
+        assert!(save_project_file(&project, "../escape.txt", "x").is_err());
+
+        // Saving a path that doesn't exist yet is rejected (the editor only
+        // edits files it first opened).
+        assert!(save_project_file(&project, "does-not-exist.txt", "x").is_err());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn test_should_skip_path() {
-        assert!(should_skip_path(".git"));
-        assert!(should_skip_path(".git/HEAD"));
-        assert!(should_skip_path("node_modules"));
-        assert!(should_skip_path("node_modules/react/index.js"));
-        assert!(should_skip_path(".shipstudio"));
-        assert!(should_skip_path("src/.shipstudio"));
-        assert!(!should_skip_path("src/main.rs"));
-        assert!(!should_skip_path("README.md"));
-        assert!(!should_skip_path("src/components/GitView.tsx"));
+        assert!(should_skip_path(Path::new(".git")));
+        assert!(should_skip_path(Path::new(".git/HEAD")));
+        assert!(should_skip_path(Path::new("node_modules")));
+        assert!(should_skip_path(Path::new("node_modules/react/index.js")));
+        assert!(should_skip_path(Path::new(".shipstudio")));
+        assert!(should_skip_path(Path::new("src/.shipstudio")));
+        assert!(!should_skip_path(Path::new("src/main.rs")));
+        assert!(!should_skip_path(Path::new("README.md")));
+        assert!(!should_skip_path(Path::new("src/components/GitView.tsx")));
+    }
+
+    /// Regression: Windows paths use `\` separators. The old string-based
+    /// matcher only checked `/`, so `node_modules` leaked into the Code tab on
+    /// Windows. Component matching handles both separators.
+    #[test]
+    fn test_should_skip_path_windows_separators() {
+        use std::path::PathBuf;
+        // PathBuf::from with backslashes is parsed as separators on Windows and
+        // as a single component on Unix, so build the path from components to
+        // exercise the component matcher identically on both platforms.
+        let nested: PathBuf = ["node_modules", ".cache", "@babel", "fixture.cjs"]
+            .iter()
+            .collect();
+        assert!(should_skip_path(&nested));
+
+        let real: PathBuf = ["src", "app", "page.tsx"].iter().collect();
+        assert!(!should_skip_path(&real));
     }
 }

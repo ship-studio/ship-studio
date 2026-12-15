@@ -16,7 +16,6 @@ use crate::errors::CommandError;
 use crate::types::{BrowserInfo, IdeAvailability};
 use crate::utils::{create_command, validate_project_path};
 use std::path::{Path, PathBuf};
-use tauri::{Manager, WebviewUrl};
 
 /// Browser configurations for macOS
 /// Tuple: (id, display_name, app_path)
@@ -71,12 +70,25 @@ fn find_windows_browser(relative_path: &str) -> Option<PathBuf> {
 pub(crate) fn find_chromium_browser() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
+        // Brave and Arc are Chromium-based and drive the same --headless=new
+        // screenshot flags; the Windows list below already includes Brave. A
+        // user with only Brave/Arc installed had no working thumbnail fallback
+        // (issues #262/#263). Per-user ~/Applications installs count too.
         let mac_paths = [
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
-            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "Google Chrome.app/Contents/MacOS/Google Chrome",
+            "Chromium.app/Contents/MacOS/Chromium",
+            "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "Brave Browser.app/Contents/MacOS/Brave Browser",
+            "Arc.app/Contents/MacOS/Arc",
         ];
-        mac_paths.iter().map(PathBuf::from).find(|p| p.exists())
+        let mut roots = vec![PathBuf::from("/Applications")];
+        if let Some(home) = dirs::home_dir() {
+            roots.push(home.join("Applications"));
+        }
+        roots
+            .iter()
+            .flat_map(|root| mac_paths.iter().map(move |p| root.join(p)))
+            .find(|p| p.exists())
     }
 
     #[cfg(target_os = "windows")]
@@ -148,11 +160,12 @@ pub async fn open_in_ide(
 
     // If a file path is provided, validate it's within the project
     let target_path = if let Some(ref fp) = file_path {
-        if fp.contains("..") {
+        if crate::utils::has_parent_dir_component(fp) {
             return Err(("Invalid path: path traversal not allowed".to_string()).into());
         }
         let full = validated_path.join(fp);
-        let canonical = dunce::canonicalize(&full).map_err(|e| format!("File not found: {e}"))?;
+        let canonical =
+            dunce::canonicalize(&full).map_err(|e| crate::commands::code::resolve_error(fp, &e))?;
         if !canonical.starts_with(&validated_path) {
             return Err(("Security error: path is outside project directory".to_string()).into());
         }
@@ -169,11 +182,11 @@ pub async fn open_in_ide(
             _ => return Err((format!("Unknown IDE: {ide}")).into()),
         };
 
-        // Use 'open -a' on macOS which is more reliable
-        create_command("open")
-            .args(["-a", app_name, &target_path])
-            .spawn()
-            .map_err(|e| format!("Failed to open in {ide}: {e}"))?;
+        // Use 'open -a' on macOS which is more reliable. Retried on transient
+        // EAGAIN and labeled so a spawn failure is attributable (issue #585).
+        let mut cmd = create_command("open");
+        cmd.args(["-a", app_name, &target_path]);
+        crate::external_command::spawn_with_pressure_retry(&format!("open {ide}"), || cmd.spawn())?;
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -184,10 +197,27 @@ pub async fn open_in_ide(
             _ => return Err((format!("Unknown IDE: {}", ide)).into()),
         };
 
-        create_command(cmd)
-            .arg(&target_path)
-            .spawn()
-            .map_err(|e| format!("Failed to open in {}: {}", ide, e))?;
+        // Resolve the CLI to a full path first: spawning the bare name on
+        // Windows misses .cmd shims (VS Code's `code` IS one) and fails with
+        // a context-free "program not found" even when the IDE is installed —
+        // same class as the git fix in #296/#297 (issue #462).
+        let Some(resolved) = crate::utils::find_executable(cmd) else {
+            let ide_name = if ide == "vscode" { "VS Code" } else { "Cursor" };
+            let hint = if ide == "vscode" {
+                " In VS Code, run \"Shell Command: Install 'code' command in PATH\" from the command palette, or reinstall with the CLI option enabled."
+            } else {
+                " In Cursor, install its shell command from the command palette."
+            };
+            return Err(crate::errors::CommandError::expected(format!(
+                "{ide_name}'s command-line launcher ('{cmd}') isn't on your PATH, so Ship Studio can't open the project in it.{hint}"
+            )));
+        };
+
+        let mut launch = create_command(&resolved);
+        launch.arg(&target_path);
+        crate::external_command::spawn_with_pressure_retry(&format!("open {ide}"), || {
+            launch.spawn()
+        })?;
     }
 
     Ok(())
@@ -249,10 +279,15 @@ pub async fn open_url_in_browser(url: String, browser_id: String) -> Result<(), 
             .map(|(_, name, _)| *name)
             .ok_or_else(|| format!("Unknown browser: {browser_id}"))?;
 
-        create_command("open")
-            .args(["-a", app_name, &url])
-            .spawn()
-            .map_err(|e| format!("Failed to open in {browser_id}: {e}"))?;
+        // Retried on transient EAGAIN (process-table pressure) and classified
+        // Expected when it persists — a bare "Failed to open in safari:
+        // Resource temporarily unavailable (os error 35)" was reaching
+        // telemetry as an app malfunction (issue #585).
+        let mut cmd = create_command("open");
+        cmd.args(["-a", app_name, &url]);
+        crate::external_command::spawn_with_pressure_retry(&format!("open {browser_id}"), || {
+            cmd.spawn()
+        })?;
 
         Ok(())
     }
@@ -268,10 +303,11 @@ pub async fn open_url_in_browser(url: String, browser_id: String) -> Result<(), 
         let browser_exe = find_windows_browser(relative_path)
             .ok_or_else(|| format!("Browser not found: {}", browser_id))?;
 
-        create_command(browser_exe)
-            .arg(&url)
-            .spawn()
-            .map_err(|e| format!("Failed to open in {}: {}", browser_id, e))?;
+        let mut cmd = create_command(browser_exe);
+        cmd.arg(&url);
+        crate::external_command::spawn_with_pressure_retry(&format!("open {browser_id}"), || {
+            cmd.spawn()
+        })?;
 
         Ok(())
     }
@@ -281,34 +317,4 @@ pub async fn open_url_in_browser(url: String, browser_id: String) -> Result<(), 
         let _ = (url, browser_id);
         Err(("Browser selection not supported on this platform".to_string()).into())
     }
-}
-
-#[tauri::command]
-#[tracing::instrument(skip(app))]
-pub async fn open_studio_window(
-    app: tauri::AppHandle,
-    url: String,
-    title: String,
-) -> Result<(), CommandError> {
-    use tauri::WebviewWindowBuilder;
-
-    // Check if studio window already exists
-    if let Some(window) = app.get_webview_window("studio") {
-        // Focus existing window and navigate to URL
-        window.set_focus().map_err(|e| e.to_string())?;
-        let parsed_url: url::Url = url.parse().map_err(|e: url::ParseError| e.to_string())?;
-        window.navigate(parsed_url).map_err(|e| e.to_string())?;
-        return Ok(());
-    }
-
-    // Create new studio window
-    let parsed_url: url::Url = url.parse().map_err(|e: url::ParseError| e.to_string())?;
-    WebviewWindowBuilder::new(&app, "studio", WebviewUrl::External(parsed_url))
-        .title(&title)
-        .inner_size(1000.0, 700.0)
-        .resizable(true)
-        .build()
-        .map_err(|e| format!("Failed to create studio window: {e}"))?;
-
-    Ok(())
 }

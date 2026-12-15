@@ -9,10 +9,11 @@
  */
 
 import { useEffect, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
-import { CameraIcon, CloseIcon } from '../icons';
+import { getScreenshotBase64 } from '../../lib/ide';
+import { CameraIcon, CloseIcon } from '@/components/icons';
 import { ModalFrame } from '../primitives/ModalFrame';
 import { logger } from '../../lib/logger';
+import { asCommandError, formatCommandError } from '../../lib/errors';
 
 /** Duration to show the toast before auto-dismiss (ms) */
 const TOAST_DURATION_MS = 5000;
@@ -36,11 +37,11 @@ export function ScreenshotToast({ filePath, onDismiss, onViewFull }: ScreenshotT
 
   // Load image as base64 on mount
   useEffect(() => {
-    invoke<string>('get_screenshot_base64', { filePath })
+    getScreenshotBase64(filePath)
       .then(setImageSrc)
       .catch((err) =>
         logger.error('Failed to load screenshot', {
-          error: err instanceof Error ? err.message : String(err),
+          error: formatCommandError(asCommandError(err)),
         })
       );
   }, [filePath]);
@@ -113,11 +114,11 @@ export function ScreenshotPreviewModal({ filePath, onClose }: ScreenshotPreviewM
 
   // Load image as base64 on mount
   useEffect(() => {
-    invoke<string>('get_screenshot_base64', { filePath })
+    getScreenshotBase64(filePath)
       .then(setImageSrc)
       .catch((err) =>
         logger.error('Failed to load screenshot', {
-          error: err instanceof Error ? err.message : String(err),
+          error: formatCommandError(asCommandError(err)),
         })
       );
   }, [filePath]);
@@ -137,7 +138,8 @@ export function ScreenshotPreviewModal({ filePath, onClose }: ScreenshotPreviewM
         )}
       </div>
       <div className="screenshot-preview-footer">
-        <span className="screenshot-preview-path">{filePath.split('/').pop()}</span>
+        {/* Separator-agnostic basename: Windows paths use backslashes */}
+        <span className="screenshot-preview-path">{filePath.split(/[\\/]/).pop()}</span>
       </div>
     </ModalFrame>
   );

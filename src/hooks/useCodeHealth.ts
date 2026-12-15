@@ -18,6 +18,7 @@ import {
   getFixPrompt,
 } from '../lib/health';
 import { logger } from '../lib/logger';
+import { asCommandError, formatCommandError, isExpectedCommandError } from '../lib/errors';
 
 export type CheckStatus = 'idle' | 'running' | 'pass' | 'fail' | 'missing';
 
@@ -39,7 +40,7 @@ const AUTO_RUN_INTERVAL_SECONDS = 15 * 60;
 
 interface UseCodeHealthParams {
   projectPath: string;
-  onToast?: (message: string, type?: 'success' | 'error') => void;
+  onToast?: (message: string, type?: 'success' | 'error' | 'info') => void;
   onAskClaude?: (prompt: string) => void;
   onHealthOutput?: (output: string) => void;
 }
@@ -127,8 +128,10 @@ export function useCodeHealth({
 
       setCheckStates(newStates);
     } catch (e) {
+      // CommandError rejections are plain objects — String() renders
+      // "[object Object]" (issue #830); format to the real message.
       logger.error('Failed to detect health scripts', {
-        error: e instanceof Error ? e.message : String(e),
+        error: formatCommandError(asCommandError(e)),
       });
     }
   }, [projectPath]);
@@ -193,11 +196,15 @@ export function useCodeHealth({
             }
             emitOutput(`\x1b[90m───────────────────────────────────────\x1b[0m\r\n`);
           }
-          onToast?.(`${CATEGORY_LABELS[category]} failed`, 'error');
+          // The script ran and reported violations — that's the check doing its
+          // job, not an app malfunction. An 'error' toast re-reports to
+          // telemetry (see useToasts), so use 'info' here (issue #761); the
+          // catch block below keeps 'error' for a script that couldn't run.
+          onToast?.(`${CATEGORY_LABELS[category]} failed`, 'info');
           return 'fail';
         }
       } catch (e) {
-        const message = e instanceof Error ? e.message : String(e);
+        const message = formatCommandError(asCommandError(e));
         emitOutput(`\x1b[31m✕\x1b[0m ${CATEGORY_LABELS[category]} error: ${message}\r\n`);
         setCheckStates((prev) => ({
           ...prev,
@@ -216,7 +223,17 @@ export function useCodeHealth({
             },
           },
         }));
-        onToast?.(`${CATEGORY_LABELS[category]} failed: ${message}`, 'error');
+        // The backend can reject the run itself before the script gets a
+        // chance to pass or fail — e.g. the project's package manager isn't
+        // installed (issue #488). That's an environment gap, not something
+        // gone wrong in Ship Studio, and comes back as a typed Expected
+        // CommandError; an 'error' toast re-reports it to telemetry the same
+        // way #761 fixed for the "script ran, found violations" branch above
+        // (issue #786).
+        onToast?.(
+          `${CATEGORY_LABELS[category]} failed: ${message}`,
+          isExpectedCommandError(e) ? 'info' : 'error'
+        );
         return 'fail';
       }
     },
@@ -358,7 +375,7 @@ export function useCodeHealth({
       setPackageJsonContent(content);
       setShowPackageJson(true);
     } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
+      const message = formatCommandError(asCommandError(e));
       onToast?.(`Failed to load package.json: ${message}`, 'error');
     } finally {
       setIsLoadingPackageJson(false);

@@ -66,13 +66,19 @@ pub async fn open_project_in_new_window(
     #[cfg(target_os = "macos")]
     {
         builder = builder
+            .decorations(true)
             .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .traffic_light_position(tauri::LogicalPosition::new(16.0, 32.0))
             .hidden_title(true);
     }
 
-    builder
+    let window = builder
         .build()
         .map_err(|e| format!("Failed to create window: {e}"))?;
+
+    #[cfg(target_os = "macos")]
+    crate::commands::window::center_macos_traffic_lights(&window)
+        .map_err(|e| format!("Failed to align macOS window controls: {e}"))?;
 
     // Register this window in global state
     register_project_window(project_path, window_label.clone());
@@ -97,20 +103,6 @@ pub async fn register_project_for_window(
     tracing::info!(
         "Registered project {} for window {}",
         canonical_path,
-        window_label
-    );
-    Ok(())
-}
-
-/// Unregisters the current window from the project registry.
-/// Called when a project window navigates back to the projects list.
-/// This allows the same project to be opened in a new window via "Open in New Window".
-#[tauri::command]
-#[tracing::instrument]
-pub async fn unregister_project_from_window(window_label: String) -> Result<(), CommandError> {
-    crate::state::unregister_window_by_label(&window_label);
-    tracing::info!(
-        "Unregistered project from window {} (user went back to projects)",
         window_label
     );
     Ok(())
@@ -181,13 +173,19 @@ pub fn spawn_blank_window(app: &AppHandle) -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {
         builder = builder
+            .decorations(true)
             .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .traffic_light_position(tauri::LogicalPosition::new(16.0, 32.0))
             .hidden_title(true);
     }
 
-    builder
+    let window = builder
         .build()
         .map_err(|e| format!("Failed to create window: {e}"))?;
+
+    #[cfg(target_os = "macos")]
+    crate::commands::window::center_macos_traffic_lights(&window)
+        .map_err(|e| format!("Failed to align macOS window controls: {e}"))?;
 
     tracing::info!("Spawned blank window {}", window_label);
     Ok(window_label)

@@ -5,8 +5,8 @@
  * value across the breakpoint cascade and writes at the active layer via the hook.
  */
 
-import { useState } from 'react';
 import { Button } from '../primitives/Button';
+import { ValueField } from '../primitives/ValueField';
 import { ResettableLabel } from './ResettableLabel';
 import {
   spacingValue,
@@ -21,60 +21,37 @@ import {
   type ResetSpec,
 } from '../../lib/edit';
 
-/** Editable gap value field. Click to type, Enter/blur to apply; bad input marks
- *  the field invalid. Stays in sync when +/- steppers change it (prev-value pattern). */
+/** Editable gap value field. Click to type, Enter/blur to apply; ArrowUp/Down step
+ *  the value like the −/＋ buttons (Shift ×10, Alt fine). Bad input marks the field
+ *  invalid. Stays in sync when +/- steppers change it (prev-value pattern). */
 function GapField({
   value,
   onSet,
+  onStep,
 }: {
   value: SpacingValue | null;
   onSet: (v: SpacingValue) => void;
+  onStep: (dir: 1 | -1, step?: number) => void;
 }) {
-  const display = spacingDisplay(value);
-  const [text, setText] = useState(display);
-  const [lastDisplay, setLastDisplay] = useState(display);
-  const [invalid, setInvalid] = useState(false);
-  if (display !== lastDisplay && !invalid) {
-    setLastDisplay(display);
-    setText(display);
-  }
-
-  const commit = () => {
-    const parsed = parseSpacingInput(text, 'gap');
-    if (parsed.kind === 'invalid') {
-      setInvalid(true);
-      return false;
-    }
-    setInvalid(false);
-    onSet(parsed);
-    return true;
-  };
-
   return (
-    <input
-      className={`ss-edit-panel__num${invalid ? ' ss-edit-panel__num--invalid' : ''}`}
-      inputMode="text"
-      autoCorrect="off"
-      autoCapitalize="off"
-      autoComplete="off"
-      spellCheck={false}
+    <ValueField
+      className="ss-edit-panel__num"
       aria-label="Gap"
-      aria-invalid={invalid}
-      title={invalid ? 'Use a valid value or unit (e.g. 8, 10rem, 50%)' : undefined}
-      value={text}
-      onChange={(e) => {
-        setText(e.target.value);
-        if (invalid) setInvalid(false);
-      }}
-      onFocus={(e) => e.target.select()}
-      onBlur={() => {
-        if (!commit()) {
-          setText(display);
-          setInvalid(false);
-        }
+      variant="length"
+      defaultUnit="px"
+      value={spacingDisplay(value)}
+      onCommit={(next) => {
+        const parsed = parseSpacingInput(next, 'gap');
+        if (parsed.kind === 'invalid') return false;
+        onSet(parsed);
+        return true;
       }}
       onKeyDown={(e) => {
-        if (e.key === 'Enter' && commit()) e.currentTarget.blur();
+        if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+          e.preventDefault();
+          const fine = value?.kind === 'arbitrary' ? 0.1 : 1;
+          onStep(e.key === 'ArrowUp' ? 1 : -1, e.shiftKey ? 10 : e.altKey ? fine : 1);
+        }
       }}
     />
   );
@@ -85,23 +62,23 @@ interface Props {
   layer: LayerContext;
   onApplyEnum: (token: string, style: Record<string, string>) => void;
   onReset: (spec: ResetSpec) => void;
-  onStepGap: (dir: 1 | -1) => void;
+  onStepGap: (dir: 1 | -1, step?: number) => void;
 }
 
 export function GapControl({ currentClass, layer, onApplyEnum, onReset, onStepGap }: Props) {
-  const gap = readLayer(currentClass, layer, (s) => spacingValue(s, 'gap'));
+  const gap = readLayer(currentClass, layer, (s) => spacingValue(s, 'gap', layer));
   return (
     <div className="ss-edit-panel__control">
       <ResettableLabel
         label="Gap"
         definedAt={gap.definedAt}
         active={layer.bp}
-        onReset={() => onReset(spacingResetSpec('gap', 'gap'))}
+        onReset={() => onReset(spacingResetSpec('gap', 'gap', layer.utilityPrefix))}
       />
       <div className="ss-edit-panel__stepper">
         <Button
-          size="sm"
-          variant="secondary"
+          size="medium"
+          variant="default"
           aria-label="Decrease gap"
           onClick={() => onStepGap(-1)}
         >
@@ -109,11 +86,14 @@ export function GapControl({ currentClass, layer, onApplyEnum, onReset, onStepGa
         </Button>
         <GapField
           value={gap.value}
-          onSet={(v) => onApplyEnum(spacingTokenFor('gap', v), { gap: spacingCss(v) })}
+          onSet={(v) =>
+            onApplyEnum(spacingTokenFor('gap', v, layer), { gap: spacingCss(v, layer) })
+          }
+          onStep={onStepGap}
         />
         <Button
-          size="sm"
-          variant="secondary"
+          size="medium"
+          variant="default"
           aria-label="Increase gap"
           onClick={() => onStepGap(1)}
         >

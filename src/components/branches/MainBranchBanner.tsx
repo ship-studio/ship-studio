@@ -9,7 +9,9 @@
  */
 
 import { useState, useEffect } from 'react';
-import { WarningIcon, CloseIcon, BranchIcon } from '../icons';
+import { WarningIcon, CloseIcon, BranchIcon } from '@/components/icons';
+import { Button } from '../primitives/Button';
+import { IconButton } from '../primitives/IconButton';
 import { getHideMainBranchWarning, setHideMainBranchWarning } from '../../lib/project';
 import '../../styles/features/main-branch-banner.css';
 
@@ -18,9 +20,24 @@ interface MainBranchBannerProps {
   projectPath: string;
   /** Callback to create a new branch */
   onCreateBranch?: () => void;
+  /**
+   * Whether the project has a GitHub connection. The Branches pane only exists
+   * for a GitHub-connected project (see `useWorkspaceLayout`'s tab
+   * projection), so without this the button used to swallow the click with no
+   * modal, tab change, or toast — right after the banner offered it as the fix
+   * (issue #612).
+   */
+  isGitHubConnected?: boolean;
 }
 
-export function MainBranchBanner({ projectPath, onCreateBranch }: MainBranchBannerProps) {
+export function MainBranchBanner({
+  projectPath,
+  onCreateBranch,
+  isGitHubConnected = true,
+}: MainBranchBannerProps) {
+  const createBranchDisabledReason = isGitHubConnected
+    ? undefined
+    : 'Connect this project to GitHub to create and switch branches';
   const [isDismissed, setIsDismissed] = useState(false);
   const [shouldHide, setShouldHide] = useState<boolean | null>(null);
   const [hideForProject, setHideForProject] = useState(false);
@@ -67,10 +84,16 @@ export function MainBranchBanner({ projectPath, onCreateBranch }: MainBranchBann
           </span>
         </span>
         {onCreateBranch && (
-          <button className="main-branch-banner-action" onClick={onCreateBranch}>
-            <BranchIcon size={12} />
+          <Button
+            variant="default"
+            className="main-branch-banner-action"
+            onClick={onCreateBranch}
+            disabled={createBranchDisabledReason !== undefined}
+            title={createBranchDisabledReason}
+            leftIcon={<BranchIcon size={14} />}
+          >
             Create branch
-          </button>
+          </Button>
         )}
       </div>
       <label className="main-branch-banner-checkbox">
@@ -81,9 +104,14 @@ export function MainBranchBanner({ projectPath, onCreateBranch }: MainBranchBann
         />
         <span>Don't show again</span>
       </label>
-      <button className="main-branch-banner-close" onClick={handleDismiss} title="Dismiss">
-        <CloseIcon size={14} />
-      </button>
+      <IconButton
+        variant="ghost"
+        size="compact"
+        onClick={handleDismiss}
+        title="Dismiss"
+        aria-label="Dismiss"
+        icon={<CloseIcon size={14} />}
+      />
     </div>
   );
 }

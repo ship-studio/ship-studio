@@ -1,21 +1,30 @@
 /**
- * Simplified publish dropdown for branch-based workflow.
+ * The header Push dropdown.
  *
- * Publishes the current branch to origin. Shows different messaging
- * for main branch (production) vs feature branches.
+ * Commits any uncommitted changes and pushes the current branch to origin.
+ * The trigger button always reads "Push" — standard git terminology — while
+ * the dropdown body carries the main-branch context (pushing to main updates
+ * the live site) vs feature-branch context (create a PR to go live).
  *
  * @module components/PublishBranchDropdown
  */
 
 import { useState, useRef, useCallback, useEffect } from 'react';
-import { ProjectGitHubStatus } from '../../lib/github';
+import { ProjectGitHubStatus, hasPushableRemote, remoteLabel } from '../../lib/github';
 import { publishBranch } from '../../lib/branches';
-import { ChevronIcon, BranchIcon, SuccessIcon, ErrorIcon } from '../icons';
+import { ChevronIcon, BranchIcon, SuccessIcon, ErrorIcon, PushIcon } from '@/components/icons';
 import { Spinner } from '../primitives/Spinner';
 import { useClickOutside } from '../../hooks/useClickOutside';
 import { logger } from '../../lib/logger';
 import { trackEvent, trackError } from '../../lib/analytics';
 import { useOptionalToast } from '../../contexts/ToastContext';
+import { asCommandError, formatCommandError, isRecognizedGitFailure } from '../../lib/errors';
+import { Button } from '../primitives/Button';
+import { MenuButton } from '../primitives/MenuButton';
+import { TextButton } from '../primitives/TextButton';
+import type { ChangedFile } from '../../lib/git';
+import { ChangedFilesActions, ChangedFilesSection } from './ChangedFilesSection';
+import { HostingSection } from '../hosting/HostingSection';
 
 // Module-scoped so the metric spans dropdown re-mounts. Per-project would be
 // better but cross-project publish cadence is also useful and far simpler.
@@ -49,6 +58,16 @@ interface PublishBranchDropdownProps {
   forceOpen?: boolean;
   /** Callback when forceOpen has been handled */
   onForceOpenHandled?: () => void;
+  /** Controlled open state used by the workspace header's exclusive menus. */
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  /** Visually joins the trigger to the adjacent unsaved-changes segment. */
+  grouped?: boolean;
+  /** Changed-file review is part of this single source-control menu. */
+  changedFiles?: ChangedFile[];
+  onDiscardChanges?: () => void;
+  /** Hide the native hosting section (compact mode has no room for it). */
+  hideHosting?: boolean;
   /**
    * CSS selector for elements that should NOT trigger click-outside closing.
    * Used by compact mode to exclude its publish button from closing the dropdown.
@@ -79,17 +98,43 @@ export function PublishBranchDropdown({
   onCreatePR,
   forceOpen,
   onForceOpenHandled,
+  open: controlledOpen,
+  onOpenChange,
+  grouped = false,
+  changedFiles = [],
+  onDiscardChanges,
+  hideHosting = false,
   excludeClickOutsideSelector,
 }: PublishBranchDropdownProps) {
   const { showToast } = useOptionalToast();
-  const onToast = (message: string, type?: 'success' | 'error') => showToast(message, type);
-  const [isOpen, setIsOpen] = useState(false);
+  const onToast = (message: string, type?: 'success' | 'error' | 'info') =>
+    showToast(message, type);
+  const [internalOpen, setInternalOpen] = useState(false);
   const [publishState, setPublishState] = useState<PublishState>({ status: 'idle' });
   const dropdownRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  // When the push landed, so the hosting section can tell "the provider hasn't
+  // picked this up yet" apart from "it never will".
+  const [pushedAt, setPushedAt] = useState<number | undefined>(undefined);
 
   const hasGitHubRepo =
     projectGithubStatus?.status === 'connected' && projectGithubStatus?.github_repo;
+  // Pushing is plain `git push` (publishing.rs) and works against any remote.
+  // Gating it on hasGitHubRepo disabled the button outright for GitLab and
+  // self-managed projects, which could push perfectly well.
+  const canPush = hasPushableRemote(projectGithubStatus);
+  // Never say "GitHub" to a project whose code isn't there.
+  const where = remoteLabel(projectGithubStatus) ?? 'the remote';
   const isMainBranch = currentBranch === 'main' || currentBranch === 'master';
+  const isOpen = controlledOpen ?? internalOpen;
+
+  const setOpen = useCallback(
+    (open: boolean) => {
+      if (controlledOpen === undefined) setInternalOpen(open);
+      onOpenChange?.(open);
+    },
+    [controlledOpen, onOpenChange]
+  );
 
   // Track previous forceOpen value to detect true→false transitions
   const prevForceOpenRef = useRef<boolean | undefined>(undefined);
@@ -103,23 +148,40 @@ export function PublishBranchDropdown({
     prevForceOpenRef.current = forceOpen;
 
     if (forceOpen && hasGitHubRepo) {
-      setIsOpen(true);
+      setOpen(true);
       onForceOpenHandled?.();
       // In trigger mode, the parent immediately sets forceOpen back to false.
       // Pre-set the ref so the true→false transition doesn't close the dropdown.
       prevForceOpenRef.current = false;
     } else if (prevForceOpen === true && forceOpen === false) {
       // Controlled mode: parent explicitly closed the dropdown
-      setIsOpen(false);
+      setOpen(false);
     }
-  }, [forceOpen, hasGitHubRepo, onForceOpenHandled]);
+  }, [forceOpen, hasGitHubRepo, onForceOpenHandled, setOpen]);
 
   // Close dropdown when clicking outside
   const closeDropdown = useCallback(() => {
-    setIsOpen(false);
+    setOpen(false);
     onModalClose?.();
-  }, [onModalClose]);
-  useClickOutside(dropdownRef, closeDropdown, isOpen, excludeClickOutsideSelector);
+  }, [onModalClose, setOpen]);
+  const clickOutsideExclusions = excludeClickOutsideSelector
+    ? `${excludeClickOutsideSelector}, .modal-frame-overlay, .cf-modal-overlay`
+    : '.modal-frame-overlay, .cf-modal-overlay';
+  useClickOutside(dropdownRef, closeDropdown, isOpen, clickOutsideExclusions);
+
+  useEffect(() => {
+    if (!isOpen) return;
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      setOpen(false);
+      triggerRef.current?.focus();
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, setOpen]);
 
   // Drop a stale `success` state when the dropdown closes by any path —
   // click-outside, toggle, controlled-mode close, etc. Without this, the
@@ -143,9 +205,12 @@ export function PublishBranchDropdown({
     try {
       const result = await publishBranch(projectPath);
 
-      // Check for specific error types
+      // Check for specific error types — carry the deployment state (and URL,
+      // when Vercel returned one) instead of a canned "failed" string.
       if (result.state === 'ERROR') {
-        throw new Error('Failed to publish branch');
+        throw new Error(
+          `Deployment reported state "${result.state}"${result.url ? ` — ${result.url}` : ''}`
+        );
       }
 
       logger.info('Publish succeeded', { branch: currentBranch });
@@ -160,11 +225,12 @@ export function PublishBranchDropdown({
         $screen_name: 'Workspace',
       });
       lastPublishAt = now;
-      onToast?.(isMainBranch ? 'Pushed to GitHub!' : 'Changes synced to GitHub!', 'success');
+      onToast?.('Pushed to GitHub!', 'success');
       onStatusChange();
+      setPushedAt(Date.now());
       setPublishState({ status: 'success' });
     } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
+      const message = formatCommandError(asCommandError(e));
       let errorType: 'push_rejected' | 'auth_error' | 'merge_conflict' | 'generic' = 'generic';
 
       if (message.includes('MERGE_CONFLICT')) {
@@ -175,10 +241,34 @@ export function PublishBranchDropdown({
         errorType = 'auth_error';
       }
 
-      logger.error('Publish failed', { branch: currentBranch, errorType, message });
-      trackError('git_push', e, 'Workspace');
+      // push_rejected ("someone else pushed first") and merge_conflict are
+      // fully anticipated states with dedicated recovery UI (GitErrorHandler +
+      // the dropdown's own error panel) — the backend already classifies them
+      // Expected (#617). Keep them out of the reporting channels: logger.error
+      // and error toasts both auto-file bug reports (issue #643); mirror
+      // handlePullLatest's warn/info treatment of the pull-side equivalents.
+      //
+      // The three tag substrings above are not the only Expected failures this
+      // path sees: git_stage_and_commit's pre-commit-hook refusal (#604) — the
+      // project's own husky/lint chain rejecting the commit — carries none of
+      // them and so reported as a bug every time (issue #766). Ask the shared
+      // recognizer, which knows the backend's humanized wordings.
+      const expectedFailure =
+        errorType === 'push_rejected' ||
+        errorType === 'merge_conflict' ||
+        isRecognizedGitFailure(e, { branch: currentBranch });
+      if (expectedFailure) {
+        logger.warn('Publish refused (expected state)', {
+          branch: currentBranch,
+          errorType,
+          message,
+        });
+      } else {
+        logger.error('Publish failed', { branch: currentBranch, errorType, message });
+        trackError('git_push', e, 'Workspace');
+      }
       setPublishState({ status: 'error', message, errorType });
-      onToast?.(isMainBranch ? 'Publish failed' : 'Sync failed', 'error');
+      onToast?.(`Push failed: ${message}`, expectedFailure ? 'info' : 'error');
 
       // Notify parent about the error for GitErrorHandler
       if (onPublishError) {
@@ -190,7 +280,7 @@ export function PublishBranchDropdown({
   };
 
   const handleDone = () => {
-    setIsOpen(false);
+    setOpen(false);
     setPublishState({ status: 'idle' });
     onModalClose?.();
   };
@@ -198,33 +288,49 @@ export function PublishBranchDropdown({
   // Still checking GitHub status - show loading state
   if (projectGithubStatus === null) {
     return (
-      <div className="publish-dropdown" ref={dropdownRef}>
-        <button
-          className="publish-button publish-checking"
+      <div
+        className={`publish-dropdown${grouped ? ' publish-dropdown--grouped' : ''}`}
+        ref={dropdownRef}
+      >
+        <MenuButton
+          ref={triggerRef}
+          expanded={false}
+          className="source-control-push-button"
           data-education-id="publish-button"
           disabled
-          title="Checking status..."
+          title="Checking GitHub status..."
         >
-          Checking...
+          <span className="source-control-push-content">
+            <PushIcon size={16} />
+            <span>Push</span>
+          </span>
           <ChevronIcon />
-        </button>
+        </MenuButton>
       </div>
     );
   }
 
-  // If no GitHub repo, show disabled state
-  if (!hasGitHubRepo) {
+  // No remote at all — nothing to push to.
+  if (!canPush) {
     return (
-      <div className="publish-dropdown" ref={dropdownRef}>
-        <button
-          className="publish-button publish-disabled"
+      <div
+        className={`publish-dropdown${grouped ? ' publish-dropdown--grouped' : ''}`}
+        ref={dropdownRef}
+      >
+        <MenuButton
+          ref={triggerRef}
+          expanded={false}
+          className="source-control-push-button"
           data-education-id="publish-button"
           disabled
-          title="Create a GitHub repository first"
+          title="Create a repository for this project first"
         >
-          Publish
+          <span className="source-control-push-content">
+            <PushIcon size={16} />
+            <span>Push</span>
+          </span>
           <ChevronIcon />
-        </button>
+        </MenuButton>
       </div>
     );
   }
@@ -233,23 +339,24 @@ export function PublishBranchDropdown({
   const canSync = hasChangesToSync || isPublishing || publishState.status !== 'idle';
 
   return (
-    <div className="publish-dropdown" ref={dropdownRef}>
-      <button
-        className={`publish-button ${isPublishing ? 'publishing' : ''} ${!canSync ? 'synced' : ''}`}
+    <div
+      className={`publish-dropdown${grouped ? ' publish-dropdown--grouped' : ''}`}
+      ref={dropdownRef}
+    >
+      <MenuButton
+        ref={triggerRef}
+        expanded={isOpen}
+        variant={canSync ? 'primary' : 'default'}
+        className={`${isPublishing ? 'publishing ' : ''}source-control-push-button`}
         data-education-id="publish-button"
-        onClick={() => setIsOpen(!isOpen)}
+        onClick={() => setOpen(!isOpen)}
       >
-        {isPublishing
-          ? isMainBranch
-            ? 'Publishing...'
-            : 'Syncing...'
-          : !canSync
-            ? 'Synced'
-            : isMainBranch
-              ? 'Publish'
-              : 'Sync'}
-        <ChevronIcon />
-      </button>
+        <span className="source-control-push-content">
+          <PushIcon size={16} />
+          <span>{isPublishing ? 'Pushing...' : 'Push'}</span>
+        </span>
+        <ChevronIcon size={16} />
+      </MenuButton>
 
       {isOpen && (
         <div className="publish-dropdown-menu">
@@ -258,34 +365,30 @@ export function PublishBranchDropdown({
             <>
               <div className="publish-success">
                 <SuccessIcon />
-                <span>{isMainBranch ? 'Published!' : 'Changes synced'}</span>
+                <span>Pushed!</span>
               </div>
               {!isMainBranch && (
                 <div className="publish-branch-hint">
-                  This change has been synced to the <strong>{currentBranch}</strong> branch.
-                  {onCreatePR && (
+                  Your changes are on the <strong>{currentBranch}</strong> branch on {where}.
+                  {/* PR creation is `gh pr create` — GitHub only. */}
+                  {hasGitHubRepo && onCreatePR && (
                     <>
                       {' '}
-                      To make the changes live,{' '}
-                      <button
-                        className="publish-create-pr-link"
+                      When they are ready for review,{' '}
+                      <TextButton
+                        variant="primary"
                         onClick={() => {
                           handleDone();
                           onCreatePR();
                         }}
                       >
                         create a PR
-                      </button>
+                      </TextButton>
                       .
                     </>
                   )}
                 </div>
               )}
-              <div className="publish-actions publish-actions-center">
-                <button className="publish-done" onClick={handleDone}>
-                  Done
-                </button>
-              </div>
             </>
           )}
 
@@ -294,25 +397,14 @@ export function PublishBranchDropdown({
             <>
               <div className="publish-error-header">
                 <ErrorIcon />
-                <span>{isMainBranch ? 'Failed to publish' : 'Failed to sync'}</span>
+                <span>Push failed</span>
               </div>
               <div className="publish-error-message">
                 {publishState.errorType === 'push_rejected'
                   ? 'Push was rejected. Someone else pushed changes to this branch.'
                   : publishState.errorType === 'auth_error'
-                    ? 'Authentication failed. Please check your GitHub connection.'
+                    ? `Authentication failed. Please check your ${where} connection.`
                     : publishState.message}
-              </div>
-              <div className="publish-actions">
-                <button className="publish-close" onClick={handleDone}>
-                  Close
-                </button>
-                <button
-                  className="publish-submit"
-                  onClick={() => setPublishState({ status: 'idle' })}
-                >
-                  Try Again
-                </button>
               </div>
             </>
           )}
@@ -322,12 +414,7 @@ export function PublishBranchDropdown({
             <>
               <div className="publish-in-progress-header">
                 <Spinner />
-                <span>{isMainBranch ? 'Publishing to production...' : 'Syncing changes...'}</span>
-              </div>
-              <div className="publish-actions">
-                <button className="publish-close" onClick={() => setIsOpen(false)}>
-                  Close
-                </button>
+                <span>Pushing to {where}...</span>
               </div>
             </>
           )}
@@ -336,41 +423,22 @@ export function PublishBranchDropdown({
           {publishState.status === 'idle' && canSync && (
             <>
               <div className="publish-branch-header">
-                <h3>{isMainBranch ? 'Publish to Production' : 'Sync your changes'}</h3>
+                <h3>Push to {where}</h3>
               </div>
 
               <div className="publish-branch-body">
                 <div className="publish-branch-info">
                   <BranchIcon size={12} />
                   <span className="publish-branch-name">{currentBranch}</span>
-                  {isMainBranch && <span className="branch-live-badge">Live</span>}
                 </div>
 
-                {isMainBranch && (
-                  <div className="publish-branch-warning">
-                    This will update your live site. Changes will be visible to everyone.
-                  </div>
-                )}
-
-                {!isMainBranch && (
-                  <div className="publish-branch-description">
-                    This will save your work to GitHub so others can see it.
-                  </div>
-                )}
+                <div className="publish-branch-description">
+                  Commits your changes and pushes the <strong>{currentBranch}</strong> branch to{' '}
+                  {where}.
+                </div>
               </div>
 
-              <div className="publish-actions">
-                <button className="publish-close" onClick={handleDone}>
-                  Cancel
-                </button>
-                <button
-                  className="publish-submit"
-                  onClick={() => void handlePublish()}
-                  disabled={isPublishing}
-                >
-                  {isMainBranch ? 'Go Live' : 'Sync'}
-                </button>
-              </div>
+              <ChangedFilesSection changedFiles={changedFiles} projectPath={projectPath} />
             </>
           )}
 
@@ -379,14 +447,64 @@ export function PublishBranchDropdown({
             <>
               <div className="publish-success">
                 <SuccessIcon />
-                <span>All changes synced</span>
-              </div>
-              <div className="publish-actions publish-actions-center">
-                <button className="publish-done" onClick={handleDone}>
-                  Done
-                </button>
+                <span>Nothing to push — {where} is up to date</span>
               </div>
             </>
+          )}
+
+          {!hideHosting && (
+            <HostingSection projectPath={projectPath} open={isOpen} pushedAt={pushedAt} />
+          )}
+
+          {publishState.status === 'success' && (
+            <div className="publish-actions publish-actions-center">
+              <Button width="fill" onClick={handleDone}>
+                Done
+              </Button>
+            </div>
+          )}
+
+          {publishState.status === 'error' && (
+            <div className="publish-actions">
+              <Button variant="secondary" onClick={handleDone}>
+                Close
+              </Button>
+              <Button variant="primary" onClick={() => setPublishState({ status: 'idle' })}>
+                Try Again
+              </Button>
+            </div>
+          )}
+
+          {publishState.status === 'publishing' && (
+            <div className="publish-actions">
+              <Button variant="secondary" onClick={() => setOpen(false)}>
+                Close
+              </Button>
+            </div>
+          )}
+
+          {publishState.status === 'idle' && canSync && (
+            <ChangedFilesActions
+              projectPath={projectPath}
+              onDiscard={onDiscardChanges}
+              primaryAction={
+                <Button
+                  variant="primary"
+                  onClick={() => void handlePublish()}
+                  disabled={isPublishing}
+                >
+                  Push
+                </Button>
+              }
+            />
+          )}
+
+          {publishState.status === 'idle' && !canSync && (
+            <div className="publish-actions publish-actions-center">
+              <Button width="fill" onClick={handleDone}>
+                Done
+              </Button>
+            </div>
           )}
         </div>
       )}

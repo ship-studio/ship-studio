@@ -4,6 +4,10 @@ on:
   push:
     tags:
       - '*-win'
+  # Dry run: build + sign + verify the signature, publish nothing. Use it to
+  # prove the Artifact Signing secrets work before cutting a real -win tag:
+  #   gh workflow run release-windows.yml --ref <branch>
+  workflow_dispatch:
 
 jobs:
   build:
@@ -33,6 +37,54 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@v2
 
+      # Code signing via Azure Artifact Signing (formerly Trusted Signing).
+      # A signed installer is what stops SmartScreen's "Windows protected your
+      # PC" wall and Chrome's "uncommon download" warning. Tauri calls the
+      # sign command for the app exe and again for the NSIS installer, so both
+      # carry the signature and the updater's UAC prompt shows the publisher.
+      # If the secrets are absent the build is NOT signed and the job annotates
+      # a warning — see RELEASING.md → Windows code signing.
+      - name: Configure Windows code signing
+        id: signing
+        shell: bash
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+        run: |
+          missing=()
+          for v in AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET AZURE_SIGNING_ENDPOINT AZURE_SIGNING_ACCOUNT AZURE_SIGNING_PROFILE; do
+            [ -n "${!v}" ] || missing+=("$v")
+          done
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::warning::Windows build will NOT be code-signed. Missing secrets: ${missing[*]} (RELEASING.md → Windows code signing)."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "args=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          cargo install artifact-signing-cli --locked
+          # Tauri merges this overlay onto tauri.conf.json (--config). The
+          # values are account identifiers, not credentials; the credentials
+          # are the AZURE_* env vars the CLI reads at sign time.
+          cat > "$RUNNER_TEMP/tauri.signing.conf.json" <<EOF
+          {
+            "bundle": {
+              "windows": {
+                "signCommand": {
+                  "cmd": "artifact-signing-cli",
+                  "args": ["-e", "$AZURE_SIGNING_ENDPOINT", "-a", "$AZURE_SIGNING_ACCOUNT", "-c", "$AZURE_SIGNING_PROFILE", "%1"]
+                }
+              }
+            }
+          }
+          EOF
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+          echo "args=--config $RUNNER_TEMP/tauri.signing.conf.json" >> "$GITHUB_OUTPUT"
+          echo "Code signing configured."
+
       - name: Use bash for package scripts
         run: npm config set script-shell "C:\Program Files\Git\bin\bash.exe"
 
@@ -47,12 +99,22 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Admin-agent bug reporting (docs/error-reporting.md). Compiled in via
+          # option_env! — if the secret is unset, reporting is a silent no-op.
+          BUG_REPORT_SECRET: ${{ secrets.BUG_REPORT_SECRET }}
+          # Azure Artifact Signing credentials (read by artifact-signing-cli).
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
         with:
-          tagName: ${{ github.ref_name }}
+          # On a dry run (workflow_dispatch) no tag is passed, so tauri-action
+          # only builds and never touches GitHub releases.
+          tagName: ${{ github.event_name == 'push' && github.ref_name || '' }}
           releaseName: 'Ship Studio ${{ github.ref_name }}'
           releaseBody: 'Windows release. See the main repository for full release notes.'
           releaseDraft: true
           prerelease: false
+          args: ${{ steps.signing.outputs.args }}
 
       - name: Find and stage updater artifacts
         shell: bash
@@ -74,6 +136,19 @@ jobs:
           echo "Found exe: $EXE_FILE"
           echo "Found sig: $SIG_FILE"
 
+          # Gate: when signing is configured, the installer must actually carry
+          # a valid Authenticode signature. Never ship an unsigned exe by accident.
+          if [ "${{ steps.signing.outputs.enabled }}" = "true" ]; then
+            STATUS=$(powershell -NoProfile -Command "(Get-AuthenticodeSignature '$EXE_FILE').Status")
+            SIGNER=$(powershell -NoProfile -Command "(Get-AuthenticodeSignature '$EXE_FILE').SignerCertificate.Subject")
+            echo "Authenticode status: $STATUS"
+            echo "Signer: $SIGNER"
+            if [ "$STATUS" != "Valid" ]; then
+              echo "::error::Installer signature is '$STATUS', expected 'Valid'. Refusing to publish an unsigned/invalid installer."
+              exit 1
+            fi
+          fi
+
           # Stable asset names for predictable download URLs
           mkdir -p artifacts
           cp "$EXE_FILE" "artifacts/ShipStudio_windows-x86_64-setup.exe"
@@ -91,6 +166,7 @@ jobs:
 
   create-manifest:
     needs: build
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -171,11 +247,19 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASES_PAT }}
         run: |
+          set -euo pipefail
           mkdir -p carry-forward
-          MAC_TAG=$(gh release list --repo ship-studio/releases --limit 50 \
-            --json tagName --jq '[.[] | select(.tagName | endswith("-win") | not)][0].tagName // empty')
+          # Pick the newest PUBLISHED macOS release. `gh release list` returns
+          # drafts first, so a plain `[0]` can select a draft that has no
+          # assets at all — the same bug that shipped a stale Windows manifest
+          # from release.yml. Exclude drafts and take the most recently
+          # published non -win tag.
+          MAC_TAG=$(gh release list --repo ship-studio/releases --limit 100 \
+            --json tagName,isDraft,publishedAt \
+            --jq '[.[] | select(.isDraft == false) | select(.tagName | endswith("-win") | not)]
+                  | sort_by(.publishedAt) | last | .tagName // empty')
           if [ -z "$MAC_TAG" ]; then
-            echo "No macOS release found to carry forward" >&2
+            echo "::error::No published macOS release found to carry forward" >&2
             exit 1
           fi
           echo "Carrying forward macOS assets from $MAC_TAG"
@@ -185,6 +269,27 @@ jobs:
             --pattern "ShipStudio_darwin-*.dmg" \
             --dir carry-forward
           ls -la carry-forward/
+
+          # Gate: every asset the site and the docs link to under the
+          # /releases/latest/download/ alias must be present before this
+          # release is allowed to become "latest". ShipStudio_darwin-universal.dmg
+          # is the one the marketing site's "Download for Mac" button resolves
+          # to; it was missing from the upload list below, so v1.2.0-win flipped
+          # the alias and 404'd every Mac download from the web. The site now
+          # falls back to the legacy arch-named copies rather than 404ing, but
+          # that serves the universal build under a misleading name and hides
+          # this bug — so the gate below stays strict.
+          missing=()
+          for f in latest.json \
+                   ShipStudio_darwin-universal.dmg \
+                   ShipStudio_darwin-aarch64.dmg \
+                   ShipStudio_darwin-x86_64.dmg; do
+            [ -f "carry-forward/$f" ] || missing+=("$f")
+          done
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::error::macOS assets missing from $MAC_TAG: ${missing[*]}. Publishing would 404 the site's Mac download."
+            exit 1
+          fi
 
       - name: Upload artifacts to main repo draft release
         uses: softprops/action-gh-release@v2
@@ -220,5 +325,6 @@ jobs:
             artifacts/ShipStudio_windows-x86_64-setup.exe.sig \
             latest-windows.json \
             carry-forward/latest.json \
+            carry-forward/ShipStudio_darwin-universal.dmg \
             carry-forward/ShipStudio_darwin-aarch64.dmg \
             carry-forward/ShipStudio_darwin-x86_64.dmg

@@ -15,32 +15,50 @@
 //! Only **static** string classNames are indexed; dynamic ones (`clsx(...)`,
 //! props, interpolated template literals) never match a source literal and are
 //! reported read-only. A class string that matches several identical source
-//! literals resolves to `Multi` — editable as a group (write all) or one at a
-//! time — so the resolver never guesses a single wrong edit target.
+//! literals is first narrowed by a verified React source hint when one is
+//! available; otherwise it resolves to `Multi` — editable as a group (write all)
+//! or one at a time — so the resolver never guesses a single wrong edit target.
 
+use crate::commands::projects::detect_project_type;
 use crate::errors::CommandError;
-use crate::utils::validate_project_path;
+use crate::types::ProjectType;
+use crate::utils::{classify_fs_error, validate_project_path, validate_workspace_path};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// Source file extensions we index for class literals.
-const SOURCE_EXTS: &[&str] = &["tsx", "jsx", "astro", "liquid"];
+/// Source file extensions we index for class literals, by project shape. `.html`
+/// is editable *source* only for a plain static-HTML project. In a JS-framework
+/// project (Next, Astro, Svelte, …) the real source is `.tsx`/`.astro`/etc. and
+/// any `.html` is an export or fixture (e.g. a Webflow export — easily megabytes
+/// across many files); indexing it on every walk is pure cost and can stall the
+/// resolver, so it's excluded there.
+const SOURCE_EXTS_STATIC: &[&str] = &["tsx", "jsx", "astro", "liquid", "html"];
+const SOURCE_EXTS_FRAMEWORK: &[&str] = &["tsx", "jsx", "astro", "liquid"];
+
+/// The source extensions to index for `root`, including `.html` only for static
+/// HTML projects. Cheap — `detect_project_type` is cached.
+fn source_exts(root: &Path) -> &'static [&'static str] {
+    match detect_project_type(root) {
+        ProjectType::Statichtml => SOURCE_EXTS_STATIC,
+        _ => SOURCE_EXTS_FRAMEWORK,
+    }
+}
 
 /// Class-bearing attribute names to scan, by file extension. React/JSX
 /// (`.tsx`/`.jsx`) authors write `className`; Astro `.astro` templates use the
 /// HTML `class` attribute, while React/Preact islands embedded in `.astro` still
-/// use `className` — so Astro files scan for both. Shopify Liquid templates
-/// are plain HTML and only ever use `class`.
+/// use `className` — so Astro files scan for both. Shopify Liquid and plain
+/// `.html` templates only ever use `class`.
 fn attrs_for_ext(ext: &str) -> &'static [&'static str] {
     match ext {
         "astro" => &["className", "class"],
-        "liquid" => &["class"],
+        "liquid" | "html" => &["class"],
         _ => &["className"],
     }
 }
 
 /// Same as [`attrs_for_ext`] but from a path/filename (uses the trailing extension).
-fn attrs_for_path(file: &str) -> &'static [&'static str] {
+pub(crate) fn attrs_for_path(file: &str) -> &'static [&'static str] {
     let ext = file.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     attrs_for_ext(&ext)
 }
@@ -60,6 +78,19 @@ pub struct ElementSignature {
     /// Ancestor class strings, nearest-first, used to anchor to a component/file.
     #[serde(default)]
     pub ancestor_classes: Vec<String>,
+    /// Best-effort JSX source location reported by React's development fiber.
+    /// This is a narrowing hint only: every write re-verifies the tag in source.
+    #[serde(default)]
+    pub source_file: Option<String>,
+    #[serde(default)]
+    pub source_line: Option<usize>,
+    #[serde(default)]
+    pub source_column: Option<usize>,
+    /// Stable rendered element-index path from the preview DOM. Used as a
+    /// conservative fallback for plain static HTML, where there is no React
+    /// source hint to distinguish repeated class literals.
+    #[serde(default)]
+    pub dom_path: Option<String>,
     /// The element's raw `src` attribute (images) — the image-source resolver's
     /// search key when there's no class anchor.
     #[serde(default)]
@@ -102,6 +133,11 @@ pub enum Resolution {
         /// The shared class string (identical at every location; the drift baseline).
         class_name: String,
     },
+    /// The element has no class attribute at all — nothing to resolve or replace.
+    /// Distinct from `ReadOnly` (a dynamic/computed class the editor mustn't touch):
+    /// frontends offer the insert-a-class path (`insert_class_attr`) here instead
+    /// of a dead end with a misleading "dynamic class" message.
+    NoClass,
     /// No static source match — dynamic className, or a generated/runtime class.
     ReadOnly { reason: String },
 }
@@ -121,15 +157,15 @@ struct Occurrence {
 
 /// A located className literal within a single file, with byte range for surgical edits.
 #[derive(Debug, Clone)]
-struct Span {
-    value: String,
+pub(crate) struct Span {
+    pub(crate) value: String,
     /// Byte offset of the first character inside the quotes.
-    value_start: usize,
+    pub(crate) value_start: usize,
     /// Byte offset just past the last character inside the quotes.
-    value_end: usize,
-    line: usize,
-    column: usize,
-    tag: String,
+    pub(crate) value_end: usize,
+    pub(crate) line: usize,
+    pub(crate) column: usize,
+    pub(crate) tag: String,
 }
 
 /// Bytes that can extend an attribute/identifier name. Includes `-` so a needle
@@ -157,7 +193,7 @@ fn find_classname_spans(src: &str) -> Vec<Span> {
 /// Scanning `class` and `className` over the same source never double-counts: the
 /// `=`-after-the-name check rejects the `class` prefix of a `className=` attribute
 /// (the next char is `N`, not `=`), so each literal is found by exactly one needle.
-fn find_attr_spans(src: &str, attrs: &[&str]) -> Vec<Span> {
+pub(crate) fn find_attr_spans(src: &str, attrs: &[&str]) -> Vec<Span> {
     let bytes = src.as_bytes();
     let mut spans = Vec::new();
     let skip_ws = |mut k: usize| {
@@ -272,6 +308,15 @@ static INDEX_CACHE: std::sync::LazyLock<
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 const INDEX_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// True when `token` appears as a whitespace-separated token in any indexed
+/// class literal — the source half of the generated-class collision check
+/// (see `edit_structure::generate_class`; stylesheets are the other half).
+pub(crate) fn class_token_in_index(root: &Path, token: &str) -> bool {
+    index_occurrences_cached(root)
+        .iter()
+        .any(|o| o.class_name.split_whitespace().any(|t| t == token))
+}
+
 /// The className index for `root`, from cache when fresh, else freshly built + stored.
 fn index_occurrences_cached(root: &Path) -> std::sync::Arc<Vec<Occurrence>> {
     let key = root.to_path_buf();
@@ -290,7 +335,7 @@ fn index_occurrences_cached(root: &Path) -> std::sync::Arc<Vec<Occurrence>> {
 }
 
 /// Drop the cached indexes for `root` after a write so the next resolve sees source.
-fn invalidate_index_cache(root: &Path) {
+pub(crate) fn invalidate_index_cache(root: &Path) {
     if let Ok(mut cache) = INDEX_CACHE.lock() {
         cache.remove(root);
     }
@@ -303,6 +348,7 @@ fn invalidate_index_cache(root: &Path) {
 /// .next, .git, etc. via the `ignore` walker which also honors .gitignore).
 fn index_occurrences(root: &Path) -> Vec<Occurrence> {
     let mut out = Vec::new();
+    let exts = source_exts(root);
     let walker = ignore::WalkBuilder::new(root)
         .standard_filters(true)
         .build();
@@ -313,7 +359,7 @@ fn index_occurrences(root: &Path) -> Vec<Occurrence> {
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_default();
-        if !SOURCE_EXTS.contains(&ext.as_str()) {
+        if !exts.contains(&ext.as_str()) {
             continue;
         }
         let Ok(src) = std::fs::read_to_string(path) else {
@@ -337,11 +383,11 @@ fn index_occurrences(root: &Path) -> Vec<Occurrence> {
     out
 }
 
-/// Distinct (file, line) locations among a candidate set.
+/// Distinct source literals, including siblings on the same line.
 fn distinct_locs(cands: &[&Occurrence]) -> usize {
     let mut set = std::collections::HashSet::new();
     for c in cands {
-        set.insert((c.file.as_str(), c.line));
+        set.insert((c.file.as_str(), c.line, c.column));
     }
     set.len()
 }
@@ -358,6 +404,11 @@ fn resolved(o: &Occurrence, confidence: &str) -> Resolution {
 
 /// Core resolution logic, separated from the Tauri command for unit testing.
 fn resolve(occurrences: &[Occurrence], sig: &ElementSignature) -> Resolution {
+    // No class at all is its own state, not "dynamic": there's no literal to
+    // match OR to rewrite, but a class can be *inserted* (`insert_class_attr`).
+    if sig.class_name.trim().is_empty() {
+        return Resolution::NoClass;
+    }
     let exact: Vec<&Occurrence> = occurrences
         .iter()
         .filter(|o| o.class_name == sig.class_name)
@@ -414,7 +465,7 @@ fn resolve(occurrences: &[Occurrence], sig: &ElementSignature) -> Resolution {
     let mut seen = std::collections::HashSet::new();
     let mut locations: Vec<Location> = Vec::new();
     for o in &pool {
-        if seen.insert((o.file.clone(), o.line)) {
+        if seen.insert((o.file.clone(), o.line, o.column)) {
             locations.push(Location {
                 file: o.file.clone(),
                 line: o.line,
@@ -422,10 +473,475 @@ fn resolve(occurrences: &[Occurrence], sig: &ElementSignature) -> Resolution {
             });
         }
     }
-    locations.sort_by(|a, b| (a.file.as_str(), a.line).cmp(&(b.file.as_str(), b.line)));
+    locations.sort_by(|a, b| {
+        (a.file.as_str(), a.line, a.column).cmp(&(b.file.as_str(), b.line, b.column))
+    });
     Resolution::Multi {
         locations,
         class_name: sig.class_name.clone(),
+    }
+}
+
+/// Collapse every run of whitespace to a single space (for matching DOM text,
+/// which is whitespace-collapsed, against multi-line JSX source).
+fn normalize_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether a browser source hint identifies this indexed project-relative file.
+///
+/// React's development stack normally reports a localhost URL (`/src/Card.tsx`),
+/// while source-map entries can be project-relative, absolute paths, or `file:`
+/// URLs. Only local/project-owned forms are accepted here. In particular, an
+/// arbitrary remote URL that merely ends with `Card.tsx` must not be allowed to
+/// pin an unrelated source file in this project.
+fn source_hint_matches_file(root: &Path, hint: &str, file: &str) -> bool {
+    let clean = hint.split('?').next().unwrap_or(hint);
+    if let Ok(parsed) =
+        url::Url::parse(clean).or_else(|_| url::Url::parse(&clean.replace(' ', "%20")))
+    {
+        match parsed.scheme() {
+            "file" => {
+                let Ok(path) = parsed.to_file_path() else {
+                    return false;
+                };
+                let Ok(canon_root) = root.canonicalize() else {
+                    return false;
+                };
+                let Ok(canon_file) = path.canonicalize() else {
+                    return false;
+                };
+                let Ok(expected) = root.join(file).canonicalize() else {
+                    return false;
+                };
+                return canon_file == expected && canon_file.starts_with(&canon_root);
+            }
+            "http" | "https" => {
+                let Some(host) = parsed.host_str() else {
+                    return false;
+                };
+                if !matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]") {
+                    return false;
+                }
+                let path = parsed.path().trim_start_matches('/').replace("%20", " ");
+                return path == file || path.ends_with(&format!("/{file}"));
+            }
+            // Webpack's development stack can use this virtual scheme. It has
+            // no filesystem authority, so only the exact indexed relative path
+            // is accepted (never an arbitrary suffix).
+            "webpack-internal" => {
+                let path = parsed.path().trim_start_matches('/').replace("%20", " ");
+                return path == file || path.strip_prefix("./") == Some(file);
+            }
+            _ => return false,
+        }
+    }
+
+    let normalized = clean.replace("%20", " ").replace('\\', "/");
+    if Path::new(&normalized).is_absolute() {
+        let Ok(canon_root) = root.canonicalize() else {
+            return false;
+        };
+        let Ok(canon_file) = Path::new(&normalized).canonicalize() else {
+            return false;
+        };
+        let Ok(expected) = root.join(file).canonicalize() else {
+            return false;
+        };
+        return canon_file.starts_with(&canon_root) && canon_file == expected;
+    }
+    normalized == file
+}
+
+/// Pin one of several identical class literals to the authored JSX/HTML span
+/// reported by React's development source hint. The class and tag are checked
+/// against the actual source span; the line is matched against the opening tag
+/// first (the usual React JSX location), with the literal line as a safe
+/// fallback for multiline attributes. If the frame lands inside the element's
+/// markup, the unique innermost containing span is used. A source column is
+/// used only to break a tie or reject a span, never to manufacture a match.
+fn disambiguate_by_source_hint(
+    root: &Path,
+    occurrences: &[Occurrence],
+    sig: &ElementSignature,
+) -> Option<Resolution> {
+    let (hint, source_line) = authored_source_hint(root, sig)?;
+    let exact: Vec<&Occurrence> = occurrences
+        .iter()
+        .filter(|o| {
+            o.class_name == sig.class_name
+                && o.tag == sig.tag_name.to_ascii_lowercase()
+                && source_hint_matches_file(root, &hint, &o.file)
+        })
+        .collect();
+    if exact.is_empty() {
+        return None;
+    }
+
+    let mut opening_line = Vec::new();
+    let mut literal_line = Vec::new();
+    let mut containing_span = Vec::new();
+    let source_column = source_hint_column(sig);
+    for occurrence in exact {
+        let Ok(src) = std::fs::read_to_string(root.join(&occurrence.file)) else {
+            continue;
+        };
+        // Re-find the exact literal so a stale index entry cannot influence the
+        // source-hint decision, then derive the complete authored element span.
+        let Some(span) = find_attr_spans(&src, attrs_for_path(&occurrence.file))
+            .into_iter()
+            .find(|s| {
+                s.line == occurrence.line
+                    && s.column == occurrence.column
+                    && s.value == occurrence.class_name
+                    && s.tag == occurrence.tag
+            })
+        else {
+            continue;
+        };
+        let Some((start, end)) = element_span(&src, span.value_start) else {
+            continue;
+        };
+        let open_line = line_col(&src, start).0;
+        let open_column = line_col(&src, start).1;
+        if open_line == source_line {
+            opening_line.push((occurrence.file.clone(), span.line, span.column, open_column));
+        }
+        if occurrence.line == source_line {
+            literal_line.push((occurrence.file.clone(), span.line, span.column, open_column));
+        }
+        // Some React/source-map frames point at an expression inside the JSX
+        // element rather than at its opening tag. The class/tag/file checks
+        // above already constrain the candidate; keep the additional pin only
+        // when the reported source position is actually inside the candidate's
+        // full markup span. If spans nest, the innermost one wins below.
+        if source_position_in_span(&src, start, end, source_line, source_column) {
+            containing_span.push((occurrence, start, end));
+        }
+    }
+
+    // Prefer an exact source-column match at the opening tag. React columns are
+    // 1-based in the selection payload and may point at the JSX callsite.
+    let hinted_column = source_column;
+    for candidates in [&opening_line, &literal_line] {
+        if let Some(hinted_column) = hinted_column {
+            let exact_column: Vec<_> = candidates
+                .iter()
+                .filter(|(_, _, literal_column, open_column)| {
+                    *open_column == hinted_column || *literal_column == hinted_column
+                })
+                .collect();
+            if let [(file, line, column, _)] = exact_column.as_slice() {
+                return Some(Resolution::Resolved {
+                    file: (*file).clone(),
+                    line: *line,
+                    column: *column,
+                    class_name: sig.class_name.clone(),
+                    confidence: "source".into(),
+                });
+            }
+        }
+        if candidates.len() == 1 {
+            let (file, line, column, _) = &candidates[0];
+            return Some(Resolution::Resolved {
+                file: file.clone(),
+                line: *line,
+                column: *column,
+                class_name: sig.class_name.clone(),
+                confidence: "source".into(),
+            });
+        }
+    }
+
+    if !containing_span.is_empty() {
+        let shortest = containing_span
+            .iter()
+            .map(|(_, start, end)| end.saturating_sub(*start))
+            .min()?;
+        let innermost: Vec<_> = containing_span
+            .into_iter()
+            .filter(|(_, start, end)| end.saturating_sub(*start) == shortest)
+            .collect();
+        if let [(occurrence, _, _)] = innermost.as_slice() {
+            return Some(resolved(occurrence, "source"));
+        }
+    }
+    None
+}
+
+/// Source-map frames preserve a useful authored line, but their column still
+/// refers to generated output. Only trust a column when the frame itself
+/// points at authored source.
+fn source_hint_column(sig: &ElementSignature) -> Option<usize> {
+    let source_file = sig.source_file.as_deref()?;
+    let clean_source_file = source_file.split('?').next().unwrap_or(source_file);
+    if clean_source_file.contains("/.next/") || clean_source_file.contains("/_next/") {
+        return None;
+    }
+    sig.source_column
+}
+
+/// True when a source hint's line/column falls inside an element's complete
+/// markup span. Columns are a narrowing signal only: if the browser omits one,
+/// line containment is still useful, while a column outside the span rejects
+/// the candidate rather than silently choosing a sibling on the same line.
+fn source_position_in_span(
+    src: &str,
+    start: usize,
+    end: usize,
+    line: usize,
+    column: Option<usize>,
+) -> bool {
+    if start >= end || line == 0 {
+        return false;
+    }
+    let (start_line, start_column) = line_col(src, start);
+    let (end_line, end_column) = line_col(src, end.saturating_sub(1));
+    if line < start_line || line > end_line {
+        return false;
+    }
+    let Some(column) = column else {
+        return true;
+    };
+    if column == 0 {
+        return false;
+    }
+    if line == start_line && column < start_column {
+        return false;
+    }
+    if line == end_line && column > end_column {
+        return false;
+    }
+    true
+}
+
+/// Pin one repeated class literal by the rendered element path reported by the
+/// preview. Static HTML has no component source location, but its authored DOM
+/// and rendered DOM share the same element-index path. Restrict this fallback
+/// to `.html` sources: JSX/Astro templates can add or remove nodes at render
+/// time, so treating their source tree as the rendered tree would be a guess.
+fn disambiguate_by_dom_path(
+    root: &Path,
+    occurrences: &[Occurrence],
+    sig: &ElementSignature,
+) -> Option<Resolution> {
+    let path = sig.dom_path.as_deref()?.trim();
+    let mut matches = Vec::new();
+
+    for occurrence in occurrences.iter().filter(|occurrence| {
+        occurrence.file.ends_with(".html")
+            && occurrence.class_name == sig.class_name
+            && occurrence.tag == sig.tag_name.to_ascii_lowercase()
+    }) {
+        let Ok(src) = std::fs::read_to_string(root.join(&occurrence.file)) else {
+            continue;
+        };
+        let Some(span) = find_attr_spans(&src, attrs_for_path(&occurrence.file))
+            .into_iter()
+            .find(|span| {
+                span.line == occurrence.line
+                    && span.column == occurrence.column
+                    && span.value == occurrence.class_name
+                    && span.tag == occurrence.tag
+            })
+        else {
+            continue;
+        };
+        let Some((start, _)) = element_span(&src, span.value_start) else {
+            continue;
+        };
+        if source_dom_path(&src, start).as_deref() == Some(path) {
+            matches.push(occurrence);
+        }
+    }
+
+    match matches.as_slice() {
+        [only] => Some(resolved(only, "dom_path")),
+        _ => None,
+    }
+}
+
+/// A source element's rendered-style index path. The path deliberately mirrors
+/// `ssDomPath` in `proxy/select_script.html`: each segment is the lowercased tag
+/// and its zero-based index among all element siblings. The document `<html>`
+/// node is omitted because the browser helper stops at `documentElement` too.
+fn source_dom_path(src: &str, target_start: usize) -> Option<String> {
+    #[derive(Debug)]
+    struct OpenNode {
+        name: String,
+        path: String,
+        next_child: usize,
+    }
+
+    let bytes = src.as_bytes();
+    let mut nodes = Vec::new();
+    let mut stack: Vec<OpenNode> = Vec::new();
+    let mut root_index = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if src[i..].starts_with("<!--") {
+            i = src[i..].find("-->").map(|end| i + end + 3)?;
+            continue;
+        }
+        let Some(tag) = tag_at(src, i) else {
+            i += 1;
+            continue;
+        };
+
+        if tag.closing {
+            if let Some(open_index) = stack.iter().rposition(|open| open.name == tag.name) {
+                stack.truncate(open_index);
+            }
+            i = tag.end;
+            continue;
+        }
+
+        let index = if let Some(parent) = stack.last_mut() {
+            let index = parent.next_child;
+            parent.next_child += 1;
+            index
+        } else {
+            let index = root_index;
+            root_index += 1;
+            index
+        };
+        let path = if stack.is_empty() && tag.name == "html" {
+            String::new()
+        } else {
+            let prefix = stack
+                .last()
+                .map(|open| open.path.as_str())
+                .filter(|path| !path.is_empty())
+                .map(|path| format!("{path}>"))
+                .unwrap_or_default();
+            format!("{prefix}{}:{index}", tag.name)
+        };
+        nodes.push((i, path.clone()));
+
+        let raw_text = tag.name == "script" || tag.name == "style";
+        if !tag.self_closing && !VOID_ELEMENTS.contains(&tag.name.as_str()) && !raw_text {
+            stack.push(OpenNode {
+                name: tag.name,
+                path,
+                next_child: 0,
+            });
+        } else if raw_text && !tag.self_closing {
+            let close = format!("</{}", tag.name);
+            let lower = src[tag.end..].to_ascii_lowercase();
+            if let Some(relative) = lower.find(&close) {
+                let close_start = tag.end + relative;
+                i = tag_at(src, close_start)
+                    .map(|closing| closing.end)
+                    .unwrap_or(bytes.len());
+                continue;
+            }
+        }
+        i = tag.end;
+    }
+
+    nodes
+        .into_iter()
+        .find(|(start, _)| *start == target_start)
+        .map(|(_, path)| path)
+}
+
+/// A unique ancestor must contain the candidate, not merely share its file.
+/// This distinguishes empty containers in separate sections without assuming
+/// rendered sibling order matches JSX (loops/components can change that order).
+fn disambiguate_by_ancestor_span(
+    root: &Path,
+    occurrences: &[Occurrence],
+    sig: &ElementSignature,
+) -> Option<Resolution> {
+    for ancestor in &sig.ancestor_classes {
+        let anchors: Vec<_> = occurrences
+            .iter()
+            .filter(|o| &o.class_name == ancestor)
+            .collect();
+        let [anchor] = anchors.as_slice() else {
+            continue;
+        };
+        let Ok(parent) = locate_instance_at(
+            root,
+            &anchor.file,
+            anchor.line,
+            ancestor,
+            Some(anchor.column),
+        ) else {
+            continue;
+        };
+        let candidates: Vec<_> = occurrences
+            .iter()
+            .filter(|o| {
+                o.file == anchor.file && o.class_name == sig.class_name && o.tag == sig.tag_name
+            })
+            .filter(|o| {
+                locate_instance_at(root, &o.file, o.line, &o.class_name, Some(o.column))
+                    .is_ok_and(|child| parent.start < child.start && child.end <= parent.end)
+            })
+            .collect();
+        if let [only] = candidates.as_slice() {
+            return Some(resolved(only, "ancestor_span"));
+        }
+        // A farther ancestor cannot distinguish siblings within this parent.
+        if !candidates.is_empty() {
+            return None;
+        }
+    }
+    None
+}
+
+/// When several byte-identical className literals match (a shared utility string
+/// on distinct elements), pin the one the user actually clicked using its text
+/// content. The clicked element's text is unique to its source location even when
+/// the className isn't, so reading each candidate's source and keeping the one
+/// whose body contains that text resolves "edit just this element" precisely.
+/// Returns a single `Resolved("text")` only on an unambiguous match — otherwise
+/// `None`, leaving the `Multi` result (edit-all / pick-one) intact.
+fn disambiguate_by_text(
+    root: &Path,
+    locations: &[Location],
+    class_name: &str,
+    text: &str,
+) -> Option<Resolution> {
+    let needle = normalize_ws(text).to_lowercase();
+    // Too short to be distinctive (e.g. "More", "→") — don't risk a false pin.
+    if needle.chars().count() < 8 {
+        return None;
+    }
+    // Bound the DOM probe; normalize source markup before comparing it so
+    // a container can match text spanning multiple children and CSS casing.
+    let probe: String = needle.chars().take(60).collect();
+    let mut matched: Vec<&Location> = Vec::new();
+    for loc in locations {
+        let Ok(instance) =
+            locate_instance_at(root, &loc.file, loc.line, class_name, Some(loc.column))
+        else {
+            continue;
+        };
+        // Never borrow text from a following sibling or an attribute. The old
+        // 30-line window made nearby elements match each other's content.
+        let Some(open_end) = open_tag_end(&instance.src, instance.start + 1) else {
+            continue;
+        };
+        if normalize_text(&instance.src[open_end + 1..instance.end]).contains(&probe) {
+            matched.push(loc);
+        }
+    }
+    match matched.as_slice() {
+        [loc] => Some(Resolution::Resolved {
+            file: loc.file.clone(),
+            line: loc.line,
+            column: loc.column,
+            class_name: class_name.to_string(),
+            confidence: "text".into(),
+        }),
+        _ => None,
     }
 }
 
@@ -438,7 +954,37 @@ pub fn resolve_classname_source(
 ) -> Result<Resolution, CommandError> {
     let root = validate_project_path(&project_path)?;
     let occurrences = index_occurrences_cached(&root);
-    Ok(resolve(occurrences.as_slice(), &signature))
+    // A React development fiber gives us the authored JSX callsite for the
+    // clicked runtime node. Verify that hint against the exact static class and
+    // tag span before falling back to class/tag/ancestor heuristics; this is the
+    // key distinction between two otherwise identical siblings.
+    if let Some(pinned) = disambiguate_by_source_hint(&root, occurrences.as_slice(), &signature) {
+        return Ok(pinned);
+    }
+    // Plain HTML has no React fiber/source-map hint. Its rendered DOM path is
+    // still an exact identity when it maps to one authored source element.
+    if let Some(pinned) = disambiguate_by_dom_path(&root, occurrences.as_slice(), &signature) {
+        return Ok(pinned);
+    }
+    if let Some(pinned) = disambiguate_by_ancestor_span(&root, occurrences.as_slice(), &signature) {
+        return Ok(pinned);
+    }
+    let resolution = resolve(occurrences.as_slice(), &signature);
+    // Last rung: a shared className resolved to Multi can often still be pinned to
+    // the clicked element by its (unique) text content — so "edit this element"
+    // and "create a class from it" touch only that element, not its lookalikes.
+    if let Resolution::Multi {
+        locations,
+        class_name,
+    } = &resolution
+    {
+        if let Some(text) = signature.text.as_deref() {
+            if let Some(pinned) = disambiguate_by_text(&root, locations, class_name, text) {
+                return Ok(pinned);
+            }
+        }
+    }
+    Ok(resolution)
 }
 
 /// Surgically replace one className literal's value, after verifying the current
@@ -466,7 +1012,8 @@ pub fn apply_classname_edit(
         });
     }
 
-    let src = std::fs::read_to_string(&abs).map_err(CommandError::from)?;
+    let src = std::fs::read_to_string(&abs)
+        .map_err(|e| classify_fs_error("open this file to edit it", &abs, &e))?;
     let span = find_attr_spans(&src, attrs_for_path(&file))
         .into_iter()
         .find(|s| s.line == line && s.value == old_class)
@@ -480,7 +1027,8 @@ pub fn apply_classname_edit(
     updated.push_str(&new_class);
     updated.push_str(&src[span.value_end..]);
 
-    std::fs::write(&abs, updated).map_err(CommandError::from)?;
+    std::fs::write(&abs, updated)
+        .map_err(|e| classify_fs_error("save your change to this file", &abs, &e))?;
     invalidate_index_cache(&root);
     Ok(())
 }
@@ -542,6 +1090,575 @@ pub fn apply_classname_edit_multi(
         .count();
     invalidate_index_cache(&root);
     Ok(applied)
+}
+
+// ───────────────────── Class attribute insertion ("Add class") ───────────────
+//
+// The resolver above anchors on an element's EXISTING static class literal, and
+// the write-back can only replace a literal's bytes. An element with no class
+// attribute therefore has nothing to anchor on and nothing to rewrite — which
+// used to make unstyled elements structurally unstylable from the editor. This
+// path locates the element's open tag by the signature's *other* signals — a
+// unique-in-source ancestor class pins the file, the element's text content pins
+// the tag — and INSERTS a fresh `className="…"` (JSX) / `class="…"` attribute
+// right after the tag name. Zero or multiple confident candidates fail with a
+// specific, actionable error; the editor never guesses an insert target.
+
+/// A candidate open tag for class insertion: matches the clicked element's tag
+/// name and is classless in the DOM (no class attribute, or a static empty one).
+#[derive(Debug, Clone)]
+struct InsertCandidate {
+    /// Project-relative POSIX path.
+    file: String,
+    /// Byte offset just past the tag name — where ` class="…"` is spliced in.
+    insert_at: usize,
+    /// Existing empty static class literal to fill instead of inserting a
+    /// duplicate attribute (`className=""` is classless in the DOM too).
+    empty_value: Option<(usize, usize)>,
+    /// 1-based line of the tag's `<`.
+    line: usize,
+}
+
+/// Every open tag in `src` named `tag_name` (lowercased, like [`nearest_tag`])
+/// that has no class handling, plus static empty class literals that can be
+/// refilled. A dynamic `className={…}` is excluded: inserting a second class
+/// attribute next to it would produce a duplicate-attribute bug, not a fix.
+/// Comments are skipped wholesale so markup inside them can't become a target.
+fn find_classless_tag_sites(
+    src: &str,
+    tag_name: &str,
+) -> Vec<(usize, Option<(usize, usize)>, usize)> {
+    let bytes = src.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if src[i..].starts_with("<!--") {
+            match src[i..].find("-->") {
+                Some(rel) => i += rel + 3,
+                None => break,
+            }
+            continue;
+        }
+        let Some(t) = tag_at(src, i) else {
+            i += 1;
+            continue;
+        };
+        if t.closing || t.name != tag_name {
+            i += 1;
+            continue;
+        }
+        // The byte right after the name must end an identifier — this rejects a
+        // member-expression component (`<Foo.Bar`) whose parsed name is only the
+        // `foo` prefix. (`tag_at` names are ASCII, so byte length == char length.)
+        let name_end = i + 1 + t.name.len();
+        if !matches!(
+            bytes.get(name_end),
+            Some(b' ' | b'\t' | b'\n' | b'\r' | b'/' | b'>')
+        ) {
+            i += 1;
+            continue;
+        }
+        // The tag's real `>` — quote- AND `{…}`-aware, unlike `tag_at`'s, so an
+        // arrow function in a handler (`onClick={() => a > b}`) can't truncate
+        // the attribute scan below.
+        let Some(gt) = open_tag_end(src, name_end) else {
+            i += 1;
+            continue;
+        };
+        let tag_slice = &src[i..gt + 1];
+        if has_attr_name(tag_slice, "class") || has_attr_name(tag_slice, "className") {
+            // Removing an element's final class leaves a static empty literal.
+            // Treat it as classless and refill that value; dynamic/non-empty
+            // attributes remain excluded so we never author a duplicate.
+            let empty = find_attr_spans(tag_slice, &["class", "className"])
+                .into_iter()
+                .find(|span| span.value.trim().is_empty())
+                .map(|span| (i + span.value_start, i + span.value_end));
+            if let Some(value) = empty {
+                out.push((name_end, Some(value), line_col(src, i).0));
+            }
+            i = gt + 1;
+            continue;
+        }
+        out.push((name_end, None, line_col(src, i).0));
+        i = gt + 1;
+    }
+    out
+}
+
+/// Every indexed source file under `root` as (project-relative POSIX path,
+/// contents) — the same walk/filters the className index uses.
+pub(crate) fn source_files(root: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let exts = source_exts(root);
+    let walker = ignore::WalkBuilder::new(root)
+        .standard_filters(true)
+        .build();
+    for entry in walker.flatten() {
+        let path = entry.path();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !exts.contains(&ext.as_str()) {
+            continue;
+        }
+        let Ok(src) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        out.push((rel, src));
+    }
+    out
+}
+
+/// Decode one Base64-VLQ segment from a source-map mappings string.
+fn decode_vlq(segment: &str) -> Option<Vec<i64>> {
+    let digit = |b: u8| -> Option<i64> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as i64),
+            b'a'..=b'z' => Some((b - b'a' + 26) as i64),
+            b'0'..=b'9' => Some((b - b'0' + 52) as i64),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let bytes = segment.as_bytes();
+    let mut values = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let (mut value, mut shift) = (0i64, 0u32);
+        loop {
+            let d = digit(*bytes.get(i)?)?;
+            i += 1;
+            value |= (d & 31) << shift;
+            if d & 32 == 0 {
+                break;
+            }
+            shift += 5;
+            if shift > 60 {
+                return None;
+            }
+        }
+        let negative = value & 1 == 1;
+        value >>= 1;
+        values.push(if negative { -value } else { value });
+    }
+    Some(values)
+}
+
+/// Map a zero-based generated line/column through a regular or indexed v3 map.
+fn source_map_position(
+    map: &serde_json::Value,
+    generated_line: usize,
+    generated_column: usize,
+) -> Option<(String, usize)> {
+    if let Some(sections) = map.get("sections").and_then(|v| v.as_array()) {
+        let mut chosen = None;
+        for section in sections {
+            let offset = section.get("offset")?;
+            let line = offset.get("line")?.as_u64()? as usize;
+            let column = offset.get("column")?.as_u64()? as usize;
+            if (line, column) <= (generated_line, generated_column) {
+                chosen = Some((section, line, column));
+            } else {
+                break;
+            }
+        }
+        let (section, line, column) = chosen?;
+        let relative_line = generated_line.checked_sub(line)?;
+        let relative_column = if relative_line == 0 {
+            generated_column.checked_sub(column)?
+        } else {
+            generated_column
+        };
+        return source_map_position(section.get("map")?, relative_line, relative_column);
+    }
+
+    let mappings = map.get("mappings")?.as_str()?;
+    let sources = map.get("sources")?.as_array()?;
+    let mut source_index = 0i64;
+    let mut original_line = 0i64;
+    let mut _original_column = 0i64;
+    for (line_index, line) in mappings.split(';').enumerate() {
+        let mut generated = 0i64;
+        let mut best: Option<(i64, i64)> = None;
+        for segment in line.split(',').filter(|s| !s.is_empty()) {
+            let values = decode_vlq(segment)?;
+            generated += *values.first()?;
+            if values.len() >= 4 {
+                source_index += values[1];
+                original_line += values[2];
+                _original_column += values[3];
+                if line_index == generated_line && generated <= generated_column as i64 {
+                    best = Some((source_index, original_line));
+                }
+            }
+            if line_index == generated_line && generated > generated_column as i64 {
+                break;
+            }
+        }
+        if line_index == generated_line {
+            let (source, line) = best?;
+            let source = sources.get(usize::try_from(source).ok()?)?.as_str()?;
+            return Some((source.to_string(), usize::try_from(line).ok()? + 1));
+        }
+    }
+    None
+}
+
+fn file_url_path(value: &str) -> Option<PathBuf> {
+    url::Url::parse(value).ok()?.to_file_path().ok()
+}
+
+fn next_generated_path(root: &Path, hint: &str) -> Option<PathBuf> {
+    if hint.contains("/.next/") {
+        return file_url_path(hint);
+    }
+    let parsed = url::Url::parse(hint).ok()?;
+    let relative = parsed.path().strip_prefix("/_next/")?;
+    // Next's public `/_next/static/...` URL maps to `.next/dev/static/...`
+    // during `next dev`, but to `.next/static/...` in a production build.
+    let next = root.join(".next");
+    [next.join("dev").join(relative), next.join(relative)]
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+/// Resolve a browser source hint to a project-relative authored file and line.
+/// Next/Turbopack server components expose a generated `.next` chunk; map that
+/// verified project-owned file through its adjacent source map first.
+fn authored_source_hint(root: &Path, sig: &ElementSignature) -> Option<(String, usize)> {
+    let hint = sig.source_file.as_deref()?;
+    let line = sig.source_line?;
+    if hint.contains(".js") && (hint.contains("/.next/") || hint.contains("/_next/")) {
+        let generated = next_generated_path(root, hint)?;
+        let canonical_root = root.canonicalize().ok()?;
+        let canonical_next = root.join(".next").canonicalize().ok()?;
+        let canonical_generated = generated.canonicalize().ok()?;
+        if !canonical_generated.starts_with(&canonical_next) {
+            return None;
+        }
+        let mut map_name = canonical_generated.as_os_str().to_os_string();
+        map_name.push(".map");
+        let map_path = PathBuf::from(map_name);
+        if std::fs::metadata(&map_path).ok()?.len() > 16 * 1024 * 1024 {
+            return None;
+        }
+        let map: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(map_path).ok()?).ok()?;
+        let (source, original_line) = source_map_position(
+            &map,
+            line.saturating_sub(1),
+            sig.source_column.unwrap_or(1).saturating_sub(1),
+        )?;
+        let source_path = file_url_path(&source)
+            .or_else(|| {
+                source
+                    .split_once("[project]/")
+                    .map(|(_, rel)| canonical_root.join(rel))
+            })
+            .or_else(|| {
+                Path::new(&source)
+                    .is_absolute()
+                    .then(|| PathBuf::from(&source))
+            })?;
+        let canonical_source = source_path.canonicalize().ok()?;
+        let rel = canonical_source
+            .strip_prefix(&canonical_root)
+            .ok()?
+            .to_string_lossy()
+            .replace('\\', "/");
+        return Some((rel, original_line));
+    }
+
+    let normalized = hint
+        .split('?')
+        .next()
+        .unwrap_or(hint)
+        .replace("%20", " ")
+        .replace('\\', "/");
+    Some((normalized, line))
+}
+
+/// The element's text as a bounded match probe (whitespace-normalized, first 60
+/// chars), or None when it's too short to be distinctive — the same thresholds
+/// [`disambiguate_by_text`] uses.
+fn text_probe(text: Option<&str>) -> Option<String> {
+    let needle = normalize_ws(text?);
+    if needle.chars().count() < 8 {
+        return None;
+    }
+    Some(needle.chars().take(60).collect())
+}
+
+/// True when `probe` appears in the (whitespace-normalized) window from the
+/// candidate tag's line through a bounded look-ahead — i.e. the clicked element's
+/// text sits in/near this tag's body.
+fn probe_matches_at(src: &str, line: usize, probe: &str) -> bool {
+    let lines: Vec<&str> = src.lines().collect();
+    let start = line.saturating_sub(1);
+    if start >= lines.len() {
+        return false;
+    }
+    let end = (start + 30).min(lines.len());
+    normalize_ws(&lines[start..end].join(" ")).contains(probe)
+}
+
+/// Locate the single open tag a class attribute should be inserted on, or fail
+/// with a specific error saying exactly what was searched and why it's ambiguous.
+///
+/// Ladder (mirrors `resolve`'s philosophy — a unique match wins, ambiguity never
+/// guesses): candidates are classless same-name tags; a unique-in-source ancestor
+/// class narrows them to its file; the element's text content pins one tag.
+fn locate_insert_site(
+    root: &Path,
+    occurrences: &[Occurrence],
+    sig: &ElementSignature,
+) -> Result<(InsertCandidate, String), CommandError> {
+    let tag = sig.tag_name.trim().to_ascii_lowercase();
+    if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err(CommandError::Validation {
+            field: "signature".into(),
+            reason: format!("`{}` isn't a valid element tag name.", sig.tag_name),
+        });
+    }
+
+    let files = source_files(root);
+    let mut all: Vec<InsertCandidate> = Vec::new();
+    for (rel, src) in &files {
+        for (insert_at, empty_value, line) in find_classless_tag_sites(src, &tag) {
+            all.push(InsertCandidate {
+                file: rel.clone(),
+                insert_at,
+                empty_value,
+                line,
+            });
+        }
+    }
+
+    let src_of = |file: &str| -> &str {
+        files
+            .iter()
+            .find(|(rel, _)| rel == file)
+            .map(|(_, s)| s.as_str())
+            .unwrap_or("")
+    };
+    let done = |c: &InsertCandidate| Ok((c.clone(), src_of(&c.file).to_string()));
+
+    // Strongest hint: React's dev fiber gives us the JSX file+line for the exact
+    // live node selected in the Elements tree. Match it only against indexed source
+    // files and require one same-tag candidate on that exact line before trusting it.
+    if let Some((normalized, line)) = authored_source_hint(root, sig) {
+        let hinted: Vec<&InsertCandidate> = all
+            .iter()
+            .filter(|c| {
+                c.line == line
+                    && (normalized == c.file || normalized.ends_with(&format!("/{}", c.file)))
+            })
+            .collect();
+        if let [only] = hinted.as_slice() {
+            return done(only);
+        }
+    }
+
+    // Ancestor anchor: the nearest ancestor whose class literal is unique in
+    // source pins the component file the element was authored in.
+    let anchor_file = sig.ancestor_classes.iter().find_map(|anc| {
+        let occ: Vec<&Occurrence> = occurrences
+            .iter()
+            .filter(|o| &o.class_name == anc)
+            .collect();
+        (occ.len() == 1).then(|| occ[0].file.clone())
+    });
+    let anchored: Vec<&InsertCandidate> = match &anchor_file {
+        Some(f) => all.iter().filter(|c| &c.file == f).collect(),
+        None => Vec::new(),
+    };
+    let pool: Vec<&InsertCandidate> = if anchored.is_empty() {
+        all.iter().collect()
+    } else {
+        anchored
+    };
+
+    if let [only] = pool.as_slice() {
+        return done(only);
+    }
+
+    // Text anchor: the clicked element's text content near a candidate tag is the
+    // strong per-element signal (same approach as `disambiguate_by_text`).
+    let probe = text_probe(sig.text.as_deref());
+    if let Some(probe) = &probe {
+        let by_text: Vec<&InsertCandidate> = pool
+            .iter()
+            .copied()
+            .filter(|c| probe_matches_at(src_of(&c.file), c.line, probe))
+            .collect();
+        if let [only] = by_text.as_slice() {
+            return done(only);
+        }
+        // The ancestor may have pinned the wrong file (the element can live in a
+        // child component) — retry the text anchor across every candidate.
+        if pool.len() != all.len() {
+            let by_text_all: Vec<&InsertCandidate> = all
+                .iter()
+                .filter(|c| probe_matches_at(src_of(&c.file), c.line, probe))
+                .collect();
+            if let [only] = by_text_all.as_slice() {
+                return done(only);
+            }
+        }
+    }
+
+    // Zero or multiple confident candidates — report exactly what was searched.
+    let text_note = match (&probe, &sig.text) {
+        (Some(p), _) => format!(" and its text (\"{p}\") didn't pin exactly one"),
+        (None, Some(t)) if !t.trim().is_empty() => {
+            " and its text is too short to tell them apart".to_string()
+        }
+        _ => " and it has no text to tell them apart".to_string(),
+    };
+    if all.is_empty() {
+        return Err(CommandError::Validation {
+            field: "element".into(),
+            reason: format!(
+                "Couldn't find a <{tag}> without a class in source to add a class to — searched {} source file(s). \
+                 It may be rendered by a component under a different tag name, or its markup may be generated. \
+                 Add a class to it in code once, then the editor can manage it.",
+                files.len()
+            ),
+        });
+    }
+    let mut seen_files: Vec<&str> = Vec::new();
+    for c in &pool {
+        if !seen_files.contains(&c.file.as_str()) {
+            seen_files.push(&c.file);
+        }
+    }
+    let shown = seen_files
+        .iter()
+        .take(4)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = seen_files.len().saturating_sub(4);
+    let file_list = if more > 0 {
+        format!("{shown}, +{more} more")
+    } else {
+        shown
+    };
+    Err(CommandError::Validation {
+        field: "element".into(),
+        reason: format!(
+            "Couldn't tell which <{tag}> in source to add the class to — {} classless <{tag}> tag(s) matched in {file_list}{text_note}. \
+             Add a class to it in code once, then the editor can manage it.",
+            pool.len()
+        ),
+    })
+}
+
+/// Class values are spliced into a fresh quoted attribute, so anything that could
+/// terminate the quote or read as markup/JSX is rejected outright.
+fn invalid_class_value(s: &str) -> bool {
+    s.trim().is_empty()
+        || s.chars()
+            .any(|c| matches!(c, '"' | '\'' | '`' | '<' | '>' | '{' | '}' | '\\') || c.is_control())
+}
+
+/// Splice ` className="…"`/` class="…"` into `src` at the candidate's insert
+/// offset, write the file, and return the new literal's location. The attribute
+/// name follows the file type (JSX authors `className`; Astro/HTML/Liquid/Vue/
+/// Svelte use `class`) and the quote style follows the file's dominant one.
+fn write_class_attr_insert(
+    root: &Path,
+    cand: &InsertCandidate,
+    src: &str,
+    new_class: &str,
+) -> Result<Location, CommandError> {
+    if let Some((start, end)) = cand.empty_value {
+        let mut updated = String::with_capacity(src.len() + new_class.len());
+        updated.push_str(&src[..start]);
+        updated.push_str(new_class);
+        updated.push_str(&src[end..]);
+        std::fs::write(root.join(&cand.file), &updated).map_err(CommandError::from)?;
+        invalidate_index_cache(root);
+        let (line, column) = line_col(&updated, start);
+        return Ok(Location {
+            file: cand.file.clone(),
+            line,
+            column,
+        });
+    }
+    let ext = cand
+        .file
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let attr = if ext == "tsx" || ext == "jsx" {
+        "className"
+    } else {
+        "class"
+    };
+    // Match the file's quoting style: single quotes only when they clearly dominate.
+    let quote = if src.matches("='").count() > src.matches("=\"").count() {
+        '\''
+    } else {
+        '"'
+    };
+    let inserted = format!(" {attr}={quote}{new_class}{quote}");
+    let mut updated = String::with_capacity(src.len() + inserted.len());
+    updated.push_str(&src[..cand.insert_at]);
+    updated.push_str(&inserted);
+    updated.push_str(&src[cand.insert_at..]);
+
+    let abs = root.join(&cand.file);
+    std::fs::write(&abs, &updated)
+        .map_err(|e| classify_fs_error("save your change to this file", &abs, &e))?;
+    invalidate_index_cache(root);
+
+    // 1-based line/column of the inserted literal's value in the updated file.
+    let value_start = cand.insert_at + 1 + attr.len() + 2; // space + attr + `="`
+    let (line, column) = line_col(&updated, value_start);
+    Ok(Location {
+        file: cand.file.clone(),
+        line,
+        column,
+    })
+}
+
+/// Insert a `class`/`className` attribute on an element that has NO class in
+/// source — the "Add class" path for unstyled elements, which the replace-only
+/// write-back can't serve. Locates the open tag via ancestor-file + text
+/// anchoring and fails with a specific error rather than guess when zero or
+/// multiple tags match. Returns the inserted literal's location.
+#[tauri::command]
+#[tracing::instrument(skip(signature), fields(project = %project_path, tag = %signature.tag_name))]
+pub fn insert_class_attr(
+    project_path: String,
+    signature: ElementSignature,
+    new_class: String,
+) -> Result<Location, CommandError> {
+    if invalid_class_value(&new_class) {
+        return Err(CommandError::Validation {
+            field: "new_class".into(),
+            reason: "Class names can't be empty or contain quotes, braces, backslashes, or angle brackets.".into(),
+        });
+    }
+    let root = validate_project_path(&project_path)?;
+    let occurrences = index_occurrences_cached(&root);
+    let (cand, src) = locate_insert_site(&root, occurrences.as_slice(), &signature)?;
+    write_class_attr_insert(&root, &cand, &src, &new_class)
 }
 
 // ───────────────────────────── Text content ─────────────────────────────────
@@ -1019,6 +2136,7 @@ fn index_text_cached(root: &Path) -> std::sync::Arc<Vec<TextOccurrence>> {
 /// Index every static text run under `root` (same file walk/filters as the className index).
 fn index_text_occurrences(root: &Path) -> Vec<TextOccurrence> {
     let mut out = Vec::new();
+    let exts = source_exts(root);
     let walker = ignore::WalkBuilder::new(root)
         .standard_filters(true)
         .build();
@@ -1029,7 +2147,7 @@ fn index_text_occurrences(root: &Path) -> Vec<TextOccurrence> {
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_default();
-        if !SOURCE_EXTS.contains(&ext.as_str()) {
+        if !exts.contains(&ext.as_str()) {
             continue;
         }
         let Ok(src) = std::fs::read_to_string(path) else {
@@ -1062,7 +2180,7 @@ fn index_text_occurrences(root: &Path) -> Vec<TextOccurrence> {
 fn distinct_text_locs(cands: &[&TextOccurrence]) -> usize {
     let mut set = std::collections::HashSet::new();
     for c in cands {
-        set.insert((c.file.as_str(), c.line));
+        set.insert((c.file.as_str(), c.line, c.column));
     }
     set.len()
 }
@@ -1254,7 +2372,8 @@ pub fn apply_text_edit(
         });
     }
 
-    let src = std::fs::read_to_string(&abs).map_err(CommandError::from)?;
+    let src = std::fs::read_to_string(&abs)
+        .map_err(|e| classify_fs_error("open this file to edit it", &abs, &e))?;
     let span = find_text_spans(&src)
         .into_iter()
         .find(|s| s.line == line && s.column == column && s.value == old_text)
@@ -1268,7 +2387,8 @@ pub fn apply_text_edit(
     updated.push_str(&new_text);
     updated.push_str(&src[span.value_end..]);
 
-    std::fs::write(&abs, updated).map_err(CommandError::from)?;
+    std::fs::write(&abs, updated)
+        .map_err(|e| classify_fs_error("save your change to this file", &abs, &e))?;
     invalidate_index_cache(&root);
     Ok(())
 }
@@ -1322,7 +2442,7 @@ enum SrcInTag {
 /// `{…}`-aware so a `>` inside an attribute string or an arrow function
 /// (`onLoad={() => a > b}`) can't end the tag early. Unlike [`text_run_in_tag`]'s
 /// scan, self-closing tags are fine — that's the common `<img />`.
-fn open_tag_end(src: &str, from: usize) -> Option<usize> {
+pub(crate) fn open_tag_end(src: &str, from: usize) -> Option<usize> {
     let bytes = src.as_bytes();
     let mut i = from;
     let mut in_str: u8 = 0;
@@ -1412,6 +2532,7 @@ struct SrcOccurrence {
 /// enough that a cache isn't worth the invalidation surface.
 fn index_src_occurrences(root: &Path) -> Vec<SrcOccurrence> {
     let mut out = Vec::new();
+    let exts = source_exts(root);
     let walker = ignore::WalkBuilder::new(root)
         .standard_filters(true)
         .build();
@@ -1422,7 +2543,7 @@ fn index_src_occurrences(root: &Path) -> Vec<SrcOccurrence> {
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_default();
-        if !SOURCE_EXTS.contains(&ext.as_str()) {
+        if !exts.contains(&ext.as_str()) {
             continue;
         }
         let Ok(src) = std::fs::read_to_string(path) else {
@@ -1662,7 +2783,8 @@ pub fn apply_src_edit(
         });
     }
 
-    let src = std::fs::read_to_string(&abs).map_err(CommandError::from)?;
+    let src = std::fs::read_to_string(&abs)
+        .map_err(|e| classify_fs_error("open this file to edit it", &abs, &e))?;
     let span = find_attr_spans(&src, &["src"])
         .into_iter()
         .find(|s| s.line == line && s.column == column && s.value == old_src)
@@ -1676,7 +2798,8 @@ pub fn apply_src_edit(
     updated.push_str(&new_src);
     updated.push_str(&src[span.value_end..]);
 
-    std::fs::write(&abs, updated).map_err(CommandError::from)?;
+    std::fs::write(&abs, updated)
+        .map_err(|e| classify_fs_error("save your change to this file", &abs, &e))?;
     invalidate_index_cache(&root);
     Ok(())
 }
@@ -1816,7 +2939,10 @@ fn apply_v3_screens(config: &str, map: &mut std::collections::BTreeMap<String, u
 #[tauri::command]
 #[tracing::instrument(fields(project = %project_path))]
 pub fn is_tailwind_active(project_path: String) -> Result<bool, CommandError> {
-    let root = validate_project_path(&project_path)?;
+    // Resolve the workspace first: in a monorepo the Tailwind/PostCSS config lives
+    // in the chosen app subfolder, not the repo root, so detecting against the root
+    // would hide the visual editor for those projects (#83).
+    let root = validate_workspace_path(&project_path)?;
     Ok(tailwind_active_at(&root))
 }
 
@@ -1864,10 +2990,41 @@ fn tailwind_active_at(root: &Path) -> bool {
     false
 }
 
+/// Whether the project depends on React. The visual editor resolves a clicked
+/// element back to a `className` literal in `.tsx`/`.jsx` source, so a Vite
+/// project only earns the editor when it's React-flavored: Vue (`.vue`) and
+/// Svelte (`.svelte`) keep their class strings in files the resolver never
+/// indexes, so enabling them would surface an edit button that can't write back.
+/// Meta-frameworks (Next.js) are gated by project type instead and don't need
+/// this. React Native is detected before Vite, so a `ProjectType::Vite` project
+/// matching here is genuinely a React web app.
+#[tauri::command]
+#[tracing::instrument(fields(project = %project_path))]
+pub fn project_uses_react(project_path: String) -> Result<bool, CommandError> {
+    // Read package.json from the resolved workspace, not the repo root, so a
+    // monorepo's React app in a subfolder is recognized (#83).
+    let root = validate_workspace_path(&project_path)?;
+    Ok(project_uses_react_at(&root))
+}
+
+/// Core of [`project_uses_react`], split out (no path validation) for unit testing.
+fn project_uses_react_at(root: &Path) -> bool {
+    let Ok(contents) = std::fs::read_to_string(root.join("package.json")) else {
+        return false;
+    };
+    // Match the `"react":` dependency key specifically. This excludes substrings
+    // like `"react-dom":`, `"@types/react":`, and `"@vitejs/plugin-react":` (none
+    // contain the exact quote-`react`-quote-colon sequence), so a Vue/Svelte Vite
+    // project that merely has a react-adjacent devDep won't be mistaken for React.
+    contents.contains("\"react\":")
+}
+
 #[tauri::command]
 #[tracing::instrument(fields(project = %project_path))]
 pub fn detect_breakpoints(project_path: String) -> Result<Vec<Breakpoint>, CommandError> {
-    let root = validate_project_path(&project_path)?;
+    // Scan the resolved workspace's CSS/config, not the repo root, so a monorepo
+    // app's custom breakpoints are picked up (#83).
+    let root = validate_workspace_path(&project_path)?;
     let mut map: std::collections::BTreeMap<String, u32> = DEFAULT_BREAKPOINTS
         .iter()
         .map(|(n, px)| (n.to_string(), *px))
@@ -2084,6 +3241,7 @@ pub fn find_component_usage(
 
     let mut sites = Vec::new();
     if let Some(name) = &component {
+        let exts = source_exts(&root);
         for entry in ignore::WalkBuilder::new(&root)
             .standard_filters(true)
             .build()
@@ -2093,7 +3251,7 @@ pub fn find_component_usage(
             let is_src = path
                 .extension()
                 .and_then(|e| e.to_str())
-                .map(|e| SOURCE_EXTS.contains(&e))
+                .map(|e| exts.contains(&e))
                 .unwrap_or(false);
             if !is_src {
                 continue;
@@ -2131,9 +3289,833 @@ pub fn find_component_usage(
     })
 }
 
+// ───────────────────────────── Element HTML ─────────────────────────────────
+//
+// "Edit the HTML by hand": map a selected element to the exact span of source
+// markup it came from — its opening `<tag …>` through the matching `</tag>` —
+// so the user can edit that markup as text and we write it straight back.
+// Anchored on the same className resolution as style/text editing (so we pick
+// the right element among duplicates), then expanded to the full element span
+// by a quote/comment-aware tag balancer. Reliable for the well-formed HTML the
+// visual editor targets; ambiguous (`Multi`) or dynamic elements stay read-only.
+
+/// Void HTML elements — no closing tag, so the span is just the opening tag.
+const VOID_ELEMENTS: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
+];
+
+/// The element's source byte span `[open '<', close '>' + 1)` given a byte
+/// offset known to sit inside its opening tag (e.g. the `class` attribute value).
+pub(crate) fn element_span(src: &str, inside_open_tag: usize) -> Option<(usize, usize)> {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    if inside_open_tag >= n {
+        return None;
+    }
+
+    // 1. The '<' that opens this tag (scan back).
+    let mut i = inside_open_tag;
+    while i > 0 && bytes[i] != b'<' {
+        i -= 1;
+    }
+    if bytes[i] != b'<' {
+        return None;
+    }
+    let open_start = i;
+
+    // Tag name.
+    let name_start = open_start + 1;
+    let mut j = name_start;
+    while j < n && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-') {
+        j += 1;
+    }
+    if j == name_start {
+        return None;
+    }
+    let tag = src[name_start..j].to_ascii_lowercase();
+
+    // 2. End of the opening tag ('>'), honoring quoted attribute values AND
+    //    `{…}` expressions: a JSX handler prop (`onClick={() => go()}`) carries a
+    //    bare `>` that `scan_to_gt` would mistake for the end of the tag. That
+    //    truncated the span mid-attribute, and on a self-closing component
+    //    (`<Icon className="x" onClick={() => …} />`) it also hid the `/`, so the
+    //    balancer then hunted a `</icon>` that never comes and returned None —
+    //    surfacing as "couldn't map this element to its source markup" (#789).
+    let close_open = open_tag_end(src, j)?;
+    let open_end = close_open + 1;
+    let self_closing = bytes[close_open.saturating_sub(1)] == b'/';
+    if self_closing || VOID_ELEMENTS.contains(&tag.as_str()) {
+        return Some((open_start, open_end));
+    }
+
+    // 3. Walk forward to the matching close tag, balancing same-name nesting and
+    //    skipping comments.
+    let mut depth = 1i32;
+    let mut p = open_end;
+    while p < n {
+        // Byte comparison, NOT `&src[p..p+4]`: `p` advances byte-by-byte over
+        // arbitrary text, so a `&str` slice here panics the moment it lands mid
+        // multi-byte UTF-8 char (curly quotes, emoji, accents in element text).
+        // `p` is only a char boundary once `bytes[p] == b'<'`, which the slices
+        // below all sit behind — this probe runs at every position.
+        if p + 4 <= n && &bytes[p..p + 4] == b"<!--" {
+            p = src[p..].find("-->").map(|r| p + r + 3)?;
+            continue;
+        }
+        if bytes[p] == b'<' {
+            if p + 1 < n && bytes[p + 1] == b'/' {
+                // Closing tag.
+                let ns = p + 2;
+                let mut ne = ns;
+                while ne < n && (bytes[ne].is_ascii_alphanumeric() || bytes[ne] == b'-') {
+                    ne += 1;
+                }
+                if src[ns..ne].to_ascii_lowercase() == tag {
+                    depth -= 1;
+                    if depth == 0 {
+                        let gt = scan_to_gt(bytes, ne)?;
+                        return Some((open_start, gt + 1));
+                    }
+                }
+                p = ne;
+                continue;
+            }
+            // Opening tag — bump depth only for a same-name, non-void, non-self-closing one.
+            let ns = p + 1;
+            let mut ne = ns;
+            while ne < n && (bytes[ne].is_ascii_alphanumeric() || bytes[ne] == b'-') {
+                ne += 1;
+            }
+            if ne > ns {
+                let oname = src[ns..ne].to_ascii_lowercase();
+                // Same `{…}`-awareness as the opening scan above: a nested tag's
+                // handler prop must not end its tag early, or the depth count
+                // (and the self-closing test) go wrong.
+                let gt = open_tag_end(src, ne)?;
+                let self_closing = bytes[gt.saturating_sub(1)] == b'/';
+                // `<script>`/`<style>` hold raw text where `<` is not a tag (e.g.
+                // `if (a < b)`); skip their whole body so it can't be misread as
+                // markup or unbalance the depth count.
+                if !self_closing && (oname == "script" || oname == "style") {
+                    let close = format!("</{oname}");
+                    if let Some(rel) = src[gt + 1..].to_ascii_lowercase().find(&close) {
+                        p = scan_to_gt(bytes, gt + 1 + rel)? + 1;
+                        continue;
+                    }
+                    return None;
+                }
+                if oname == tag && !self_closing && !VOID_ELEMENTS.contains(&oname.as_str()) {
+                    depth += 1;
+                }
+                p = gt + 1;
+                continue;
+            }
+        }
+        p += 1;
+    }
+    None
+}
+
+/// First `>` at/after `from` that isn't inside a quoted attribute value.
+pub(crate) fn scan_to_gt(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut k = from;
+    let mut quote = 0u8;
+    while k < bytes.len() {
+        let c = bytes[k];
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = c;
+        } else if c == b'>' {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
+/// The element's source markup and where it lives.
+#[derive(Debug, Serialize)]
+pub struct ElementHtml {
+    pub file: String,
+    pub line: usize,
+    pub html: String,
+    /// Present when the element's class string resolves to several identical
+    /// source spots whose markup is byte-identical: every candidate location.
+    /// Edits write to all of them by default; a `location` argument targets one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locations: Option<Vec<Location>>,
+}
+
+/// One located instance of an element: its file, that file's source, and the
+/// byte span of the element's markup (opening tag → matching close tag).
+#[derive(Debug)]
+pub(crate) struct LocatedInstance {
+    pub(crate) file: String,
+    pub(crate) abs: std::path::PathBuf,
+    pub(crate) src: String,
+    pub(crate) line: usize,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+}
+
+/// Locate the element anchored by the className literal at `file:line` and
+/// derive its markup span — the shared tail of every element-markup path, so
+/// single- and multi-instance callers derive spans identically.
+#[cfg(test)]
+fn locate_instance(
+    root: &Path,
+    file: &str,
+    line: usize,
+    class_name: &str,
+) -> Result<LocatedInstance, CommandError> {
+    locate_instance_at(root, file, line, class_name, None)
+}
+
+/// Locate a class literal with an optional exact source column. The column is
+/// required when a source hint selected between identical same-line siblings;
+/// without it, the first same-line literal would be selected again on write.
+fn locate_instance_at(
+    root: &Path,
+    file: &str,
+    line: usize,
+    class_name: &str,
+    column: Option<usize>,
+) -> Result<LocatedInstance, CommandError> {
+    let abs = root.join(file);
+    let src = std::fs::read_to_string(&abs)
+        .map_err(|e| classify_fs_error("open this file to edit it", &abs, &e))?;
+    let span = find_attr_spans(&src, attrs_for_path(file))
+        .into_iter()
+        .find(|s| {
+            s.line == line
+                && s.value == class_name
+                && column.map_or(true, |expected| s.column == expected)
+        })
+        .ok_or_else(|| CommandError::Validation {
+            field: "element".into(),
+            reason: "source no longer matches — reselect the element".into(),
+        })?;
+    let (start, end) =
+        element_span(&src, span.value_start).ok_or_else(|| CommandError::Validation {
+            field: "element".into(),
+            reason: "couldn't map this element to its source markup".into(),
+        })?;
+    Ok(LocatedInstance {
+        file: file.to_string(),
+        abs,
+        src,
+        line,
+        start,
+        end,
+    })
+}
+
+/// Locate the element's markup span WITHOUT a class anchor, by the same
+/// ancestor-file + text ladder "Add class" uses to pick an insertion site
+/// ([`locate_insert_site`]).
+///
+/// A class-less `<div>`/`<section>` has no literal to anchor on, which used to
+/// dead-end every markup and structural edit on it (issue #318) even though the
+/// editor already trusts this ladder enough to *write a class attribute* into
+/// that exact tag. Ambiguity still fails closed — `locate_insert_site` names
+/// what it searched and why it couldn't pin one tag. A React source hint makes
+/// an empty tree-selected node exact; text and ancestor anchors continue to
+/// cover non-React markup where possible.
+fn locate_classless_instance(
+    root: &Path,
+    sig: &ElementSignature,
+) -> Result<LocatedInstance, CommandError> {
+    let occurrences = index_occurrences_cached(root);
+    let (cand, src) = locate_insert_site(root, occurrences.as_slice(), sig)?;
+    let inside_open_tag = cand
+        .empty_value
+        .map(|(start, _)| start)
+        .unwrap_or(cand.insert_at);
+    let (start, end) =
+        element_span(&src, inside_open_tag).ok_or_else(|| CommandError::Validation {
+            field: "element".into(),
+            reason: "couldn't map this element to its source markup".into(),
+        })?;
+    Ok(LocatedInstance {
+        abs: root.join(&cand.file),
+        file: cand.file,
+        src,
+        line: cand.line,
+        start,
+        end,
+    })
+}
+
+/// Locate every editable instance of an element under `root`.
+///
+/// `Resolved` yields one instance. `Multi` (one class string at several
+/// identical source spots) yields all of them when their markup is
+/// byte-identical — the markup editor then offers edit-all/pick-one, exactly
+/// like the class editor (issue #287) — or the picked one when `target` names
+/// a location from the set. Instances whose markup has diverged can't be
+/// group-edited safely and fail closed.
+///
+/// `sig` is the signature the resolution came from; it's what the class-less
+/// fallback anchors on, so callers that have it unlock editing for elements
+/// with no class attribute (issue #318).
+fn locate_instances_at(
+    root: &Path,
+    resolution: Resolution,
+    target: Option<&Location>,
+    sig: Option<&ElementSignature>,
+) -> Result<(Vec<LocatedInstance>, Option<Vec<Location>>), CommandError> {
+    match resolution {
+        Resolution::Resolved {
+            file,
+            line,
+            column,
+            class_name,
+            ..
+        } => {
+            if let Some(t) = target {
+                if t.file != file || t.line != line || t.column != column {
+                    return Err(CommandError::Validation {
+                        field: "location".into(),
+                        reason: "that source location no longer matches — reselect the element"
+                            .into(),
+                    });
+                }
+            }
+            Ok((
+                vec![locate_instance_at(
+                    root,
+                    &file,
+                    line,
+                    &class_name,
+                    Some(column),
+                )?],
+                None,
+            ))
+        }
+        Resolution::Multi {
+            locations,
+            class_name,
+        } => {
+            if let Some(t) = target {
+                if !locations
+                    .iter()
+                    .any(|l| l.file == t.file && l.line == t.line && l.column == t.column)
+                {
+                    return Err(CommandError::Validation {
+                        field: "location".into(),
+                        reason: "that source location no longer matches — reselect the element"
+                            .into(),
+                    });
+                }
+                let inst =
+                    locate_instance_at(root, &t.file, t.line, &class_name, Some(t.column))?;
+                return Ok((vec![inst], Some(locations)));
+            }
+            let instances = locations
+                .iter()
+                .map(|l| locate_instance_at(root, &l.file, l.line, &class_name, Some(l.column)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let first_html = &instances[0].src[instances[0].start..instances[0].end];
+            if instances
+                .iter()
+                .any(|i| &i.src[i.start..i.end] != first_html)
+            {
+                return Err(CommandError::Validation {
+                    field: "element".into(),
+                    reason: "This element appears in several places whose markup differs, so editing it here could change the wrong one. Ask your agent to edit it instead.".into(),
+                });
+            }
+            Ok((instances, Some(locations)))
+        }
+        // No class literal to anchor on — fall back to the tag/ancestor/text
+        // ladder rather than dead-ending (issue #318). Without a signature
+        // (older call paths / tests) the original "add a class first" refusal
+        // stands.
+        Resolution::NoClass => match sig {
+            Some(sig) => Ok((vec![locate_classless_instance(root, sig)?], None)),
+            None => Err(CommandError::Validation {
+                field: "element".into(),
+                reason: "This element has no class in source to anchor its markup on. Add a class to it first (the Add class action), then its markup becomes editable.".into(),
+            }),
+        },
+        // The class resolver couldn't anchor this element to source (its classes
+        // are dynamic/generated). The markup editor is class-anchored, so phrase
+        // it for *markup*, not the class-string reason.
+        Resolution::ReadOnly { .. } => Err(CommandError::Validation {
+            field: "element".into(),
+            reason: "This element can't be matched to its source markup (it has no static class to anchor on). Edit it with your agent instead.".into(),
+        }),
+    }
+}
+
+/// Validate the project path, resolve the signature, and locate instances —
+/// the command-facing wrapper around [`locate_instances_at`].
+fn locate_element_instances(
+    project_path: &str,
+    signature: ElementSignature,
+    target: Option<&Location>,
+) -> Result<(Vec<LocatedInstance>, Option<Vec<Location>>), CommandError> {
+    let root = validate_project_path(project_path)?;
+    if signature.class_name.trim().is_empty() {
+        return Ok((vec![locate_classless_instance(&root, &signature)?], None));
+    }
+    let resolution = resolve_classname_source(project_path.to_string(), signature.clone())?;
+    locate_instances_at(&root, resolution, target, Some(&signature))
+}
+
+/// Resolve an element to the source markup span, file, and contents, plus the
+/// byte span — used by `edit_structure`'s insert/duplicate/delete, which need
+/// exactly one unambiguous instance (structural ops on one of several
+/// identical elements can't default to "all").
+pub(crate) fn locate_element(
+    project_path: &str,
+    signature: ElementSignature,
+) -> Result<(String, std::path::PathBuf, String, usize, usize, usize), CommandError> {
+    let root = validate_project_path(project_path)?;
+    if signature.class_name.trim().is_empty() {
+        let inst = locate_classless_instance(&root, &signature)?;
+        return Ok((
+            inst.file, inst.abs, inst.src, inst.line, inst.start, inst.end,
+        ));
+    }
+    let resolution = resolve_classname_source(project_path.to_string(), signature.clone())?;
+    if let Resolution::Multi { .. } = resolution {
+        return Err(CommandError::Validation {
+            field: "element".into(),
+            reason: "This element appears in several identical places, so editing its markup here could change the wrong one. Ask your agent to edit it instead.".into(),
+        });
+    }
+    let (instances, _) = locate_instances_at(&root, resolution, None, Some(&signature))?;
+    let inst = instances.into_iter().next().expect("resolved yields one");
+    Ok((
+        inst.file, inst.abs, inst.src, inst.line, inst.start, inst.end,
+    ))
+}
+
+/// Resolve a clicked element to its source HTML (opening tag → closing tag).
+///
+/// `location` (optional) targets one instance of a multi-sourced element —
+/// the "just one" path; omitted, a `Multi` element resolves to its shared
+/// markup with `locations` listing every spot.
+#[tauri::command]
+#[tracing::instrument(skip(signature), fields(project = %project_path))]
+pub fn resolve_element_html(
+    project_path: String,
+    signature: ElementSignature,
+    location: Option<Location>,
+) -> Result<ElementHtml, CommandError> {
+    let (instances, locations) =
+        locate_element_instances(&project_path, signature, location.as_ref())?;
+    let first = &instances[0];
+    Ok(ElementHtml {
+        file: first.file.clone(),
+        line: first.line,
+        html: first.src[first.start..first.end].to_string(),
+        locations,
+    })
+}
+
+/// Replace an element's source markup, after verifying it still equals
+/// `old_html` (drift guard — the file may have changed since selection).
+///
+/// A multi-sourced element writes to every instance (or just `location`, if
+/// given), skipping spots whose markup has drifted — mirroring
+/// `apply_classname_edit_multi`. Returns how many instances were updated;
+/// zero (everything drifted) is an error.
+#[tauri::command]
+#[tracing::instrument(skip(signature, old_html, new_html), fields(project = %project_path))]
+pub fn apply_element_html(
+    project_path: String,
+    signature: ElementSignature,
+    old_html: String,
+    new_html: String,
+    location: Option<Location>,
+) -> Result<usize, CommandError> {
+    let (instances, _) = locate_element_instances(&project_path, signature, location.as_ref())?;
+    let applied = apply_html_to_instances(&instances, &old_html, &new_html)?;
+    if applied == 0 {
+        return Err(CommandError::Validation {
+            field: "old_html".into(),
+            reason: "source no longer matches — reselect the element".into(),
+        });
+    }
+    let root = validate_project_path(&project_path)?;
+    invalidate_index_cache(&root);
+    Ok(applied)
+}
+
+/// Write `new_html` over every instance whose span still equals `old_html`.
+/// Instances are grouped per file and rewritten in one pass in descending
+/// span order, so several spots in the same file don't invalidate each
+/// other's offsets; each file is written at most once.
+fn apply_html_to_instances(
+    instances: &[LocatedInstance],
+    old_html: &str,
+    new_html: &str,
+) -> Result<usize, CommandError> {
+    let mut by_file: std::collections::BTreeMap<&std::path::Path, (&str, Vec<(usize, usize)>)> =
+        std::collections::BTreeMap::new();
+    for inst in instances {
+        by_file
+            .entry(inst.abs.as_path())
+            .or_insert((&inst.src, Vec::new()))
+            .1
+            .push((inst.start, inst.end));
+    }
+    let mut applied = 0usize;
+    for (abs, (src, mut spans)) in by_file {
+        spans.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut updated = src.to_string();
+        let mut changed = false;
+        for (start, end) in spans {
+            if &src[start..end] != old_html {
+                continue; // drifted since selection — skip this spot
+            }
+            updated.replace_range(start..end, new_html);
+            changed = true;
+            applied += 1;
+        }
+        if changed {
+            std::fs::write(abs, updated)
+                .map_err(|e| classify_fs_error("save your change to this file", abs, &e))?;
+        }
+    }
+    Ok(applied)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn span_str(src: &str) -> String {
+        let inside = src.find("cls").unwrap();
+        let (s, e) = element_span(src, inside).unwrap();
+        src[s..e].to_string()
+    }
+
+    #[test]
+    fn element_span_simple() {
+        let src = r#"<section class="cls">hi</section>"#;
+        assert_eq!(span_str(src), src);
+    }
+
+    #[test]
+    fn element_span_nested_same_tag() {
+        let src = r#"<div class="cls"><div>inner</div>tail</div>"#;
+        assert_eq!(span_str(src), src);
+    }
+
+    #[test]
+    fn element_span_void_img_has_no_close() {
+        let src = r#"<img class="cls" src="x.png">after"#;
+        assert_eq!(span_str(src), r#"<img class="cls" src="x.png">"#);
+    }
+
+    #[test]
+    fn element_span_self_closing() {
+        let src = r#"<Custom class="cls" />tail"#;
+        assert_eq!(span_str(src), r#"<Custom class="cls" />"#);
+    }
+
+    #[test]
+    fn element_span_skips_comment_and_quoted_gt() {
+        let src = r#"<div class="cls" data-x="a>b"><!-- </div> --><span>x</span></div>"#;
+        assert_eq!(span_str(src), src);
+    }
+
+    #[test]
+    fn element_span_handles_multibyte_utf8_text() {
+        // Regression: the forward walk advances byte-by-byte, so a `&str` slice
+        // in the comment probe used to panic ("byte index is not a char
+        // boundary") the moment it stepped into a multi-byte char in element
+        // text (curly quotes, emoji, accents). Must walk past it cleanly.
+        let src = "<p class=\"cls\">“Café” — déjà vu 🚀 done</p>tail";
+        assert_eq!(
+            span_str(src),
+            "<p class=\"cls\">“Café” — déjà vu 🚀 done</p>"
+        );
+    }
+
+    #[test]
+    fn element_span_jsx_arrow_handler_does_not_end_the_tag() {
+        // Issue #789: the `>` in `=>` used to end the opening tag early. On a
+        // self-closing component that also hid the `/`, so the balancer hunted a
+        // `</icon>` that never comes and returned None ("couldn't map this
+        // element to its source markup").
+        let src = r#"<Icon className="cls" onClick={() => go(a > b)} />tail"#;
+        assert_eq!(
+            span_str(src),
+            r#"<Icon className="cls" onClick={() => go(a > b)} />"#
+        );
+        // Same shape with children, and with a nested same-name tag whose own
+        // handler must not throw the depth count off.
+        let nested = r#"<div className="cls" onClick={() => a > b}><div onKeyDown={() => c > d}>x</div></div>"#;
+        assert_eq!(span_str(nested), nested);
+    }
+
+    #[test]
+    fn element_span_skips_script_raw_text() {
+        // The `<` in `a < b` and the literal `</div>` string inside the script
+        // must not be read as markup — the outer div's real close wins.
+        let src = r#"<div class="cls"><script>if (a < b) { x("</div>") }</script>done</div>"#;
+        assert_eq!(span_str(src), src);
+    }
+
+    // ── Multi-instance markup editing (issue #287) ───────────────────────────
+
+    fn multi_res(root: &Path, locs: &[(&str, usize)], class: &str) -> Resolution {
+        Resolution::Multi {
+            locations: locs
+                .iter()
+                .map(|(file, line)| {
+                    let src = std::fs::read_to_string(root.join(file)).unwrap();
+                    let span = find_classname_spans(&src)
+                        .into_iter()
+                        .find(|span| span.line == *line && span.value == class)
+                        .unwrap_or_else(|| panic!("missing {class:?} at {file}:{line}"));
+                    Location {
+                        file: file.to_string(),
+                        line: *line,
+                        column: span.column,
+                    }
+                })
+                .collect(),
+            class_name: class.to_string(),
+        }
+    }
+
+    #[test]
+    fn multi_identical_markup_resolves_and_applies_to_all() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let card = r#"export const C = () => <div className="card">Buy now</div>;"#;
+        std::fs::write(root.join("A.tsx"), card).unwrap();
+        std::fs::write(root.join("B.tsx"), card).unwrap();
+
+        let res = multi_res(root, &[("A.tsx", 1), ("B.tsx", 1)], "card");
+        let (instances, locations) = locate_instances_at(root, res, None, None).unwrap();
+        assert_eq!(instances.len(), 2);
+        assert_eq!(locations.as_ref().map(Vec::len), Some(2));
+        let html = &instances[0].src[instances[0].start..instances[0].end];
+        assert_eq!(html, r#"<div className="card">Buy now</div>"#);
+
+        let applied =
+            apply_html_to_instances(&instances, html, r#"<div className="card">Buy later</div>"#)
+                .unwrap();
+        assert_eq!(applied, 2);
+        for f in ["A.tsx", "B.tsx"] {
+            assert!(std::fs::read_to_string(root.join(f))
+                .unwrap()
+                .contains("Buy later"));
+        }
+    }
+
+    #[test]
+    fn multi_differing_markup_fails_closed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("A.tsx"),
+            r#"export const A = () => <div className="card">Alpha</div>;"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("B.tsx"),
+            r#"export const B = () => <div className="card">Beta</div>;"#,
+        )
+        .unwrap();
+
+        let res = multi_res(root, &[("A.tsx", 1), ("B.tsx", 1)], "card");
+        let err = locate_instances_at(root, res, None, None).unwrap_err();
+        match err {
+            CommandError::Validation { reason, .. } => {
+                assert!(reason.contains("markup differs"), "got: {reason}")
+            }
+            other => panic!("expected Validation, got {other:?}"),
+        }
+    }
+
+    // ── Class-less elements are locatable too (issue #318) ───────────────────
+
+    #[test]
+    fn no_class_resolves_via_the_classless_anchor_ladder() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("Hero.tsx"),
+            "export function Hero() {\n  return (\n    <section id=\"hero\">\n      Welcome aboard\n    </section>\n  );\n}\n",
+        )
+        .unwrap();
+
+        // The only class-less <section> in source — insert/duplicate/delete used
+        // to dead-end here with "add a class to it first".
+        let sig = ElementSignature {
+            class_name: String::new(),
+            tag_name: "section".into(),
+            text: Some("Welcome aboard".into()),
+            ancestor_classes: vec![],
+            source_file: None,
+            source_line: None,
+            source_column: None,
+            dom_path: None,
+            attr_src: None,
+        };
+        let (instances, locations) =
+            locate_instances_at(root, Resolution::NoClass, None, Some(&sig)).unwrap();
+        assert!(locations.is_none());
+        let inst = &instances[0];
+        assert_eq!(inst.file, "Hero.tsx");
+        assert_eq!(inst.line, 3);
+        assert_eq!(
+            &inst.src[inst.start..inst.end],
+            "<section id=\"hero\">\n      Welcome aboard\n    </section>"
+        );
+    }
+
+    #[test]
+    fn no_class_without_a_signature_still_refuses() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let err = locate_instances_at(dir.path(), Resolution::NoClass, None, None).unwrap_err();
+        match err {
+            CommandError::Validation { reason, .. } => {
+                assert!(reason.contains("no class in source"), "got: {reason}")
+            }
+            other => panic!("expected Validation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_class_stays_fail_closed_when_several_tags_match() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("A.tsx"), "<div id=\"a\" />\n").unwrap();
+        std::fs::write(root.join("B.tsx"), "<div id=\"b\" />\n").unwrap();
+
+        let sig = ElementSignature {
+            class_name: String::new(),
+            tag_name: "div".into(),
+            text: None,
+            ancestor_classes: vec![],
+            source_file: None,
+            source_line: None,
+            source_column: None,
+            dom_path: None,
+            attr_src: None,
+        };
+        let err = locate_instances_at(root, Resolution::NoClass, None, Some(&sig)).unwrap_err();
+        match err {
+            CommandError::Validation { reason, .. } => {
+                // The specific "here's what I searched" wording, not a guess.
+                assert!(
+                    reason.contains("Couldn't tell which <div>"),
+                    "got: {reason}"
+                )
+            }
+            other => panic!("expected Validation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn multi_target_location_edits_only_that_instance() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let card = r#"export const C = () => <div className="card">Buy now</div>;"#;
+        std::fs::write(root.join("A.tsx"), card).unwrap();
+        std::fs::write(root.join("B.tsx"), card).unwrap();
+
+        let res = multi_res(root, &[("A.tsx", 1), ("B.tsx", 1)], "card");
+        let target = match &res {
+            Resolution::Multi { locations, .. } => locations
+                .iter()
+                .find(|location| location.file == "B.tsx")
+                .cloned()
+                .unwrap(),
+            _ => unreachable!("multi_res must return a multi-location resolution"),
+        };
+        let (instances, _) = locate_instances_at(root, res, Some(&target), None).unwrap();
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].file, "B.tsx");
+
+        let applied = apply_html_to_instances(
+            &instances,
+            r#"<div className="card">Buy now</div>"#,
+            r#"<div className="card">Buy later</div>"#,
+        )
+        .unwrap();
+        assert_eq!(applied, 1);
+        assert!(std::fs::read_to_string(root.join("B.tsx"))
+            .unwrap()
+            .contains("Buy later"));
+        assert!(std::fs::read_to_string(root.join("A.tsx"))
+            .unwrap()
+            .contains("Buy now"));
+    }
+
+    #[test]
+    fn multi_same_file_instances_apply_without_offset_drift() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("List.tsx"),
+            "export const L = () => (\n  <ul>\n    <li className=\"item\">One thing</li>\n    <li className=\"item\">One thing</li>\n  </ul>\n);\n",
+        )
+        .unwrap();
+
+        let res = multi_res(root, &[("List.tsx", 3), ("List.tsx", 4)], "item");
+        let (instances, _) = locate_instances_at(root, res, None, None).unwrap();
+        assert_eq!(instances.len(), 2);
+        let applied = apply_html_to_instances(
+            &instances,
+            r#"<li className="item">One thing</li>"#,
+            r#"<li className="item">Another thing entirely</li>"#,
+        )
+        .unwrap();
+        assert_eq!(applied, 2);
+        let updated = std::fs::read_to_string(root.join("List.tsx")).unwrap();
+        assert_eq!(updated.matches("Another thing entirely").count(), 2);
+        assert!(!updated.contains("One thing"));
+    }
+
+    #[test]
+    fn multi_apply_skips_drifted_spot() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let card = r#"export const C = () => <div className="card">Buy now</div>;"#;
+        std::fs::write(root.join("A.tsx"), card).unwrap();
+        std::fs::write(root.join("B.tsx"), card).unwrap();
+
+        let res = multi_res(root, &[("A.tsx", 1), ("B.tsx", 1)], "card");
+        let (instances, _) = locate_instances_at(root, res, None, None).unwrap();
+        // B drifts after locating (user edited the file directly).
+        std::fs::write(
+            root.join("B.tsx"),
+            r#"export const C = () => <div className="card">Changed</div>;"#,
+        )
+        .unwrap();
+        // Spans were captured pre-drift; only spans still matching old_html write.
+        let fresh_a = locate_instance(root, "A.tsx", 1, "card").unwrap();
+        let drifted_b = LocatedInstance {
+            src: std::fs::read_to_string(root.join("B.tsx")).unwrap(),
+            ..instances.into_iter().find(|i| i.file == "B.tsx").unwrap()
+        };
+        let applied = apply_html_to_instances(
+            &[fresh_a, drifted_b],
+            r#"<div className="card">Buy now</div>"#,
+            r#"<div className="card">Buy later</div>"#,
+        )
+        .unwrap();
+        assert_eq!(applied, 1);
+        assert!(std::fs::read_to_string(root.join("A.tsx"))
+            .unwrap()
+            .contains("Buy later"));
+        assert!(std::fs::read_to_string(root.join("B.tsx"))
+            .unwrap()
+            .contains("Changed"));
+    }
 
     fn sig(class: &str, tag: &str, ancestors: &[&str]) -> ElementSignature {
         ElementSignature {
@@ -2141,8 +4123,330 @@ mod tests {
             tag_name: tag.into(),
             text: None,
             ancestor_classes: ancestors.iter().map(|s| s.to_string()).collect(),
+            source_file: None,
+            source_line: None,
+            source_column: None,
+            dom_path: None,
             attr_src: None,
         }
+    }
+
+    #[test]
+    fn source_exts_includes_html_only_for_static_projects() {
+        // Framework project (Next): `.html` is an export/fixture, not source.
+        let next = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            next.path().join("package.json"),
+            r#"{"dependencies":{"next":"14.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(next.path().join("export.html"), "<div class=\"x\"></div>").unwrap();
+        assert!(!source_exts(next.path()).contains(&"html"));
+
+        // Plain static-HTML project: `.html` IS the source.
+        let static_site = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            static_site.path().join("index.html"),
+            "<div class=\"x\"></div>",
+        )
+        .unwrap();
+        assert!(source_exts(static_site.path()).contains(&"html"));
+    }
+
+    #[test]
+    fn source_hint_pins_one_of_identical_class_literals() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("Cards.tsx"),
+            "export const Cards = () => <>\n  <div className=\"card\">First</div>\n  <div className=\"card\">Second</div>\n</>;\n",
+        )
+        .unwrap();
+
+        let occurrences = index_occurrences(root);
+        let mut selected = sig("card", "div", &[]);
+        selected.source_file = Some("http://localhost:5173/Cards.tsx".into());
+        selected.source_line = Some(3);
+        // No column is needed when the verified source line contains one
+        // matching authored span; the source column is only a tie-breaker.
+        let pinned = disambiguate_by_source_hint(root, &occurrences, &selected).unwrap();
+        assert_eq!(
+            pinned,
+            Resolution::Resolved {
+                file: "Cards.tsx".into(),
+                line: 3,
+                column: 19,
+                class_name: "card".into(),
+                confidence: "source".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn source_column_pins_the_second_same_line_sibling_and_locates_it_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let source = "export const Cards = () => (\n  <div className=\"card\">First</div><div className=\"card\">Second</div>\n);\n";
+        std::fs::write(root.join("Cards.tsx"), source).unwrap();
+
+        let spans = find_classname_spans(source);
+        assert_eq!(spans.len(), 2);
+        let second_open = element_span(source, spans[1].value_start).unwrap().0;
+        let second_open_column = line_col(source, second_open).1;
+
+        let occurrences = index_occurrences(root);
+        let mut selected = sig("card", "div", &[]);
+        selected.source_file = Some("http://localhost:5173/Cards.tsx".into());
+        selected.source_line = Some(2);
+        selected.source_column = Some(second_open_column);
+
+        let pinned = disambiguate_by_source_hint(root, &occurrences, &selected).unwrap();
+        let Resolution::Resolved {
+            file, line, column, ..
+        } = pinned
+        else {
+            panic!("expected source-pinned resolution");
+        };
+        assert_eq!(
+            (file.as_str(), line, column),
+            ("Cards.tsx", 2, spans[1].column)
+        );
+
+        // The resolved literal column must survive the second lookup used by
+        // structural operations; otherwise the first sibling would be edited.
+        let (instances, _) = locate_instances_at(
+            root,
+            Resolution::Resolved {
+                file,
+                line,
+                column,
+                class_name: "card".into(),
+                confidence: "source".into(),
+            },
+            None,
+            Some(&selected),
+        )
+        .unwrap();
+        assert_eq!(
+            &instances[0].src[instances[0].start..instances[0].end],
+            "<div className=\"card\">Second</div>"
+        );
+    }
+
+    #[test]
+    fn source_hint_pins_an_element_when_the_frame_lands_inside_its_markup() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("Cards.tsx"),
+            "export const Cards = () => (\n  <section className=\"shell\">\n    <div className=\"card\">\n      First\n    </div>\n    <div className=\"card\">\n      Second\n    </div>\n  </section>\n);\n",
+        )
+        .unwrap();
+
+        let occurrences = index_occurrences(root);
+        let mut selected = sig("card", "div", &[]);
+        selected.source_file = Some("http://localhost:5173/Cards.tsx".into());
+        // The frame points at the text expression inside the second <div>, not
+        // at its opening tag or class literal.
+        selected.source_line = Some(7);
+        selected.source_column = Some(7);
+
+        let pinned = disambiguate_by_source_hint(root, &occurrences, &selected).unwrap();
+        let Resolution::Resolved {
+            line, confidence, ..
+        } = pinned
+        else {
+            panic!("expected source-pinned resolution");
+        };
+        assert_eq!(line, 6);
+        assert_eq!(confidence, "source");
+    }
+
+    #[test]
+    fn dom_path_pins_one_of_identical_static_html_elements() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("index.html"),
+            "<!doctype html>\n<html>\n<head></head>\n<body><main><div class=\"card\">First</div><div class=\"card\">Second</div></main></body>\n</html>\n",
+        )
+        .unwrap();
+
+        let occurrences = index_occurrences(root);
+        let mut selected = sig("card", "div", &[]);
+        // Mirrors ssDomPath: <html> is omitted, while <head> still counts as
+        // the first element sibling before <body>.
+        selected.dom_path = Some("body:1>main:0>div:1".into());
+
+        let pinned = disambiguate_by_dom_path(root, &occurrences, &selected).unwrap();
+        let Resolution::Resolved {
+            file,
+            line,
+            class_name,
+            confidence,
+            ..
+        } = pinned
+        else {
+            panic!("expected DOM-path-pinned resolution");
+        };
+        assert_eq!(file, "index.html");
+        assert_eq!(line, 4);
+        assert_eq!(class_name, "card");
+        assert_eq!(confidence, "dom_path");
+    }
+
+    #[test]
+    fn source_hint_rejects_non_local_remote_file_even_with_matching_suffix() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("Cards.tsx"),
+            "export const Cards = () => <div className=\"card\">First</div>;\n",
+        )
+        .unwrap();
+        let occurrences = index_occurrences(root);
+        let mut selected = sig("card", "div", &[]);
+        selected.source_file = Some("https://example.com/Cards.tsx".into());
+        selected.source_line = Some(1);
+
+        assert!(disambiguate_by_source_hint(root, &occurrences, &selected).is_none());
+    }
+
+    #[test]
+    fn hero_paste_destination_matches_nested_rendered_text() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let home = r#"export default function Home() { return <>
+<section className="hero">
+  <span className="hero-eyebrow">Plain-CSS starter</span>
+  <h1 className="hero-title">Build a fast site, style it by clicking.</h1>
+  <div className="hero-actions"><Link href="/about">Get started</Link><a href="https://nextjs.org/docs">Read the docs</a></div>
+</section></>; }"#;
+        let about = r#"export default function About() { return <>
+<section className="hero">
+  <span className="hero-eyebrow">About</span>
+  <h1 className="hero-title">A starter that stays out of your way.</h1>
+  <div className="hero-actions"><Link href="/">Back home</Link></div>
+</section></>; }"#;
+        std::fs::write(root.join("Home.tsx"), home).unwrap();
+        std::fs::write(root.join("About.tsx"), about).unwrap();
+        let selected = sig("hero", "section", &[]);
+        let occurrences = index_occurrences(root);
+        let Resolution::Multi {
+            locations,
+            class_name,
+        } = resolve(&occurrences, &selected)
+        else {
+            panic!("fixture must reproduce the shared hero class");
+        };
+        // innerText includes child boundaries and the CSS-uppercase eyebrow.
+        let text = "PLAIN-CSS STARTER\nBuild a fast site, style it by clicking.\nGet started\nRead the docs";
+        let pinned = disambiguate_by_text(root, &locations, &class_name, text).unwrap();
+        let (instances, _) = locate_instances_at(root, pinned, None, Some(&selected)).unwrap();
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].file, "Home.tsx");
+        let target = &instances[0];
+        assert!(target.src[target.start..target.end].starts_with("<section"));
+        assert!(target.src[target.start..target.end].ends_with("</section>"));
+
+        // Identical rendered content on two routes is still not a safe target.
+        std::fs::write(root.join("About.tsx"), home).unwrap();
+        let Resolution::Multi {
+            locations,
+            class_name,
+        } = resolve(&index_occurrences(root), &selected)
+        else {
+            panic!("both routes still contain hero");
+        };
+        assert!(disambiguate_by_text(root, &locations, &class_name, text).is_none());
+    }
+
+    #[test]
+    fn structural_identity_regression() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let file = root.join("Cards.tsx");
+        let src = r#"<main><section className="left"><div className="card">First card text</div></section><section className="right"><div className="card">Second card text</div></section></main>"#;
+        std::fs::write(&file, src).unwrap();
+        let occurrences = index_occurrences(root);
+        let selected = sig("card", "div", &[]);
+        let Resolution::Multi { locations, .. } = resolve(&occurrences, &selected) else {
+            panic!("same-line siblings must remain distinct");
+        };
+        assert_eq!(locations.len(), 2);
+        assert_ne!(locations[0].column, locations[1].column);
+        let pinned = disambiguate_by_text(root, &locations, "card", "Second card text").unwrap();
+        let (instances, _) = locate_instances_at(root, pinned, None, Some(&selected)).unwrap();
+        assert_eq!(
+            &instances[0].src[instances[0].start..instances[0].end],
+            r#"<div className="card">Second card text</div>"#
+        );
+
+        // Identical empty targets are pinned by their actual enclosing section.
+        let empty = src
+            .replace("First card text", "")
+            .replace("Second card text", "");
+        std::fs::write(&file, &empty).unwrap();
+        let occurrences = index_occurrences(root);
+        let selected = sig("card", "div", &["right"]);
+        let pinned = disambiguate_by_ancestor_span(root, &occurrences, &selected).unwrap();
+        let (instances, _) = locate_instances_at(root, pinned, None, Some(&selected)).unwrap();
+        assert_eq!(instances[0].start, empty.rfind("<div").unwrap());
+
+        // Without ancestor evidence or distinguishing text, refuse to guess.
+        let selected = sig("card", "div", &[]);
+        assert!(disambiguate_by_ancestor_span(root, &occurrences, &selected).is_none());
+        let Resolution::Multi { locations, .. } = resolve(&occurrences, &selected) else {
+            panic!("still ambiguous")
+        };
+        assert!(disambiguate_by_text(root, &locations, "card", "Second card text").is_none());
+    }
+
+    #[test]
+    fn disambiguate_by_text_pins_the_clicked_instance() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("components")).unwrap();
+        // Two distinct paragraphs sharing one utility className but different text.
+        std::fs::write(
+            root.join("components/About.tsx"),
+            "export function About() {\n  return (\n    <p className=\"text-muted leading-relaxed\">\n      With over 65 years of proven performance in the market.\n    </p>\n  );\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("components/Services.tsx"),
+            "export function Services() {\n  return (\n    <p className=\"text-muted leading-relaxed\">\n      Custom cabinets built to last for decades.\n    </p>\n  );\n}\n",
+        )
+        .unwrap();
+        let cls = "text-muted leading-relaxed";
+        let locations: Vec<Location> = index_occurrences(root)
+            .into_iter()
+            .map(|o| Location {
+                file: o.file,
+                line: o.line,
+                column: o.column,
+            })
+            .collect();
+
+        // The clicked element's text pins exactly one location.
+        match disambiguate_by_text(
+            root,
+            &locations,
+            cls,
+            "With over 65 years of proven performance in the market.",
+        ) {
+            Some(Resolution::Resolved {
+                file, confidence, ..
+            }) => {
+                assert_eq!(file, "components/About.tsx");
+                assert_eq!(confidence, "text");
+            }
+            other => panic!("expected Resolved(text), got {other:?}"),
+        }
+        // Text not present in any candidate → no pin (stays Multi).
+        assert!(disambiguate_by_text(root, &locations, cls, "Totally unrelated copy.").is_none());
+        // Too-short text → no pin (not distinctive enough).
+        assert!(disambiguate_by_text(root, &locations, cls, "Hi").is_none());
     }
 
     #[test]
@@ -2300,6 +4604,24 @@ const items = [];
             resolve(&occs, &sig("bg-red-500 dynamic", "div", &[])),
             Resolution::ReadOnly { .. }
         ));
+    }
+
+    #[test]
+    fn classless_element_resolves_to_no_class_not_read_only() {
+        // An element with NO class isn't "dynamic" — it's insertable. The distinct
+        // status lets frontends offer "Add class" instead of a dead-end banner.
+        let occs = vec![occ("flex", "a.tsx", 1, "div")];
+        assert!(matches!(
+            resolve(&occs, &sig("", "div", &[])),
+            Resolution::NoClass
+        ));
+        assert!(matches!(
+            resolve(&occs, &sig("   ", "p", &[])),
+            Resolution::NoClass
+        ));
+        // Serialized shape matches the TS mirror (`{ status: 'no_class' }`).
+        let json = serde_json::to_string(&Resolution::NoClass).unwrap();
+        assert_eq!(json, r#"{"status":"no_class"}"#);
     }
 
     #[test]
@@ -2583,6 +4905,10 @@ const items = [];
             tag_name: "p".into(),
             text: Some("Health systems.".into()),
             ancestor_classes: vec![],
+            source_file: None,
+            source_line: None,
+            source_column: None,
+            dom_path: None,
             attr_src: None,
         };
         match resolve_text_by_content(&[], &texts, &sig) {
@@ -2606,6 +4932,10 @@ const items = [];
             tag_name: "span".into(),
             text: Some("KEY INDUSTRIES".into()), // CSS-uppercased innerText
             ancestor_classes: vec![],
+            source_file: None,
+            source_line: None,
+            source_column: None,
+            dom_path: None,
             attr_src: None,
         };
         match resolve_text_by_content(&[], &texts, &sig) {
@@ -2628,6 +4958,10 @@ const items = [];
             tag_name: "a".into(),
             text: Some("Read more".into()),
             ancestor_classes: vec![],
+            source_file: None,
+            source_line: None,
+            source_column: None,
+            dom_path: None,
             attr_src: None,
         };
         assert!(matches!(
@@ -2849,6 +5183,86 @@ const items = [];
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[test]
+    fn tailwind_detection_resolves_monorepo_workspace_subpath() {
+        // Regression for #83: a monorepo whose web app (with Tailwind wired in)
+        // lives in a subfolder must still light up the visual editor. Detection
+        // against the repo root sees no config; it must run against the resolved
+        // `workspace_subpath`, the way the command now does via validate_workspace_path.
+        use crate::types::ProjectMetadata;
+        use crate::utils::resolve_workspace_path;
+
+        let dir = std::env::temp_dir().join(format!("ss-tw-mono-{}", std::process::id()));
+        let app = dir.join("website");
+        std::fs::create_dir_all(&app).unwrap();
+
+        // Tailwind v4 wired only inside the subfolder (PostCSS plugin, no root config).
+        std::fs::write(
+            app.join("postcss.config.mjs"),
+            "export default { plugins: { '@tailwindcss/postcss': {} } };",
+        )
+        .unwrap();
+
+        // .shipstudio/project.json points the workspace at the subfolder.
+        let ss = dir.join(".shipstudio");
+        std::fs::create_dir_all(&ss).unwrap();
+        let meta = ProjectMetadata {
+            workspace_subpath: Some("website".to_string()),
+            ..ProjectMetadata::default()
+        };
+        std::fs::write(
+            ss.join("project.json"),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+
+        // The bug: detection against the repo root is blind to the subfolder config.
+        assert!(
+            !tailwind_active_at(&dir),
+            "repo root carries no Tailwind config"
+        );
+        // The fix: resolving the workspace first finds it.
+        assert!(
+            tailwind_active_at(&resolve_workspace_path(&dir)),
+            "resolved workspace subfolder has Tailwind wired in"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn project_uses_react_matches_only_the_react_dependency() {
+        let dir = std::env::temp_dir().join(format!("ss-react-{}", std::process::id()));
+        let chk = project_uses_react_at;
+
+        // No package.json at all → not React.
+        let none = dir.join("none");
+        std::fs::create_dir_all(&none).unwrap();
+        assert!(!chk(&none), "no package.json → not react");
+
+        // A React Vite app declares the `react` dependency.
+        let react = dir.join("react");
+        std::fs::create_dir_all(&react).unwrap();
+        std::fs::write(
+            react.join("package.json"),
+            r#"{ "dependencies": { "react": "^18.2.0", "react-dom": "^18.2.0" } }"#,
+        )
+        .unwrap();
+        assert!(chk(&react), "react dependency present → react");
+
+        // A Vue Vite app has react-adjacent devDeps but no `react` dependency.
+        let vue = dir.join("vue");
+        std::fs::create_dir_all(&vue).unwrap();
+        std::fs::write(
+            vue.join("package.json"),
+            r#"{ "dependencies": { "vue": "^3.4.0" }, "devDependencies": { "@types/react": "^18.0.0" } }"#,
+        )
+        .unwrap();
+        assert!(!chk(&vue), "vue app with @types/react devDep → not react");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     // ───────────────────────── Image source ─────────────────────────
 
     fn img_sig(class: &str, tag: &str, src: &str) -> ElementSignature {
@@ -2857,6 +5271,10 @@ const items = [];
             tag_name: tag.into(),
             text: None,
             ancestor_classes: vec![],
+            source_file: None,
+            source_line: None,
+            source_column: None,
+            dom_path: None,
             attr_src: Some(src.into()),
         }
     }
@@ -2984,5 +5402,406 @@ const items = [];
         assert!(invalid_src_value("/a<b>.png"));
         assert!(!invalid_src_value("/images/My Logo (1).png"));
         assert!(!invalid_src_value("/hero.png?v=2"));
+    }
+
+    // ───────────── insert_class_attr (add class on a classless element) ─────────
+
+    fn classless_sig(tag: &str, text: Option<&str>, ancestors: &[&str]) -> ElementSignature {
+        ElementSignature {
+            class_name: String::new(),
+            tag_name: tag.into(),
+            text: text.map(str::to_string),
+            ancestor_classes: ancestors.iter().map(|s| s.to_string()).collect(),
+            source_file: None,
+            source_line: None,
+            source_column: None,
+            dom_path: None,
+            attr_src: None,
+        }
+    }
+
+    /// Locate + write, like the command does, but on a plain temp dir (bypassing
+    /// `validate_project_path`, which only admits ~/ShipStudio paths).
+    fn insert_class(
+        root: &Path,
+        sig: &ElementSignature,
+        class: &str,
+    ) -> Result<Location, CommandError> {
+        let occ = index_occurrences(root);
+        let (cand, src) = locate_insert_site(root, &occ, sig)?;
+        write_class_attr_insert(root, &cand, &src, class)
+    }
+
+    #[test]
+    fn insert_unique_classless_tag_jsx_with_other_attributes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("Hero.tsx"),
+            "export function Hero() {\n  return (\n    <div id=\"hero\" data-x onClick={() => a > b}>\n      Hello\n    </div>\n  );\n}\n",
+        )
+        .unwrap();
+
+        let loc = insert_class(root, &classless_sig("div", None, &[]), "mt-4").unwrap();
+        assert_eq!(loc.file, "Hero.tsx");
+        let updated = std::fs::read_to_string(root.join("Hero.tsx")).unwrap();
+        // JSX file → `className`, inserted right after the tag name; other
+        // attributes (including the `>`-bearing arrow handler) are untouched.
+        assert!(
+            updated.contains("<div className=\"mt-4\" id=\"hero\" data-x onClick={() => a > b}>"),
+            "got: {updated}"
+        );
+        // The returned location points at the inserted literal's value.
+        let line = updated.lines().nth(loc.line - 1).unwrap();
+        assert!(line.contains("className=\"mt-4\""));
+    }
+
+    #[test]
+    fn insert_pins_by_unique_text_among_candidates() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("About.tsx"),
+            "export function About() {\n  return (\n    <p>\n      With over 65 years of proven performance.\n    </p>\n  );\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Services.tsx"),
+            "export function Services() {\n  return (\n    <p>\n      Custom cabinets built to last for decades.\n    </p>\n  );\n}\n",
+        )
+        .unwrap();
+
+        let sig = classless_sig("p", Some("With over 65 years of proven performance."), &[]);
+        let loc = insert_class(root, &sig, "lead").unwrap();
+        assert_eq!(loc.file, "About.tsx");
+        let updated = std::fs::read_to_string(root.join("About.tsx")).unwrap();
+        assert!(updated.contains("<p className=\"lead\">"), "got: {updated}");
+        // The other file is untouched.
+        assert!(!std::fs::read_to_string(root.join("Services.tsx"))
+            .unwrap()
+            .contains("className"));
+    }
+
+    #[test]
+    fn insert_narrows_by_unique_ancestor_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        // A classless <div> in each file; only the ancestor class pins file A.
+        std::fs::write(
+            root.join("A.tsx"),
+            "export function A() {\n  return (\n    <section className=\"wrapper-a\">\n      <div />\n    </section>\n  );\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("B.tsx"),
+            "export function B() {\n  return (\n    <section className=\"wrapper-b\">\n      <div />\n    </section>\n  );\n}\n",
+        )
+        .unwrap();
+
+        let sig = classless_sig("div", None, &["wrapper-a"]);
+        let loc = insert_class(root, &sig, "grid").unwrap();
+        assert_eq!(loc.file, "A.tsx");
+        assert!(std::fs::read_to_string(root.join("A.tsx"))
+            .unwrap()
+            .contains("<div className=\"grid\" />"));
+        assert!(!std::fs::read_to_string(root.join("B.tsx"))
+            .unwrap()
+            .contains("grid"));
+    }
+
+    #[test]
+    fn insert_rejects_multiple_candidates_with_specific_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("A.tsx"),
+            "export const A = () => <div><span /></div>;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("B.tsx"),
+            "export const B = () => <div><span /></div>;\n",
+        )
+        .unwrap();
+
+        // Two classless <div>s, no text, no ancestor — must refuse, not guess.
+        let err = insert_class(root, &classless_sig("div", None, &[]), "x").unwrap_err();
+        match err {
+            CommandError::Validation { reason, .. } => {
+                assert!(reason.contains("2 classless <div>"), "got: {reason}");
+                assert!(
+                    reason.contains("A.tsx") && reason.contains("B.tsx"),
+                    "got: {reason}"
+                );
+                assert!(reason.contains("no text"), "got: {reason}");
+            }
+            other => panic!("expected Validation, got {other:?}"),
+        }
+        // Neither file was written.
+        assert!(!std::fs::read_to_string(root.join("A.tsx"))
+            .unwrap()
+            .contains("className"));
+        assert!(!std::fs::read_to_string(root.join("B.tsx"))
+            .unwrap()
+            .contains("className"));
+    }
+
+    #[test]
+    fn source_hint_pins_an_empty_tree_selected_div() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("A.tsx"), "export const A = () => <div></div>;\n").unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/Card.tsx"),
+            "export const Card = () => (\n  <div></div>\n);\n",
+        )
+        .unwrap();
+
+        let mut sig = classless_sig("div", None, &[]);
+        sig.source_file = Some("http://localhost:5173/src/Card.tsx?t=123".into());
+        sig.source_line = Some(2);
+        let instance = locate_classless_instance(root, &sig).unwrap();
+        assert_eq!(instance.file, "src/Card.tsx");
+        assert_eq!(&instance.src[instance.start..instance.end], "<div></div>");
+
+        let loc = insert_class(root, &sig, "selected").unwrap();
+
+        assert_eq!(loc.file, "src/Card.tsx");
+        assert!(std::fs::read_to_string(root.join("src/Card.tsx"))
+            .unwrap()
+            .contains("<div className=\"selected\"></div>"));
+        assert_eq!(
+            std::fs::read_to_string(root.join("A.tsx")).unwrap(),
+            "export const A = () => <div></div>;\n"
+        );
+    }
+
+    #[test]
+    fn next_turbopack_hint_maps_back_to_the_authored_div() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("A.tsx"), "export const A = () => <div></div>;\n").unwrap();
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        let source_path = root.join("app/page.tsx");
+        std::fs::write(
+            &source_path,
+            "export const Page = () => (\n  <div></div>\n);\n",
+        )
+        .unwrap();
+        let chunks = root.join(".next/dev/server/chunks/ssr");
+        std::fs::create_dir_all(&chunks).unwrap();
+        let generated = chunks.join("chunk.js");
+        std::fs::write(&generated, "// generated\n// line two\njsxDEV();\n").unwrap();
+        let source_url = url::Url::from_file_path(&source_path).unwrap().to_string();
+        let map = serde_json::json!({
+            "version": 3,
+            "sections": [{
+                "offset": { "line": 1, "column": 0 },
+                "map": {
+                    "version": 3,
+                    "sources": [source_url],
+                    "names": [],
+                    // Relative generated line 1 -> original line 1 (both zero-based).
+                    "mappings": ";AACA"
+                }
+            }]
+        });
+        std::fs::write(
+            chunks.join("chunk.js.map"),
+            serde_json::to_string(&map).unwrap(),
+        )
+        .unwrap();
+
+        let mut sig = classless_sig("div", None, &[]);
+        sig.source_file = Some(url::Url::from_file_path(&generated).unwrap().to_string());
+        sig.source_line = Some(3);
+        sig.source_column = Some(1);
+        let loc = insert_class(root, &sig, "mapped").unwrap();
+
+        assert_eq!(loc.file, "app/page.tsx");
+        assert!(std::fs::read_to_string(source_path)
+            .unwrap()
+            .contains("<div className=\"mapped\"></div>"));
+        assert!(!std::fs::read_to_string(root.join("A.tsx"))
+            .unwrap()
+            .contains("mapped"));
+    }
+
+    #[test]
+    fn next_client_chunk_url_maps_back_to_the_authored_div() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("A.tsx"), "export const A = () => <div></div>;\n").unwrap();
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        let source_path = root.join("app/page.tsx");
+        std::fs::write(
+            &source_path,
+            "export const Page = () => (\n  <div></div>\n);\n",
+        )
+        .unwrap();
+        // This is the on-disk layout behind `/_next/static/...` in `next dev`.
+        let chunks = root.join(".next/dev/static/chunks/app");
+        std::fs::create_dir_all(&chunks).unwrap();
+        let generated = chunks.join("page.js");
+        std::fs::write(&generated, "// generated\njsxDEV();\n").unwrap();
+        let source_url = url::Url::from_file_path(&source_path).unwrap().to_string();
+        let map = serde_json::json!({
+            "version": 3,
+            "sources": [source_url],
+            "names": [],
+            // Generated line 2 -> authored line 2 (both represented zero-based).
+            "mappings": ";AACA"
+        });
+        std::fs::write(
+            chunks.join("page.js.map"),
+            serde_json::to_string(&map).unwrap(),
+        )
+        .unwrap();
+
+        let mut sig = classless_sig("div", None, &[]);
+        sig.source_file = Some("http://localhost:3000/_next/static/chunks/app/page.js".into());
+        sig.source_line = Some(2);
+        sig.source_column = Some(1);
+        let loc = insert_class(root, &sig, "client-mapped").unwrap();
+
+        assert_eq!(loc.file, "app/page.tsx");
+        assert!(std::fs::read_to_string(source_path)
+            .unwrap()
+            .contains("<div className=\"client-mapped\"></div>"));
+        assert!(!std::fs::read_to_string(root.join("A.tsx"))
+            .unwrap()
+            .contains("client-mapped"));
+    }
+
+    #[test]
+    fn add_class_refills_an_existing_empty_literal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("Card.tsx"),
+            "export const Card = () => <div className=\"\"></div>;\n",
+        )
+        .unwrap();
+
+        insert_class(root, &classless_sig("div", None, &[]), "restored").unwrap();
+        let updated = std::fs::read_to_string(root.join("Card.tsx")).unwrap();
+        assert_eq!(
+            updated,
+            "export const Card = () => <div className=\"restored\"></div>;\n"
+        );
+        assert_eq!(updated.matches("className=").count(), 1);
+    }
+
+    #[test]
+    fn insert_rejects_when_no_classless_tag_exists() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        // The only <div> already has a class — a DOM <div> without one must be
+        // coming from elsewhere (a component, generated markup), so refuse.
+        std::fs::write(
+            root.join("A.tsx"),
+            "export const A = () => <div className=\"x\">hi</div>;\n",
+        )
+        .unwrap();
+
+        let err = insert_class(root, &classless_sig("div", None, &[]), "x").unwrap_err();
+        match err {
+            CommandError::Validation { reason, .. } => {
+                assert!(reason.contains("Couldn't find a <div>"), "got: {reason}");
+            }
+            other => panic!("expected Validation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn insert_uses_class_for_astro_and_matches_single_quote_style() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("index.astro"),
+            "---\nconst x = 1;\n---\n<section class=\"hero\">\n  <h1>Welcome to the site</h1>\n</section>\n",
+        )
+        .unwrap();
+        let loc = insert_class(root, &classless_sig("h1", None, &[]), "title").unwrap();
+        assert_eq!(loc.file, "index.astro");
+        let updated = std::fs::read_to_string(root.join("index.astro")).unwrap();
+        // Astro → `class`, double quotes (the file's dominant style).
+        assert!(updated.contains("<h1 class=\"title\">"), "got: {updated}");
+
+        // A static-HTML project whose attributes use single quotes keeps them.
+        let dir2 = tempfile::TempDir::new().unwrap();
+        let root2 = dir2.path();
+        std::fs::write(
+            root2.join("index.html"),
+            "<div id='a' data-role='main'>\n  <p>Some paragraph text</p>\n</div>\n",
+        )
+        .unwrap();
+        insert_class(root2, &classless_sig("p", None, &[]), "lead").unwrap();
+        let updated2 = std::fs::read_to_string(root2.join("index.html")).unwrap();
+        assert!(updated2.contains("<p class='lead'>"), "got: {updated2}");
+    }
+
+    #[test]
+    fn insert_handles_self_closing_tags() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("Pic.tsx"),
+            "export const Pic = () => <img src=\"/a.png\" alt=\"a\" />;\n",
+        )
+        .unwrap();
+        insert_class(root, &classless_sig("img", None, &[]), "rounded").unwrap();
+        let updated = std::fs::read_to_string(root.join("Pic.tsx")).unwrap();
+        assert!(
+            updated.contains("<img className=\"rounded\" src=\"/a.png\" alt=\"a\" />"),
+            "got: {updated}"
+        );
+    }
+
+    #[test]
+    fn classless_sites_skip_static_and_dynamic_class_and_comments() {
+        let src = r#"
+            export function C() {
+              return (
+                <div className="x">
+                  <div className={cn("a", b)}>y</div>
+                  {/* comment */}
+                  <div id="target">z</div>
+                </div>
+              );
+            }
+            // <!-- <div>in an HTML comment</div> --> is skipped in .html-style sources
+        "#;
+        let sites = find_classless_tag_sites(src, "div");
+        // Only the `id="target"` div has no class handling at all.
+        assert_eq!(sites.len(), 1);
+        let (insert_at, empty_value, _line) = sites[0];
+        assert!(empty_value.is_none());
+        assert_eq!(&src[insert_at - 4..insert_at + 12], "<div id=\"target\"");
+
+        let html = "<!-- <div>commented out</div> -->\n<div>real</div>\n";
+        assert_eq!(find_classless_tag_sites(html, "div").len(), 1);
+    }
+
+    #[test]
+    fn classless_sites_ignore_member_expression_components() {
+        // `<Select.Option>`'s parsed name is only the `select` prefix — must not
+        // be treated as a classless <select>.
+        let src = "export const C = () => <Select.Option value=\"1\">one</Select.Option>;\n";
+        assert!(find_classless_tag_sites(src, "select").is_empty());
+    }
+
+    #[test]
+    fn insert_rejects_markup_breaking_class_values() {
+        assert!(invalid_class_value(""));
+        assert!(invalid_class_value("   "));
+        assert!(invalid_class_value("a\"b"));
+        assert!(invalid_class_value("a'b"));
+        assert!(invalid_class_value("a<b"));
+        assert!(invalid_class_value("a{b}"));
+        assert!(invalid_class_value("a\\b"));
+        assert!(!invalid_class_value("mt-4 text-[oklch(0.62_0.18_39)]"));
+        assert!(!invalid_class_value("hover:bg-red-500/50"));
     }
 }

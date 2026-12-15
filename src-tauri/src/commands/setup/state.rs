@@ -3,7 +3,7 @@
 //! Functions for reading/writing the persisted AppState (setup_complete, default_agent, etc.)
 
 use super::{
-    is_force_onboarding_mode, is_mock_mode, read_app_state, write_app_state,
+    is_force_onboarding_mode, is_mock_mode, read_app_state, update_app_state,
     FORCE_ONBOARDING_COMPLETED,
 };
 use crate::errors::CommandError;
@@ -56,26 +56,76 @@ pub async fn mark_setup_complete() -> Result<(), CommandError> {
         .unwrap_or(0);
 
     // Read existing state to preserve other fields (e.g., compact_mode)
-    let mut state = read_app_state();
-    state.setup_complete = true;
-    state.setup_completed_at = Some(timestamp);
-
-    write_app_state(&state)?;
+    update_app_state(|state| {
+        state.setup_complete = true;
+        state.setup_completed_at = Some(timestamp);
+    })?;
     tracing::info!("Setup marked as complete");
     Ok(())
 }
 
-/// Clear setup complete flag (for testing/reset)
+/// Persist that the user brings their own agent ("Other" in the agent-led
+/// onboarding). Setup checks then treat the agent requirement as satisfied,
+/// so the user isn't redirected back to onboarding on every launch.
 #[tauri::command]
 #[tracing::instrument]
-pub async fn reset_setup_state() -> Result<(), CommandError> {
-    // Read existing state to preserve other fields (e.g., compact_mode)
-    let mut state = read_app_state();
-    state.setup_complete = false;
-    state.setup_completed_at = None;
+pub async fn set_external_agent_opt_in(enabled: bool) -> Result<(), CommandError> {
+    // Test modes: don't persist to disk (mirrors mark_setup_complete).
+    if is_force_onboarding_mode() || is_mock_mode() {
+        tracing::info!("Test mode: skipping external agent opt-in persistence");
+        return Ok(());
+    }
+    update_app_state(|state| state.external_agent = Some(enabled))?;
+    tracing::info!(enabled, "External agent opt-in persisted");
+    Ok(())
+}
 
-    write_app_state(&state)?;
-    tracing::info!("Setup state reset");
+/// Directory the guided onboarding agent runs in: the projects root
+/// (~/ShipStudio by default), created if missing — NOT the user's home.
+/// An agent scanning $HOME trips macOS TCC permission prompts (Photos,
+/// Desktop, Documents) attributed to Ship Studio, and the pending dialog
+/// freezes the scan mid-syscall, which reads as "the agent is stuck"
+/// (found in fresh-VM testing).
+#[tauri::command]
+#[tracing::instrument]
+pub async fn ensure_agent_workdir() -> Result<String, CommandError> {
+    match crate::utils::projects_root() {
+        Ok(root) => match std::fs::create_dir_all(&root) {
+            Ok(()) => return Ok(root.to_string_lossy().to_string()),
+            Err(e) => tracing::warn!("Failed to create {}: {e}", root.display()),
+        },
+        Err(e) => tracing::warn!("Failed to resolve projects root: {e}"),
+    }
+    // Never fall through to $HOME: the agent scanning the home folder trips
+    // macOS TCC permission prompts (Photos/Desktop/Documents) that freeze the
+    // scanning syscall. The OS temp dir is outside every protected folder.
+    Ok(std::env::temp_dir().to_string_lossy().to_string())
+}
+
+/// Valid default-host choices. Kept in sync with the onboarding hosting step.
+const VALID_HOSTS: &[&str] = &["vercel", "cloudflare"];
+
+/// Persist the workspace-wide default hosting provider chosen during
+/// onboarding. New projects default to this host.
+#[tauri::command]
+#[tracing::instrument]
+pub async fn set_default_host(host: String) -> Result<(), CommandError> {
+    if !VALID_HOSTS.contains(&host.as_str()) {
+        return Err(CommandError::Validation {
+            field: "host".to_string(),
+            reason: format!(
+                "unknown host `{host}` — expected one of: {}",
+                VALID_HOSTS.join(", ")
+            ),
+        });
+    }
+    // Test modes: don't persist to disk (mirrors mark_setup_complete).
+    if is_force_onboarding_mode() || is_mock_mode() {
+        tracing::info!(host, "Test mode: skipping default host persistence");
+        return Ok(());
+    }
+    update_app_state(|state| state.default_host = Some(host.clone()))?;
+    tracing::info!(host, "Default host persisted");
     Ok(())
 }
 
@@ -91,9 +141,7 @@ pub async fn get_default_agent_id() -> Option<String> {
 #[tauri::command]
 #[tracing::instrument]
 pub async fn set_default_agent_id(agent_id: String) -> Result<(), CommandError> {
-    let mut state = read_app_state();
-    state.default_agent_id = Some(agent_id.clone());
-    write_app_state(&state)?;
+    update_app_state(|state| state.default_agent_id = Some(agent_id.clone()))?;
     crate::agent::set_default_agent_cached(&agent_id);
     tracing::info!("Default agent set to: {}", agent_id);
     Ok(())

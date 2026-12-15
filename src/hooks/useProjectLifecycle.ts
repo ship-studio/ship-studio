@@ -2,7 +2,9 @@
  * Hook for project lifecycle operations — owns the dashboard ⇄ workspace
  * navigation, orchestrating every other subsystem on project open/close.
  *
- * `handleSelectProject` phases: monorepo workspace gate (pauses for picker) →
+ * `handleSelectProject` phases: external-project registration (fatal on
+ * refusal; must precede anything that validates the path, issue #319) →
+ * monorepo workspace gate (pauses for picker) →
  * claim navigation version + duplicate-open guard → save outgoing project's
  * terminal state + read auto-accept → show workspace IMMEDIATELY (server spins
  * up in background) → restore/seed terminal tabs → duplicate-window check +
@@ -40,6 +42,7 @@ import {
   getAutoAcceptMode,
   setAutoAcceptMode as setAutoAcceptModeApi,
   detectWorkspaces,
+  getCustomDevCommand,
   getWorkspaceSubpath,
   setWorkspaceSubpath,
 } from '../lib/project';
@@ -53,6 +56,7 @@ import {
 } from '../lib/external-projects';
 import { registerProjectSession } from '../lib/projectSessions';
 import { sessionRegistry } from '../lib/sessionRegistry';
+import { assignActiveWorkspaceToNewProject } from '../lib/accounts';
 import { getDefaultAgentId } from '../lib/agent';
 import {
   setWindowTitle,
@@ -60,18 +64,25 @@ import {
   findAndReservePort,
   getProjectWindow,
   focusWindowByLabel,
+  clearStoredAutoOpenProject,
+  markAutoOpenDismissed,
 } from '../lib/window';
 import { invoke } from '@tauri-apps/api/core';
 import { logger } from '../lib/logger';
 import { trackEvent, trackError, setActiveProject } from '../lib/analytics';
-import { asCommandError, formatCommandError } from '../lib/errors';
+import {
+  asCommandError,
+  describeProcessError,
+  formatCommandError,
+  isExpectedProjectImportRefusal,
+} from '../lib/errors';
+import { describeExitStatus, extractTerminalError } from '../lib/terminalDiagnostics';
 import { getProjectId } from '../lib/projectIdentity';
 import { startProjectSession, endProjectSession } from '../lib/session';
+import { basename } from '../lib/paths';
 
 import type { AppView } from '../lib/types';
-
-/** Preferred port for Next.js dev server (will find available port if taken) */
-const PREFERRED_DEV_SERVER_PORT = 3000;
+import { preferredPortForProject } from '../lib/ports';
 
 export interface UseProjectLifecycleParams {
   currentProject: Project | null;
@@ -92,7 +103,8 @@ export interface UseProjectLifecycleParams {
    *  a successful pnpm/npm install so a follow-up startServer actually spawns. */
   clearNeedsInstall: (projectPath: string) => void;
   // Terminal
-  pasteToActiveTerminal: (text: string) => void;
+  /** Returns false when no terminal is mounted yet. */
+  pasteToActiveTerminal: (text: string) => boolean;
   terminalTabs: Array<{ id: number; agentId: string; sessionId: string }>;
   activeTerminalTab: number;
   /** Seed a project's tab list from persisted backend state on first open. */
@@ -113,6 +125,7 @@ export interface UseProjectLifecycleParams {
   onPreviewReady: (projectPath: string) => void;
   // Layout
   setWorkspaceTab: (tab: 'preview' | 'branches' | 'prs') => void;
+  setIsPreviewHidden: (hidden: boolean) => void;
   resetLayout: () => void;
   // Integrations
   setProjectGitHubStatus: (status: ProjectGitHubStatus | null) => void;
@@ -145,6 +158,7 @@ export function useProjectLifecycle({
   startScreenshotInterval,
   onPreviewReady,
   setWorkspaceTab,
+  setIsPreviewHidden,
   resetLayout,
   setProjectGitHubStatus,
   clearProjectStatuses,
@@ -205,11 +219,10 @@ export function useProjectLifecycle({
   // Used to detect when a stale async handleSelectProject should stop modifying view state.
   const navigationVersionRef = useRef(0);
 
-  // Send prompt to Claude terminal
+  // Send prompt to the agent terminal. Returns false when there is no terminal
+  // yet — the workflow handoff retries on that.
   const sendToClaude = useCallback(
-    (prompt: string) => {
-      pasteToActiveTerminal(prompt);
-    },
+    (prompt: string): boolean => pasteToActiveTerminal(prompt),
     [pasteToActiveTerminal]
   );
 
@@ -258,7 +271,9 @@ export function useProjectLifecycle({
       // and a log so we notice. Don't toast: this is internal.
       trackError('workspace_gate_subpath_check', err, 'Dashboard');
       logger.error('[OpenProject] getWorkspaceSubpath failed; opening as-is', {
-        error: err instanceof Error ? err.message : String(err),
+        // Tauri rejections are plain objects — String(err) renders them as
+        // "[object Object]" (issue #283); asCommandError handles both shapes.
+        error: formatCommandError(asCommandError(err)),
       });
       return false;
     }
@@ -270,7 +285,7 @@ export function useProjectLifecycle({
     } catch (err) {
       trackError('workspace_gate_detect', err, 'Dashboard');
       logger.error('[OpenProject] detectWorkspaces failed; opening as-is', {
-        error: err instanceof Error ? err.message : String(err),
+        error: formatCommandError(asCommandError(err)),
       });
       return false;
     }
@@ -292,6 +307,47 @@ export function useProjectLifecycle({
     const windowLabel = getWindowLabel();
     const totalStart = performance.now();
     let stepStart = performance.now();
+
+    // Ensure external projects are registered BEFORE anything validates the
+    // path. Projects outside ~/ShipStudio can enter the app via session
+    // restore, URL params, or direct path — without this, all
+    // validate_project_path() calls would fail. A refusal is fatal: proceeding
+    // used to land the user in a broken workspace where every backend call
+    // toasted "Security error: path ... is outside the projects directory"
+    // with no way out (issue #266). Must also run before the monorepo gate:
+    // getWorkspaceSubpath validates the path too, so an unregistered external
+    // project would otherwise always fail its first-open gate check — skipping
+    // the workspace picker and logging a spurious security error (issue #319).
+    // Idempotent local config read/write, ~ms.
+    try {
+      const wasRegistered = await invoke<boolean>('ensure_external_project_registered', {
+        path: project.path,
+      });
+      if (wasRegistered) {
+        logger.info(`[OpenProject] Auto-registered external project: ${project.path}`);
+      }
+    } catch (e) {
+      logger.warn('[OpenProject] Failed to ensure external project registration', { error: e });
+      // Distinguish "the folder is gone" (moved/renamed/deleted outside the
+      // app — issue #365) from "the path isn't in an allowed location"; the
+      // "re-add via Select Project Folder" advice only fits the latter.
+      const errorMessage = formatCommandError(asCommandError(e));
+      const folderGone = errorMessage.includes('no longer exists');
+      // `ensure_external_project_registered` refuses paths that don't look like
+      // a project root — a by-design security guard the backend classifies
+      // Expected (issue #598).
+      const notAProject = errorMessage.includes('does not look like a project directory');
+      const message = folderGone
+        ? `Can't open "${project.name}" — its folder no longer exists. It may have been moved, renamed, or deleted outside Ship Studio.`
+        : `Can't open "${project.name}" — its folder isn't a recognized project location. Re-add it via "Select Project Folder".`;
+      // A folder deleted/moved outside the app, or a path the auto-register
+      // guard declines, is a user-caused environment state the backend already
+      // classifies Expected — info toast, NOT 'error': error toasts auto-file
+      // bug reports (issues #640/#752, same pattern as #535's import-refusal
+      // gating below). 'error' stays for genuine I/O failures.
+      showToast(message, folderGone || notAProject ? 'info' : 'error');
+      return;
+    }
 
     // Pre-flight monorepo gate: runs BEFORE we claim a navigation slot so
     // pausing for the picker doesn't bump the version counter or set the
@@ -337,7 +393,6 @@ export function useProjectLifecycle({
     startProjectSession();
 
     void trackEvent('project_opened', { $screen_name: 'Workspace' });
-    void trackEvent('project_session_started', { $screen_name: 'Workspace' });
     // The initial Workspace pageview is fired by useWorkspaceLayout's
     // workspaceTab effect once the resolved tab is known.
 
@@ -398,6 +453,8 @@ export function useProjectLifecycle({
     // their PTYs) down with it, killing background sessions. Dev servers
     // for fresh projects spin up asynchronously in the background while
     // the workspace is already visible.
+    setWorkspaceTab('preview');
+    setIsPreviewHidden(false);
     setCurrentProject(project);
     setCurrentPreviewPage('/');
     currentProjectPathRef.current = project.path;
@@ -481,7 +538,7 @@ export function useProjectLifecycle({
         } catch (focusError) {
           // Window no longer exists (stale data), proceed with opening locally
           logger.info(`[OpenProject] Window ${existingWindow} no longer exists, opening locally`, {
-            focusError: focusError instanceof Error ? focusError.message : String(focusError),
+            focusError: formatCommandError(asCommandError(focusError)),
           });
         }
       }
@@ -522,20 +579,6 @@ export function useProjectLifecycle({
       // duplicate-window detection already ran above and would have
       // focused the existing window. Logged for diagnostics.
       logger.warn('[OpenProject] Failed to register project session', { error: e });
-    }
-
-    // Ensure external projects are registered before any backend commands run.
-    // Projects outside ~/ShipStudio can enter the app via session restore, URL params,
-    // or direct path — without this, all validate_project_path() calls would fail.
-    try {
-      const wasRegistered = await invoke<boolean>('ensure_external_project_registered', {
-        path: project.path,
-      });
-      if (wasRegistered) {
-        logger.info(`[OpenProject] Auto-registered external project: ${project.path}`);
-      }
-    } catch (e) {
-      logger.warn('[OpenProject] Failed to ensure external project registration', { error: e });
     }
 
     // We never stop the outgoing project's dev server on switch — that's
@@ -585,9 +628,12 @@ export function useProjectLifecycle({
       return;
     }
 
-    // Load saved dev server port preference
+    // Load saved dev server port preference. Absent an explicit per-project
+    // setting, the preference is derived from the project path — every
+    // project preferring 3000 meant reservation order (not the project)
+    // decided who got which port, and any desync previewed the wrong server.
     stepStart = performance.now();
-    let preferredPort = PREFERRED_DEV_SERVER_PORT;
+    let preferredPort = preferredPortForProject(project.path);
     try {
       const savedPort = await invoke<number | null>('get_dev_server_port', {
         projectPath: project.path,
@@ -611,7 +657,8 @@ export function useProjectLifecycle({
     try {
       port = await findAndReservePort(project.path, preferredPort);
     } catch (error) {
-      logger.error('Failed to find and reserve port, using default', { error });
+      // Recoverable: we fall back to the preferred port — not a bug report.
+      logger.warn('Failed to find and reserve port, using default', { error });
     }
     // Kill any orphaned process on the newly reserved port — but only when
     // we aren't reusing a live server. Otherwise we'd kill the very
@@ -687,11 +734,17 @@ export function useProjectLifecycle({
       return;
     }
 
-    // Generic projects don't have a web preview — default to branches tab.
-    // We only force this for fresh starts; when reusing a pinned session we
-    // preserve whichever tab the user was on.
+    // Generic projects without a configured dev command don't have a web
+    // preview — default to branches tab. A generic project WITH a custom dev
+    // command (e.g. an Nx monorepo root running `nx serve`, issue #691) does
+    // get the Preview tab, so leave it on the default. We only force this for
+    // fresh starts; when reusing a pinned session we preserve whichever tab
+    // the user was on.
     if (!reuseIncomingServer && detectedType === 'generic') {
-      setWorkspaceTab('branches');
+      const customCmd = await getCustomDevCommand(project.path).catch(() => null);
+      if (!customCmd) {
+        setWorkspaceTab('branches');
+      }
     }
 
     setView('workspace');
@@ -729,7 +782,7 @@ export function useProjectLifecycle({
     } catch (err) {
       trackError('monorepo_pick_save', err, 'Dashboard');
       logger.error('[OpenProject] Failed to save workspace subpath', {
-        error: err instanceof Error ? err.message : String(err),
+        error: formatCommandError(asCommandError(err)),
       });
       showToast(
         `Couldn't save workspace pick: ${formatCommandError(asCommandError(err))}`,
@@ -752,10 +805,6 @@ export function useProjectLifecycle({
       args: ['install'],
     });
     setInstallTerminalExited(false);
-    void trackEvent('install_dependencies_started', {
-      package_manager: packageManager,
-      $screen_name: 'Workspace',
-    });
   };
 
   const handleCloseInstallTerminal = () => {
@@ -763,19 +812,52 @@ export function useProjectLifecycle({
     setInstallTerminalExited(false);
   };
 
-  const handleInstallTerminalExit = async (exitCode: number | null) => {
+  const handleInstallTerminalExit = async (exitCode: number | null, outputTail = '') => {
     const cfg = installTerminalConfig;
     if (!cfg) return;
     setInstallTerminalExited(true);
     // null = killed mid-run; treat as failure (don't auto-restart).
     if (exitCode !== 0) {
+      // The overlay terminal already collects the raw output tail — surface
+      // the actual npm/pnpm error instead of a bare exit code (issue #344).
+      // Home-dir paths are masked before the detail reaches analytics.
+      const detail = extractTerminalError(outputTail);
+      const scrubbedDetail = detail
+        ?.replace(/((?:\/Users|\/home|[A-Za-z]:[\\/]Users)[\\/])[^\\/\s]+/g, '$1~')
+        .slice(0, 300);
       void trackEvent('install_dependencies_failed', {
         package_manager: cfg.packageManager,
         exit_code: exitCode ?? -1,
+        error_detail: scrubbedDetail,
         $screen_name: 'Workspace',
       });
+      // describeExitStatus: abnormal Windows statuses (negative NTSTATUS /
+      // libuv codes, or their huge u32 wraps from older backends) render as
+      // hex instead of a nonsense number like 4294963238 (issue #622).
+      const exitDesc = describeExitStatus(exitCode);
+      // Classify the raw tail the same way the import/create flows classify
+      // their install failures. Recognized package-manager conditions (npm's
+      // ERESOLVE peer conflict, a corrupted pnpm store, pnpm's build-script
+      // gate, an expired npm login…) are properties of the project or the
+      // machine, not app bugs — an unconditional 'error' toast auto-files a
+      // bug report for every one of them (issues #717/#788).
+      const classified = describeProcessError(outputTail);
+      if (classified.expected) {
+        logger.warn('[Install] Install failed for a recognized reason', {
+          packageManager: cfg.packageManager,
+          exitCode,
+          detail: scrubbedDetail,
+        });
+        showToast(
+          `${classified.message} (Install exited with ${exitDesc} — the terminal has the full output.)`,
+          'info'
+        );
+        return; // keep overlay open so user can read stderr + close manually
+      }
       showToast(
-        `Install exited with code ${exitCode ?? 'null'}. Check the terminal for details.`,
+        detail
+          ? `Install exited with ${exitDesc}: ${detail} — check the terminal for the full output.`
+          : `Install exited with ${exitDesc}. Check the terminal for details.`,
         'error'
       );
       return; // keep overlay open so user can read stderr + close manually
@@ -794,9 +876,9 @@ export function useProjectLifecycle({
     try {
       await restartDevServer(cfg.projectPath);
     } catch (err) {
-      logger.error('[Install] Post-install dev server restart failed', {
-        error: err instanceof Error ? err.message : String(err),
-      });
+      const detail = formatCommandError(asCommandError(err));
+      logger.error('[Install] Post-install dev server restart failed', { error: detail });
+      showToast(`Installed, but the dev server didn't restart: ${detail}`, 'error');
     }
   };
 
@@ -818,7 +900,7 @@ export function useProjectLifecycle({
       }
     } catch (err) {
       logger.warn('[OpenProject] Cancel rollback failed', {
-        error: err instanceof Error ? err.message : String(err),
+        error: formatCommandError(asCommandError(err)),
       });
     }
   };
@@ -827,14 +909,17 @@ export function useProjectLifecycle({
     setShowCreateModal(true);
   };
 
-  const handleProjectCreated = (projectPath: string) => {
+  const handleProjectCreated = async (projectPath: string) => {
     setShowCreateModal(false);
-    const projectName = projectPath.split('/').pop() || 'project';
+    const projectName = basename(projectPath) || 'project';
     void trackEvent('project_created', {
       project_name: projectName,
       source: 'new',
       $screen_name: 'Create Project',
     });
+    // Tag the new project with the active Workspace at creation (awaited so its
+    // terminals/git pick up the right credentials on first open).
+    await assignActiveWorkspaceToNewProject(projectPath);
     void handleSelectProject({ name: projectName, path: projectPath, thumbnail: null });
   };
 
@@ -842,14 +927,15 @@ export function useProjectLifecycle({
     setImportView('picker');
   };
 
-  const handleProjectImported = (projectPath: string) => {
+  const handleProjectImported = async (projectPath: string) => {
     setImportView('none');
-    const projectName = projectPath.split('/').pop() || 'project';
+    const projectName = basename(projectPath) || 'project';
     void trackEvent('project_imported', {
       project_name: projectName,
       source: 'github',
       $screen_name: 'Import Project',
     });
+    await assignActiveWorkspaceToNewProject(projectPath);
     void handleSelectProject({ name: projectName, path: projectPath, thumbnail: null });
   };
 
@@ -858,22 +944,31 @@ export function useProjectLifecycle({
     try {
       const path = await registerExternalProject();
       if (path) {
-        const projectName = path.split('/').pop() || 'project';
+        const projectName = basename(path) || 'project';
         void trackEvent('project_imported', {
           project_name: projectName,
           source: 'local_folder',
           $screen_name: 'Import Project',
         });
+        await assignActiveWorkspaceToNewProject(path);
         void handleSelectProject({ name: projectName, path, thumbnail: null });
       }
     } catch (error) {
       trackError('local_folder_import', error, 'Dashboard');
       const message = formatCommandError(asCommandError(error));
-      logger.error('[ImportLocalFolder] failed', { error: message });
+      // register_external_project throws CommandError::Expected for by-design
+      // refusals of the user's folder pick (issue #416), but Expected serializes
+      // across IPC identically to Other, so re-check its known guidance phrases
+      // (shared list in lib/errors). Those get logger.warn — the user already
+      // sees an accurate toast, and logger.error would file a bug report for
+      // correct behavior (#518) — and an *info* toast: error toasts re-report
+      // through the toast telemetry pipeline too (#535).
+      const expectedRefusal = isExpectedProjectImportRefusal(message);
+      logger[expectedRefusal ? 'warn' : 'error']('[ImportLocalFolder] failed', { error: message });
       const friendly = message.includes('already registered')
         ? "This folder is already in Ship Studio. To work on a different workspace from the same folder, clone the repo again via 'Import from GitHub' (each clone is independent), or duplicate the folder on disk first."
         : message;
-      showToast(friendly, 'error');
+      showToast(friendly, expectedRefusal ? 'info' : 'error');
     }
   };
 
@@ -905,11 +1000,8 @@ export function useProjectLifecycle({
 
     // Mark that user explicitly went back to projects - this prevents auto-open from
     // firing again even after HMR reloads (survives page refresh)
-    const windowLabel = getWindowLabel();
-    const storageKey = `ship-studio-project-loaded-${windowLabel}`;
-    const dismissedKey = `ship-studio-auto-open-dismissed-${windowLabel}`;
-    sessionStorage.removeItem(storageKey);
-    sessionStorage.setItem(dismissedKey, 'true');
+    clearStoredAutoOpenProject();
+    markAutoOpenDismissed();
 
     // Bump navigation version so any in-flight handleSelectProject chain
     // sees it's been superseded.
@@ -966,6 +1058,57 @@ export function useProjectLifecycle({
     await restartDevServer(currentProject.path);
   };
 
+  // Re-entry guard: rapid double-activation (double click on the Preview tab)
+  // must not spawn two servers for the same project.
+  const startingDevServerRef = useRef(false);
+
+  /** Start the dev server on demand — used when the user selects the Preview
+   *  tab while nothing is running (e.g. after a manual stop or a crash).
+   *  Mirrors handleSelectProject's port steps but skips all navigation and
+   *  cleanup work that only applies to switching projects. No-op when a
+   *  server for this project is already tracked. */
+  const handleStartDevServer = async () => {
+    if (!currentProject || startingDevServerRef.current) return;
+    const path = currentProject.path;
+    if (isServerRunning(path)) return;
+    startingDevServerRef.current = true;
+    try {
+      let preferredPort = preferredPortForProject(path);
+      try {
+        const savedPort = await invoke<number | null>('get_dev_server_port', { projectPath: path });
+        if (savedPort && savedPort >= 1 && savedPort <= 65535) {
+          preferredPort = savedPort;
+        }
+      } catch {
+        // Fall back to derived default — metadata might not exist yet
+      }
+      let port = preferredPort;
+      try {
+        port = await findAndReservePort(path, preferredPort);
+      } catch (error) {
+        // Recoverable: we fall back to the preferred port — not a bug report.
+        logger.warn('[StartDevServer] Failed to reserve port, using default', { error });
+      }
+      // Kill any orphaned process on the reserved port so the fresh spawn
+      // can actually bind it.
+      try {
+        await Promise.race([
+          invoke('kill_port', { port }),
+          new Promise((resolve) => setTimeout(resolve, 3000)),
+        ]);
+      } catch {
+        // Ignore - port may already be free
+      }
+      setDevServerPort(port, path);
+      logger.info(`[StartDevServer] Starting dev server on port ${port} for ${path}`);
+      await startServerForProject(path, currentProject.name, port, getWindowLabel());
+    } catch (error) {
+      logger.error('[StartDevServer] Failed to start dev server', { error });
+    } finally {
+      startingDevServerRef.current = false;
+    }
+  };
+
   const handleGitHubStatusChange = () => {
     // Refresh project GitHub status after push/publish
     if (currentProject) {
@@ -1008,6 +1151,7 @@ export function useProjectLifecycle({
     handleImportLocalFolder,
     handleCreateProject,
     handleRestartDevServer,
+    handleStartDevServer,
     handleGitHubStatusChange,
     handlePreviewReady,
     sendToClaude,

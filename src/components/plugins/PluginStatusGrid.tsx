@@ -6,8 +6,11 @@
  * @module components/PluginStatusGrid
  */
 
-import type { PluginInfo } from '../../lib/plugins';
+import { supersededReason, type PluginInfo } from '../../lib/plugins';
 import type { LoadedPlugin } from '../../hooks/usePlugins';
+import { PuzzleIcon } from '@/components/icons';
+import { TextButton } from '../primitives/TextButton';
+import { ExtensionListRow } from './extension';
 
 export interface PluginStatusGridProps {
   plugins: PluginInfo[];
@@ -27,7 +30,6 @@ export interface PluginStatusGridProps {
 
 export function PluginStatusGrid({
   plugins,
-  loadedPlugins,
   togglingId,
   removingId,
   reloadingId,
@@ -43,60 +45,70 @@ export function PluginStatusGrid({
   return (
     <div className="plugins-list">
       {plugins.map((plugin) => {
-        const loaded = loadedPlugins.find((lp) => lp.info.manifest.id === plugin.manifest.id);
-        const ToolbarIcon = loaded?.module.slots['toolbar'];
+        // Superseded plugins are skipped at load, so this row is the only place
+        // a user finds out why one stopped doing anything.
+        const superseded = supersededReason(plugin.manifest.id);
 
         return (
-          <div key={plugin.manifest.id} className="plugin-row">
-            <div className="plugin-icon-container">{ToolbarIcon ? <ToolbarIcon /> : null}</div>
+          <ExtensionListRow
+            key={plugin.manifest.id}
+            className={`plugin-row${superseded ? ' is-superseded' : ''}`}
+          >
+            <div className="plugin-icon-container">
+              <PuzzleIcon size={14} />
+            </div>
             <div className="plugin-info">
               <div className="plugin-header">
                 <div>
                   <span className="plugin-name">
                     {plugin.manifest.name}
                     {plugin.is_dev && <span className="plugin-dev-badge">DEV</span>}
+                    {superseded && <span className="plugin-superseded-badge">Built in now</span>}
                   </span>
                   <span className="plugin-meta">
                     v{plugin.manifest.version}
                     {plugin.manifest.author && <> · {plugin.manifest.author}</>}
                   </span>
                 </div>
-                <button
-                  className={`plugin-toggle-btn ${plugin.enabled ? 'enabled' : ''}`}
-                  onClick={() => {
-                    onToggle(plugin.manifest.id, !plugin.enabled);
-                  }}
-                  disabled={togglingId === plugin.manifest.id}
-                  title={plugin.enabled ? 'Disable' : 'Enable'}
-                >
-                  {plugin.enabled ? 'On' : 'Off'}
-                </button>
+                {/* No toggle for a superseded plugin: it is skipped at load,
+                    so switching it on would change nothing and imply it had. */}
+                {!superseded && (
+                  <button
+                    className={`plugin-toggle-btn ${plugin.enabled ? 'enabled' : ''}`}
+                    onClick={() => {
+                      onToggle(plugin.manifest.id, !plugin.enabled);
+                    }}
+                    disabled={togglingId === plugin.manifest.id}
+                    title={plugin.enabled ? 'Disable' : 'Enable'}
+                  >
+                    {plugin.enabled ? 'On' : 'Off'}
+                  </button>
+                )}
               </div>
               {plugin.is_dev && plugin.local_path && (
                 <div className="plugin-local-path" title={plugin.local_path}>
                   {plugin.local_path}
                 </div>
               )}
-              <div className="plugin-desc">{plugin.manifest.description}</div>
+              <div className="plugin-desc">{superseded ?? plugin.manifest.description}</div>
               <div className="plugin-actions">
                 {plugin.is_dev ? (
                   <>
-                    <button
-                      className="plugin-action-link"
+                    <TextButton
                       onClick={() => onReloadDev(plugin.manifest.id)}
                       disabled={reloadingId === plugin.manifest.id}
                     >
                       {reloadingId === plugin.manifest.id ? 'Reloading...' : 'Reload'}
-                    </button>
-                    <button
-                      className="plugin-action-link plugin-action-danger"
+                    </TextButton>
+                    <TextButton
+                      variant="danger"
                       onClick={() => {
                         onUnlinkDev(plugin.manifest.id);
                       }}
                       disabled={unlinkingId === plugin.manifest.id}
                     >
                       {unlinkingId === plugin.manifest.id ? 'Unlinking...' : 'Unlink'}
-                    </button>
+                    </TextButton>
                   </>
                 ) : (
                   <>
@@ -107,14 +119,14 @@ export function PluginStatusGrid({
                       }
                       if (state === 'available') {
                         return (
-                          <button
-                            className="plugin-action-link plugin-action-update"
+                          <TextButton
+                            variant="accent"
                             onClick={() => {
                               onUpdate(plugin.manifest.id);
                             }}
                           >
                             Update available
-                          </button>
+                          </TextButton>
                         );
                       }
                       if (state === 'updating') {
@@ -124,30 +136,29 @@ export function PluginStatusGrid({
                         return <span className="plugin-action-status">Up to date</span>;
                       }
                       return (
-                        <button
-                          className="plugin-action-link"
+                        <TextButton
                           onClick={() => {
                             onCheckUpdate(plugin.manifest.id);
                           }}
                         >
                           Check for updates
-                        </button>
+                        </TextButton>
                       );
                     })()}
-                    <button
-                      className="plugin-action-link plugin-action-danger"
+                    <TextButton
+                      variant="danger"
                       onClick={() => {
                         onUninstall(plugin.manifest.id);
                       }}
                       disabled={removingId === plugin.manifest.id}
                     >
                       {removingId === plugin.manifest.id ? 'Removing...' : 'Remove'}
-                    </button>
+                    </TextButton>
                   </>
                 )}
               </div>
             </div>
-          </div>
+          </ExtensionListRow>
         );
       })}
     </div>

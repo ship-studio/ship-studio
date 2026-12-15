@@ -7,7 +7,7 @@
 use crate::commands::git::{load_project_metadata, save_project_metadata};
 use crate::errors::CommandError;
 use crate::types::Asset;
-use crate::utils::{resolve_workspace_path, validate_project_path};
+use crate::utils::{normalize_separators, resolve_workspace_path, validate_project_path};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -46,10 +46,16 @@ fn assets_root_dir(repo_root: &Path, workspace: &Path) -> PathBuf {
 
 /// Validates that an asset path is within the project's assets folder.
 /// Prevents path traversal attacks.
-fn validate_asset_path(root_dir: &Path, asset_path: &str) -> Result<PathBuf, String> {
+///
+/// Returns `CommandError` rather than `String`: `canonicalize_tagged`
+/// classifies a vanished folder as `Expected`, and a `String` hop collapsed it
+/// back to `Other`, auto-reporting it to telemetry (issue #831).
+fn validate_asset_path(root_dir: &Path, asset_path: &str) -> Result<PathBuf, CommandError> {
     // Check for obvious path traversal attempts
-    if asset_path.contains("..") {
-        return Err("Invalid path: path traversal not allowed".to_string());
+    if crate::utils::has_parent_dir_component(asset_path) {
+        return Err(CommandError::expected(
+            "Invalid path: path traversal not allowed",
+        ));
     }
 
     let full_path = root_dir.join(asset_path);
@@ -57,46 +63,67 @@ fn validate_asset_path(root_dir: &Path, asset_path: &str) -> Result<PathBuf, Str
     // Canonicalize to resolve any symlinks and ensure it's within the root.
     // For new files that don't exist yet, we need to check the parent
     let check_path = if full_path.exists() {
-        dunce::canonicalize(&full_path).map_err(|e| format!("Invalid path: {e}"))?
+        crate::utils::canonicalize_tagged(&full_path, "assets")?
     } else {
         // For non-existent paths, verify parent exists and is within the root
-        let parent = full_path
-            .parent()
-            .ok_or("Invalid path: no parent directory")?;
+        let parent = full_path.parent().ok_or_else(|| {
+            CommandError::from(format!(
+                "Invalid path {}: no parent directory",
+                full_path.display()
+            ))
+        })?;
         if !parent.exists() {
-            return Err("Parent directory does not exist".to_string());
+            return Err(CommandError::expected("Parent directory does not exist"));
         }
-        let canonical_parent =
-            dunce::canonicalize(parent).map_err(|e| format!("Invalid path: {e}"))?;
+        let canonical_parent = crate::utils::canonicalize_tagged(parent, "assets")?;
         let canonical_root = if root_dir.exists() {
-            dunce::canonicalize(root_dir).map_err(|e| format!("Invalid path: {e}"))?
+            crate::utils::canonicalize_tagged(root_dir, "assets")?
         } else {
-            return Err("Assets folder does not exist".to_string());
+            return Err(CommandError::expected("Assets folder does not exist"));
         };
         if !canonical_parent.starts_with(&canonical_root) {
-            return Err("Security error: path is outside the assets folder".to_string());
+            return Err(CommandError::expected(
+                "Security error: path is outside the assets folder",
+            ));
         }
         return Ok(full_path);
     };
 
-    let canonical_root = dunce::canonicalize(root_dir).map_err(|e| format!("Invalid path: {e}"))?;
+    let canonical_root = crate::utils::canonicalize_tagged(root_dir, "assets")?;
 
     if !check_path.starts_with(&canonical_root) {
-        return Err("Security error: path is outside the assets folder".to_string());
+        return Err(CommandError::expected(
+            "Security error: path is outside the assets folder",
+        ));
     }
 
     Ok(check_path)
 }
 
 /// Helper to convert a file path to Asset struct
-fn path_to_asset(path: &PathBuf, root_dir: &PathBuf) -> Result<Asset, String> {
-    let metadata = fs::metadata(path).map_err(|e| format!("Failed to read metadata: {e}"))?;
+fn path_to_asset(path: &PathBuf, root_dir: &PathBuf) -> Result<Asset, CommandError> {
+    // Returns `CommandError` directly (not `String`) so a macOS EPERM/TCC
+    // denial classifies as `Expected` all the way to the frontend —
+    // round-tripping through `String` first would lose that classification
+    // when it's rebuilt via the blanket `From<String>` impl (issue #886).
+    let metadata = fs::metadata(path)
+        .map_err(|e| crate::utils::classify_fs_error("read asset metadata", path, &e))?;
 
-    let relative_path = path
-        .strip_prefix(root_dir)
-        .map_err(|_| "Failed to get relative path")?
-        .to_string_lossy()
-        .to_string();
+    // Forward slashes on every OS: the Assets panel groups files into folders and
+    // renders breadcrumbs by splitting `path` on `/`. On Windows `to_string_lossy()`
+    // would hand back backslashes and flatten the tree. No-op on macOS/Linux.
+    let relative_path = normalize_separators(
+        &path
+            .strip_prefix(root_dir)
+            .map_err(|e| {
+                format!(
+                    "Failed to get path of {} relative to assets root {}: {e}",
+                    path.display(),
+                    root_dir.display()
+                )
+            })?
+            .to_string_lossy(),
+    );
 
     let modified_at = metadata
         .modified()
@@ -184,9 +211,8 @@ pub async fn set_assets_root(project_path: String, root: String) -> Result<Strin
 
     // Canonical containment check — the sanitizer blocks traversal lexically,
     // but symlinked folders could still escape the project.
-    let canonical_dir = dunce::canonicalize(&dir).map_err(|e| format!("Invalid path: {e}"))?;
-    let canonical_workspace =
-        dunce::canonicalize(&workspace).map_err(|e| format!("Invalid path: {e}"))?;
+    let canonical_dir = crate::utils::canonicalize_tagged(&dir, "assets")?;
+    let canonical_workspace = crate::utils::canonicalize_tagged(&workspace, "assets")?;
     if !canonical_dir.starts_with(&canonical_workspace) {
         return Err(("Security error: folder is outside the project".to_string()).into());
     }
@@ -244,7 +270,8 @@ pub async fn upload_asset(
     }
 
     // Validate filename
-    if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
+    if file_name.contains('/') || file_name.contains('\\') || file_name == ".." || file_name == "."
+    {
         return Err(("Invalid filename: path separators not allowed".to_string()).into());
     }
 
@@ -254,7 +281,7 @@ pub async fn upload_asset(
     } else {
         // Validate and resolve destination path
         let dest = destination.trim_start_matches('/');
-        if dest.contains("..") {
+        if crate::utils::has_parent_dir_component(dest) {
             return Err(("Invalid destination: path traversal not allowed".to_string()).into());
         }
         let dest_path = root_dir.join(dest);
@@ -268,10 +295,8 @@ pub async fn upload_asset(
     let file_path = dest_dir.join(&file_name);
 
     // Ensure final path is within the assets folder
-    let canonical_root =
-        dunce::canonicalize(&root_dir).map_err(|e| format!("Invalid path: {e}"))?;
-    let canonical_dest =
-        dunce::canonicalize(&dest_dir).map_err(|e| format!("Invalid path: {e}"))?;
+    let canonical_root = crate::utils::canonicalize_tagged(&root_dir, "assets")?;
+    let canonical_dest = crate::utils::canonicalize_tagged(&dest_dir, "assets")?;
     if !canonical_dest.starts_with(&canonical_root) {
         return Err(
             ("Security error: destination is outside the assets folder".to_string()).into(),
@@ -293,7 +318,7 @@ pub async fn upload_asset(
     // Write file
     fs::write(&file_path, file_data).map_err(|e| format!("Failed to write file: {e}"))?;
 
-    path_to_asset(&file_path, &root_dir).map_err(CommandError::from)
+    path_to_asset(&file_path, &root_dir)
 }
 
 /// Delete an asset
@@ -306,19 +331,29 @@ pub async fn delete_asset(project_path: String, asset_path: String) -> Result<()
     let full_path = validate_asset_path(&root_dir, &asset_path)?;
 
     // Double-check it's within the assets folder
-    let canonical_root =
-        dunce::canonicalize(&root_dir).map_err(|e| format!("Invalid path: {e}"))?;
-    let canonical_path =
-        dunce::canonicalize(&full_path).map_err(|e| format!("Invalid path: {e}"))?;
+    let canonical_root = crate::utils::canonicalize_tagged(&root_dir, "assets")?;
+    let canonical_path = crate::utils::canonicalize_tagged(&full_path, "assets")?;
     if !canonical_path.starts_with(&canonical_root) {
         return Err(("Security error: path is outside the assets folder".to_string()).into());
     }
 
-    if full_path.is_dir() {
-        fs::remove_dir_all(&full_path).map_err(|e| format!("Failed to delete directory: {e}"))?;
-    } else {
-        fs::remove_file(&full_path).map_err(|e| format!("Failed to delete file: {e}"))?;
-    }
+    // Robust deletes (read-only clearing + transient-lock retries): on Windows
+    // an antivirus scan or the Search indexer briefly holding the file failed a
+    // bare fs::remove_dir_all/remove_file with "Access is denied (os error 5)"
+    // (issue #696). Blocking work (chmod walk, retry sleeps up to ~8s) — keep
+    // it off the async runtime, mirroring delete_project.
+    let is_dir = full_path.is_dir();
+    tokio::task::spawn_blocking(move || {
+        if is_dir {
+            crate::utils::remove_dir_all_robust(&full_path)
+                .map_err(|e| format!("Failed to delete directory: {e}"))
+        } else {
+            crate::utils::remove_file_robust(&full_path)
+                .map_err(|e| format!("Failed to delete file: {e}"))
+        }
+    })
+    .await
+    .map_err(|e| format!("Asset deletion task failed: {e}"))??;
 
     Ok(())
 }
@@ -337,7 +372,7 @@ pub async fn rename_asset(
     let old_path = validate_asset_path(&root_dir, &asset_path)?;
 
     // Validate new name
-    if new_name.contains('/') || new_name.contains('\\') || new_name.contains("..") {
+    if new_name.contains('/') || new_name.contains('\\') || new_name == ".." || new_name == "." {
         return Err(("Invalid name: path separators not allowed".to_string()).into());
     }
 
@@ -352,9 +387,8 @@ pub async fn rename_asset(
     let new_path = parent.join(&new_name);
 
     // Check new path is still within the assets folder
-    let canonical_root =
-        dunce::canonicalize(&root_dir).map_err(|e| format!("Invalid path: {e}"))?;
-    let canonical_parent = dunce::canonicalize(parent).map_err(|e| format!("Invalid path: {e}"))?;
+    let canonical_root = crate::utils::canonicalize_tagged(&root_dir, "assets")?;
+    let canonical_parent = crate::utils::canonicalize_tagged(parent, "assets")?;
     if !canonical_parent.starts_with(&canonical_root) {
         return Err(("Security error: path is outside the assets folder".to_string()).into());
     }
@@ -367,7 +401,7 @@ pub async fn rename_asset(
     // Rename
     fs::rename(&old_path, &new_path).map_err(|e| format!("Failed to rename: {e}"))?;
 
-    path_to_asset(&new_path, &root_dir).map_err(CommandError::from)
+    path_to_asset(&new_path, &root_dir)
 }
 
 /// Create a folder in the assets folder
@@ -388,7 +422,7 @@ pub async fn create_asset_folder(
     }
 
     // Validate folder path
-    if folder_path.contains("..") {
+    if crate::utils::has_parent_dir_component(&folder_path) {
         return Err(("Invalid path: path traversal not allowed".to_string()).into());
     }
 
@@ -400,14 +434,12 @@ pub async fn create_asset_folder(
     let full_path = root_dir.join(folder_name);
 
     // Ensure it's within the assets folder
-    let canonical_root =
-        dunce::canonicalize(&root_dir).map_err(|e| format!("Invalid path: {e}"))?;
+    let canonical_root = crate::utils::canonicalize_tagged(&root_dir, "assets")?;
 
     // For the new folder, check parent is within the assets folder
     if let Some(parent) = full_path.parent() {
         if parent.exists() {
-            let canonical_parent =
-                dunce::canonicalize(parent).map_err(|e| format!("Invalid path: {e}"))?;
+            let canonical_parent = crate::utils::canonicalize_tagged(parent, "assets")?;
             if !canonical_parent.starts_with(&canonical_root) {
                 return Err(
                     ("Security error: path is outside the assets folder".to_string()).into(),
@@ -425,9 +457,135 @@ pub async fn create_asset_folder(
     Ok(())
 }
 
+/// Core of `export_asset`, factored out so it can be unit-tested against a
+/// temp directory (the command wrapper requires a real ShipStudio project
+/// path). Copies `asset_path` (relative to `root_dir`) to `destination`.
+fn export_asset_to(
+    root_dir: &Path,
+    asset_path: &str,
+    destination: &str,
+    overwrite: bool,
+) -> Result<String, CommandError> {
+    let source = validate_asset_path(root_dir, asset_path)?;
+
+    if !source.is_file() {
+        return Err(CommandError::Validation {
+            field: "asset_path".to_string(),
+            reason: "Only files can be downloaded".to_string(),
+        });
+    }
+
+    let dest = PathBuf::from(destination);
+    if !dest.is_absolute() {
+        return Err(CommandError::Validation {
+            field: "destination".to_string(),
+            reason: "Destination must be an absolute path".to_string(),
+        });
+    }
+
+    if dest.exists() {
+        // Never silently replace a file: the caller must opt in (the native
+        // save dialog has already asked the user to confirm replacement).
+        if !overwrite {
+            return Err(CommandError::Validation {
+                field: "destination".to_string(),
+                reason: "A file already exists at the destination".to_string(),
+            });
+        }
+        if dest.is_dir() {
+            return Err(CommandError::Validation {
+                field: "destination".to_string(),
+                reason: "Destination is a folder".to_string(),
+            });
+        }
+        // Copying a file onto itself truncates it — refuse instead.
+        let canonical_dest =
+            dunce::canonicalize(&dest).map_err(|e| format!("Invalid destination: {e}"))?;
+        if canonical_dest == source {
+            return Err(CommandError::Validation {
+                field: "destination".to_string(),
+                reason: "Destination is the same file as the asset".to_string(),
+            });
+        }
+    } else {
+        let parent = dest
+            .parent()
+            .ok_or("Invalid destination: no parent directory")?;
+        if !parent.exists() {
+            return Err(CommandError::Validation {
+                field: "destination".to_string(),
+                reason: "Destination folder does not exist".to_string(),
+            });
+        }
+    }
+
+    fs::copy(&source, &dest).map_err(|e| format!("Failed to export asset: {e}"))?;
+
+    Ok(dest.to_string_lossy().to_string())
+}
+
+/// Export (download) an asset: copy it out of the project's assets folder to a
+/// caller-supplied absolute destination path (chosen via a native save dialog).
+/// Returns the destination path that was written.
+#[tauri::command]
+#[tracing::instrument(fields(project = %project_path))]
+pub async fn export_asset(
+    project_path: String,
+    asset_path: String,
+    destination: String,
+    overwrite: bool,
+) -> Result<String, CommandError> {
+    let repo_root = validate_project_path(&project_path)?;
+    let project = resolve_workspace_path(&repo_root);
+    let root_dir = assets_root_dir(&repo_root, &project);
+
+    export_asset_to(&root_dir, &asset_path, &destination, overwrite)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #886: a permission-denied metadata read must classify as
+    /// `CommandError::Expected` with actionable guidance (via
+    /// `classify_fs_error`), not a bare `CommandError::Other` built from
+    /// `format!("Failed to read metadata: {e}")`. Assumes the test process
+    /// isn't running as root (root ignores the directory-permission bits
+    /// this test relies on).
+    #[test]
+    #[cfg(unix)]
+    fn path_to_asset_classifies_permission_denied_reads() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        // `fs::metadata` (a `stat`) needs no permission on the target file
+        // itself — only search (execute) permission on each directory in the
+        // path. So the restriction has to be on the *containing* directory,
+        // not the file, to make the underlying `stat` fail with EACCES.
+        let locked_dir = root.join("locked");
+        std::fs::create_dir_all(&locked_dir).unwrap();
+        let file = locked_dir.join("logo.png");
+        std::fs::write(&file, b"data").unwrap();
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let err = path_to_asset(&file, &root);
+
+        // Restore permissions so the tempdir can be cleaned up.
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = match err {
+            Ok(_) => panic!("a permission-denied metadata read must fail"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, CommandError::Expected { .. }),
+            "expected CommandError::Expected, got {err:?}"
+        );
+        let message = err.to_string();
+        assert!(message.contains("permission denied"), "got: {message}");
+        assert!(!message.contains("os error"), "got: {message}");
+    }
 
     #[test]
     fn sanitize_accepts_simple_and_nested_roots() {
@@ -495,5 +653,75 @@ mod tests {
 
         let dir = assets_root_dir(tmp.path(), tmp.path());
         assert_eq!(dir, tmp.path().join("public"));
+    }
+
+    /// Temp assets root containing `logo.png`, plus an empty output dir.
+    fn export_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("public");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("logo.png"), b"png-bytes").unwrap();
+        let out = tmp.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        (tmp, root, out)
+    }
+
+    #[test]
+    fn export_asset_copies_file_to_destination() {
+        let (_tmp, root, out) = export_fixture();
+        let dest = out.join("logo.png");
+
+        let written = export_asset_to(&root, "logo.png", &dest.to_string_lossy(), false).unwrap();
+
+        assert_eq!(written, dest.to_string_lossy());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"png-bytes");
+        // Source is untouched.
+        assert_eq!(std::fs::read(root.join("logo.png")).unwrap(), b"png-bytes");
+    }
+
+    #[test]
+    fn export_asset_rejects_path_traversal() {
+        let (tmp, root, out) = export_fixture();
+        std::fs::write(tmp.path().join("secret.txt"), b"secret").unwrap();
+        let dest = out.join("secret.txt");
+
+        let err = export_asset_to(&root, "../secret.txt", &dest.to_string_lossy(), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("traversal"), "unexpected error: {err}");
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn export_asset_refuses_existing_destination_without_overwrite() {
+        let (_tmp, root, out) = export_fixture();
+        let dest = out.join("logo.png");
+        std::fs::write(&dest, b"pre-existing").unwrap();
+
+        let err = export_asset_to(&root, "logo.png", &dest.to_string_lossy(), false).unwrap_err();
+        assert!(matches!(err, CommandError::Validation { .. }));
+        // Untouched without overwrite…
+        assert_eq!(std::fs::read(&dest).unwrap(), b"pre-existing");
+
+        // …replaced with overwrite.
+        export_asset_to(&root, "logo.png", &dest.to_string_lossy(), true).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"png-bytes");
+    }
+
+    #[test]
+    fn export_asset_rejects_relative_destination() {
+        let (_tmp, root, _out) = export_fixture();
+        let err = export_asset_to(&root, "logo.png", "relative/logo.png", false).unwrap_err();
+        assert!(matches!(err, CommandError::Validation { .. }));
+    }
+
+    #[test]
+    fn export_asset_rejects_directories() {
+        let (_tmp, root, out) = export_fixture();
+        std::fs::create_dir_all(root.join("images")).unwrap();
+        let dest = out.join("images");
+
+        let err = export_asset_to(&root, "images", &dest.to_string_lossy(), false).unwrap_err();
+        assert!(matches!(err, CommandError::Validation { .. }));
     }
 }

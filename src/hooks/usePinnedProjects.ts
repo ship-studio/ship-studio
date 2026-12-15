@@ -35,6 +35,8 @@ import {
 import { logger } from '../lib/logger';
 import { trackEvent } from '../lib/analytics';
 import { getProjectId } from '../lib/projectIdentity';
+import { basename } from '../lib/paths';
+import { worktreeDisplayName } from '../lib/worktrees';
 
 /** A pinned project as the rail wants to render it. */
 export interface PinnedProjectRow {
@@ -97,7 +99,7 @@ function buildRows(
     const snap = snapshotByPath.get(projectPath);
     return {
       projectPath,
-      fallbackName: lastPathSegment(projectPath),
+      fallbackName: worktreeDisplayName(projectPath) ?? lastPathSegment(projectPath),
       status: snap?.status ?? 'inactive',
       agentStatus: snap?.lastAgentStatus ?? 'idle',
       unreadCount: snap?.unreadCount ?? 0,
@@ -156,7 +158,7 @@ export function usePinnedProjects(currentProjectPath: string | null): UsePinnedP
       setPinnedPaths(updated);
       void trackEvent('project_pinned', {
         project_id: getProjectId(projectPath),
-        project_name: projectPath.split('/').pop() ?? projectPath,
+        project_name: basename(projectPath),
         pin_count: updated.length,
       });
     } catch (err) {
@@ -174,7 +176,7 @@ export function usePinnedProjects(currentProjectPath: string | null): UsePinnedP
       setPinnedPaths(updated);
       void trackEvent('project_unpinned', {
         project_id: getProjectId(projectPath),
-        project_name: projectPath.split('/').pop() ?? projectPath,
+        project_name: basename(projectPath),
         pin_count: updated.length,
       });
     } catch (err) {
@@ -190,7 +192,6 @@ export function usePinnedProjects(currentProjectPath: string | null): UsePinnedP
     try {
       const updated = await reorderPinsApi(orderedPaths);
       setPinnedPaths(updated);
-      void trackEvent('pins_reordered', { pin_count: updated.length });
     } catch (err) {
       logger.error('[usePinnedProjects] Failed to reorder pins', { error: String(err) });
       throw err;

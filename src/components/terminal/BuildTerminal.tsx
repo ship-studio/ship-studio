@@ -21,19 +21,25 @@ import { useEffect, useRef } from 'react';
 import { Terminal as XTerm } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
-import { WebglAddon } from '@xterm/addon-webgl';
+import { attachWebglRenderer } from '../../lib/terminalWebgl';
 import { createWebLinksAddon } from '../../lib/terminalLinks';
 import {
   openPtySession,
   attachPtySession,
-  writePtySession,
-  resizePtySession,
+  writePtySessionLogged,
+  resizePtySessionLogged,
+  detachPtySession,
   onPtySessionData,
   onPtySessionExit,
+  createAttachGate,
+  setPtySessionPaused,
 } from '../../lib/ptySession';
+import { createTerminalFlowControl } from '../../lib/terminalFlowControl';
 import { getTerminalGpuEnabled } from '../../lib/settings';
 import { loadNerdFonts } from '../../lib/fonts';
 import { logger } from '../../lib/logger';
+import { asCommandError, formatCommandError } from '../../lib/errors';
+import { createTerminalOptions } from './terminalTheme';
 import '@xterm/xterm/css/xterm.css';
 
 interface BuildTerminalProps {
@@ -88,22 +94,14 @@ export function BuildTerminal({
     const container = containerRef.current;
     if (!container) return;
     let cancelled = false;
+    // Set once openPtySession resolves — resize calls before that would hit
+    // the backend's "unknown session" guard (issue #261).
+    let sessionOpened = false;
     const disposers: Array<() => void> = [];
 
     const term = new XTerm({
-      fontFamily: '"JetBrainsMono NF", Menlo, Monaco, "Courier New", monospace',
-      fontSize: 12,
-      lineHeight: 1.2,
-      cursorBlink: true,
-      cursorStyle: 'bar',
-      scrollback: 5000,
+      ...createTerminalOptions('build'),
       allowProposedApi: true,
-      theme: {
-        background: '#1e1e1e',
-        foreground: '#cccccc',
-        cursor: '#ffffff',
-        selectionBackground: '#3a3d41',
-      },
     });
     const fit = new FitAddon();
     const unicode11 = new Unicode11Addon();
@@ -128,17 +126,14 @@ export function BuildTerminal({
     });
 
     // GPU renderer, gated by the same user setting Terminal honors.
+    // attachWebglRenderer keeps the addon loaded only while the pane has
+    // layout — a zero-size/hidden pane made the glyph atlas throw from
+    // getImageData (issue #383).
     void (async () => {
       if (cancelled) return;
       const gpuEnabled = await getTerminalGpuEnabled();
       if (cancelled || !gpuEnabled) return;
-      try {
-        const webgl = new WebglAddon();
-        webgl.onContextLoss(() => webgl.dispose());
-        term.loadAddon(webgl);
-      } catch {
-        /* canvas fallback */
-      }
+      disposers.push(attachWebglRenderer(term, container));
     })();
 
     // Initial fit after layout settles; focus is owned by the isActive effect.
@@ -156,11 +151,16 @@ export function BuildTerminal({
 
     // User keystrokes → PTY (this is what makes prompts answerable).
     const inputDisposable = term.onData((data) => {
-      void writePtySession(sessionId, data);
+      writePtySessionLogged(sessionId, data);
     });
     disposers.push(() => inputDisposable.dispose());
 
-    // Open (idempotent) → attach (replay ring buffer) → subscribe to live feed.
+    // Open (idempotent) → subscribe to live feed → attach (replay ring
+    // buffer, then flush the gate). Subscribing BEFORE attaching matters:
+    // Tauri drops events with no registered listener, so the old
+    // attach-then-subscribe order could lose a chunk emitted between the
+    // snapshot and the subscription (issue #156). The offset gate drops the
+    // chunks the snapshot already covers, so nothing double-writes either.
     void (async () => {
       try {
         await openPtySession({
@@ -169,52 +169,98 @@ export function BuildTerminal({
           args: ['-lic', command],
           cwd,
           env: {},
-          cols: term.cols,
-          rows: term.rows,
+          // Clamp: spawning before layout settles can report 0-size, and a
+          // 0-size ConPTY produces no output at all (the backend clamps
+          // too; this keeps xterm and the PTY in agreement).
+          cols: Math.max(term.cols, 2),
+          rows: Math.max(term.rows, 2),
           projectPath: cwd,
         });
+        sessionOpened = true;
         if (cancelled) return;
+        // Layout may have settled while the open was in flight (those resize
+        // callbacks were skipped) — sync the PTY to the current size once.
+        resizePtySessionLogged(sessionId, Math.max(term.cols, 2), Math.max(term.rows, 2));
+
+        // A build is the single most likely thing in the app to outrun
+        // xterm's parser — a verbose bundler can emit megabytes in a second.
+        // Pace it (issue #910); without this xterm eventually discards output
+        // and the error the user is looking for is the part that vanishes.
+        const flow = createTerminalFlowControl(term, {
+          onPause: () => setPtySessionPaused(sessionId, true),
+          onResume: () => setPtySessionPaused(sessionId, false),
+        });
+        disposers.push(() => flow.dispose());
+
+        const gate = createAttachGate((bytes) => {
+          flow.write(bytes);
+          emitOutput(bytes);
+        });
+        const unlistenData = await onPtySessionData(sessionId, (bytes, offset) => {
+          if (cancelled) return;
+          gate.push(offset, bytes);
+        });
+        disposers.push(() => void unlistenData());
+
+        // Exit is parked until the snapshot replay so onOutput consumers see
+        // the build's final output before its exit classification.
+        let gateOpen = false;
+        let pendingExit: number | null = null;
+        let exitEventSeen = false;
+        const unlistenExit = await onPtySessionExit(sessionId, (exitCode) => {
+          if (cancelled) return;
+          exitEventSeen = true;
+          if (!gateOpen) {
+            pendingExit = exitCode;
+            return;
+          }
+          onExitRef.current?.(exitCode);
+        });
+        disposers.push(() => void unlistenExit());
 
         const attach = await attachPtySession(sessionId);
         if (cancelled) return;
         if (attach.buffer.length > 0) {
-          term.write(attach.buffer);
+          flow.write(attach.buffer);
           emitOutput(attach.buffer);
         }
-        // If it already exited before we attached, surface that immediately.
-        if (!attach.alive && attach.exitCode !== null) onExitRef.current?.(attach.exitCode);
-
-        const unlistenData = await onPtySessionData(sessionId, (bytes) => {
-          if (cancelled) return;
-          term.write(bytes);
-          emitOutput(bytes);
-        });
-        disposers.push(() => void unlistenData());
-
-        const unlistenExit = await onPtySessionExit(sessionId, (exitCode) => {
-          if (!cancelled) onExitRef.current?.(exitCode);
-        });
-        disposers.push(() => void unlistenExit());
+        gateOpen = true;
+        gate.open(attach.endOffset);
+        if (pendingExit !== null) {
+          onExitRef.current?.(pendingExit);
+        } else if (!attach.alive && attach.exitCode !== null && !exitEventSeen) {
+          // It exited before we even subscribed — surface that immediately.
+          onExitRef.current?.(attach.exitCode);
+        }
       } catch (err) {
         if (!cancelled) {
           logger.error('[BuildTerminal] failed to start build session', {
-            error: err instanceof Error ? err.message : String(err),
+            error: formatCommandError(asCommandError(err)),
           });
-          term.write(`\r\n\x1b[31mFailed to start build: ${String(err)}\x1b[0m\r\n`);
+          term.write(
+            `\r\n\x1b[31mFailed to start build: ${formatCommandError(asCommandError(err))}\x1b[0m\r\n`
+          );
         }
       }
     })();
 
+    // ResizeObserver fires an initial callback within a frame of observe(),
+    // while openPtySession is a real IPC round-trip — an unguarded resize can
+    // reach the backend before the session exists in its registry, producing
+    // "unknown session" (issue #261). Mirror Terminal.tsx's opened-guard.
     const resizeObserver = new ResizeObserver(() => {
       if (cancelled) return;
       safeFit();
-      void resizePtySession(sessionId, term.cols, term.rows);
+      if (sessionOpened) {
+        resizePtySessionLogged(sessionId, term.cols, term.rows);
+      }
     });
     resizeObserver.observe(container);
 
     return () => {
       cancelled = true;
       resizeObserver.disconnect();
+      void detachPtySession(sessionId);
       for (const dispose of disposers) {
         try {
           dispose();

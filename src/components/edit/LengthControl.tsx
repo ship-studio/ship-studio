@@ -1,12 +1,14 @@
 /**
- * Sizing control (width / height / max-width / min-height). A single free-form
- * field that accepts a Tailwind keyword (`full`, `screen`, `auto`), a fraction
- * (`1/2`), a scale step (`64`), or any CSS length (`480px`, `clamp(…)` → `w-[…]`),
- * with a datalist of common presets for discoverability. Always prefers the named
- * token, falling back to an arbitrary value only when off-scale.
+ * Sizing control (width / height / min/max variants). The ValueField primitive
+ * keeps the editable magnitude separate from its unit while still accepting a
+ * complete pasted value (`480px`) and CSS keywords/functions.
  */
 
-import { useId, useState } from 'react';
+import {
+  ValueField,
+  type ValueFieldOption,
+  type ValueFieldVariable,
+} from '../primitives/ValueField';
 import { ResettableLabel } from './ResettableLabel';
 import {
   lengthValue,
@@ -22,42 +24,63 @@ interface Props {
   label: string;
   prefix: string;
   css: string;
+  valueType: 'size' | 'min-size' | 'max-size';
   currentClass: string;
   layer: LayerContext;
+  variables?: ValueFieldVariable[];
   onApplyEnum: (token: string, style: Record<string, string>) => void;
   onReset: (spec: ResetSpec) => void;
+}
+
+const CONTENT_KEYWORDS: ValueFieldOption[] = [
+  { value: 'min', label: 'MIN CONTENT', kind: 'keyword' },
+  { value: 'max', label: 'MAX CONTENT', kind: 'keyword' },
+  { value: 'fit', label: 'FIT CONTENT', kind: 'keyword' },
+];
+
+/** The sizing presets (`full`, `screen`, `1/2`…) offered in the field's picker —
+ *  `parseLengthInput` turns each into its named Tailwind token (`w-full`, `w-1/2`)
+ *  rather than an arbitrary value. */
+function presetKeywords(valueType: Props['valueType']): ValueFieldOption[] {
+  return LENGTH_PRESETS.filter((preset) =>
+    valueType === 'max-size' ? preset !== 'auto' : true
+  ).map((preset) => ({
+    value: preset,
+    // Words read as units in the picker (AUTO, FULL); fractions stay literal.
+    label: /^[a-z]+$/.test(preset) ? preset.toUpperCase() : preset,
+    kind: 'keyword' as const,
+  }));
+}
+
+function keywordsFor(valueType: Props['valueType']): ValueFieldOption[] {
+  if (valueType === 'max-size') {
+    return [
+      { value: 'none', label: 'NONE', kind: 'keyword' },
+      ...presetKeywords(valueType),
+      ...CONTENT_KEYWORDS,
+    ];
+  }
+  return [...presetKeywords(valueType), ...CONTENT_KEYWORDS];
 }
 
 export function LengthControl({
   label,
   prefix,
   css,
+  valueType,
   currentClass,
   layer,
+  variables,
   onApplyEnum,
   onReset,
 }: Props) {
   const { value, definedAt } = readLayer(currentClass, layer, (s) => lengthValue(s, prefix));
   const display = value ?? '';
-  const listId = useId();
-
-  const [text, setText] = useState(display);
-  const [lastDisplay, setLastDisplay] = useState(display);
-  const [invalid, setInvalid] = useState(false);
-  // Sync the field when the value changes externally (reselect, breakpoint switch).
-  if (display !== lastDisplay && !invalid) {
-    setLastDisplay(display);
-    setText(display);
-  }
-
-  const commit = () => {
-    if (text.trim() === '') return true; // empty = leave unset (no-op)
-    const parsed = parseLengthInput(text, prefix, css);
+  const commit = (next: string) => {
+    const parsed = parseLengthInput(next, prefix, css);
     if (parsed.kind === 'invalid') {
-      setInvalid(true);
       return false;
     }
-    setInvalid(false);
     onApplyEnum(parsed.token, { [css]: parsed.css });
     return true;
   };
@@ -70,40 +93,21 @@ export function LengthControl({
         active={layer.bp}
         onReset={() => onReset(lengthResetSpec(prefix, css))}
       />
-      <input
-        className={`ss-edit-panel__text${invalid ? ' ss-edit-panel__num--invalid' : ''}`}
+      <ValueField
+        className="ss-edit-panel__text"
+        variant="length"
+        keywords={keywordsFor(valueType)}
+        variables={variables}
+        value={display}
+        onCommit={commit}
+        // Sizes have no meaning below zero — arrow-stepping stops at 0 instead of
+        // committing `-1px`, which the parser rejects.
+        min={0}
         inputMode="text"
-        autoCorrect="off"
-        autoCapitalize="off"
-        spellCheck={false}
-        list={listId}
         aria-label={label}
-        aria-invalid={invalid}
-        placeholder="auto"
-        title={
-          invalid ? 'Use a keyword (full, auto), fraction (1/2), or length (480px, 50%)' : label
-        }
-        value={text}
-        onChange={(e) => {
-          setText(e.target.value);
-          if (invalid) setInvalid(false);
-        }}
-        onFocus={(e) => e.target.select()}
-        onBlur={() => {
-          if (!commit()) {
-            setText(display);
-            setInvalid(false);
-          }
-        }}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' && commit()) e.currentTarget.blur();
-        }}
+        placeholder={valueType === 'max-size' ? 'none' : 'auto'}
+        title={label}
       />
-      <datalist id={listId}>
-        {LENGTH_PRESETS.map((p) => (
-          <option key={p} value={p} />
-        ))}
-      </datalist>
     </div>
   );
 }

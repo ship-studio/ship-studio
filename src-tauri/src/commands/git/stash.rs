@@ -3,12 +3,11 @@
 use crate::cache::GIT_CACHE;
 use crate::errors::CommandError;
 use crate::types::RestoreResult;
-use crate::utils::{create_command, validate_project_path};
+use crate::utils::validate_project_path;
 use tracing::{info, instrument, warn};
 
 use super::{
     get_current_branch_sync, git_has_any_changes, git_stage_and_commit, load_project_metadata,
-    save_project_metadata,
 };
 
 /// Get stash info for a project (if any auto-stash exists)
@@ -22,59 +21,50 @@ pub async fn get_stash_info(
     Ok(metadata.stash_info)
 }
 
-/// Manually apply and clear the auto-stash
+/// Stash all current changes (tracked + untracked) so the working tree is clean.
+///
+/// Used by "Stash & create branch": the user has uncommitted changes that would
+/// be clobbered by branching off a different base, and chose to set them aside.
+/// This is a plain `git stash` (NOT the metadata-tracked auto-stash that switch
+/// uses), so the user restores it manually with `git stash pop`. Returns true if
+/// something was stashed, false if the tree was already clean.
 #[tauri::command]
 #[tracing::instrument(fields(project = %project_path))]
-pub async fn apply_stash(project_path: String) -> Result<bool, CommandError> {
+pub async fn stash_changes(project_path: String) -> Result<bool, CommandError> {
     let validated_path = validate_project_path(&project_path)?;
 
-    let pop_output = create_command("git")
-        .args(["stash", "pop"])
-        .current_dir(&validated_path)
-        .output()
-        .map_err(|e| e.to_string())?;
+    // `stash push` writes the index just like add/commit/checkout, so it can
+    // lose the .git lock race against the background snapshot watcher or any
+    // agent CLI running git — retry on contention the same way
+    // git_stage_and_commit/discard_changes do (issues #377/#597/#820).
+    let output = crate::utils::output_retrying_index_lock(|| {
+        crate::utils::git_command_in(&validated_path)?
+            .args([
+                "stash",
+                "push",
+                "--include-untracked",
+                "-m",
+                "Ship Studio: set aside before creating a branch",
+            ])
+            .output()
+            .map_err(CommandError::from)
+    })?;
 
-    if pop_output.status.success() {
-        // Clear stash info from metadata
-        let mut metadata = load_project_metadata(&validated_path);
-        metadata.stash_info = None;
-        if let Err(e) = save_project_metadata(&validated_path, &metadata) {
-            warn!("Failed to save project metadata after stash apply: {}", e);
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // "could not write index", OOM, unaccepted Xcode license… — git
+        // itself can't work here; environment, not malfunction (issue #861).
+        if let Some(gap) = crate::utils::git_environment_gap(&stderr) {
+            warn!(error = %stderr.trim(), "git blocked by an environment gap while stashing");
+            return Err(gap);
         }
-        // Invalidate status cache after applying stash
-        GIT_CACHE.invalidate_status(&project_path);
-        Ok(true)
-    } else {
-        let stderr = String::from_utf8_lossy(&pop_output.stderr);
-        Err((format!("Failed to apply stash: {stderr}")).into())
-    }
-}
-
-/// Drop the auto-stash without applying
-#[tauri::command]
-#[tracing::instrument(fields(project = %project_path))]
-pub async fn drop_stash(project_path: String) -> Result<bool, CommandError> {
-    let validated_path = validate_project_path(&project_path)?;
-
-    let drop_output = create_command("git")
-        .args(["stash", "drop"])
-        .current_dir(&validated_path)
-        .output()
-        .map_err(|e| e.to_string())?;
-
-    // Clear stash info from metadata regardless of drop success
-    let mut metadata = load_project_metadata(&validated_path);
-    metadata.stash_info = None;
-    if let Err(e) = save_project_metadata(&validated_path, &metadata) {
-        warn!("Failed to save project metadata after stash drop: {}", e);
+        return Err((format!("Failed to stash changes: {stderr}")).into());
     }
 
-    if drop_output.status.success() {
-        Ok(true)
-    } else {
-        // Stash might already be gone, still clear metadata
-        Ok(false)
-    }
+    GIT_CACHE.invalidate_status(&project_path);
+    // `git stash` with nothing to save exits 0 and prints "No local changes…".
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(!stdout.contains("No local changes"))
 }
 
 // ============ Backup Commands ============
@@ -92,14 +82,13 @@ pub async fn get_backups(
     info!(limit, "Getting backups");
 
     // Format: hash|full_hash|message|timestamp|relative_time
-    let output = create_command("git")
+    let output = crate::utils::git_command_in(&validated_path)?
         .args([
             "--no-pager",
             "log",
             &format!("-{limit}"),
             "--format=%h|%H|%s|%ct|%cr",
         ])
-        .current_dir(&validated_path)
         .output()
         .map_err(|e| e.to_string())?;
 
@@ -152,9 +141,8 @@ pub async fn restore_backup(
     };
 
     // Get the commit message of the target backup
-    let msg_output = create_command("git")
+    let msg_output = crate::utils::git_command_in(&validated_path)?
         .args(["--no-pager", "log", "-1", "--format=%s", &commit_hash])
-        .current_dir(&validated_path)
         .output()
         .map_err(|e| e.to_string())?;
 
@@ -170,14 +158,22 @@ pub async fn restore_backup(
     let has_changes = git_has_any_changes(&validated_path)?;
     if has_changes {
         info!("Stashing current changes");
-        let stash_output = create_command("git")
-            .args(["stash", "push", "-m", "Auto-stash before restore"])
-            .current_dir(&validated_path)
-            .output()
-            .map_err(|e| e.to_string())?;
+        // Index-lock retry on every mutating step of the restore, same as the
+        // commit/discard paths — a snapshot-watcher collision here aborted the
+        // whole restore halfway (issue #820).
+        let stash_output = crate::utils::output_retrying_index_lock(|| {
+            crate::utils::git_command_in(&validated_path)?
+                .args(["stash", "push", "-m", "Auto-stash before restore"])
+                .output()
+                .map_err(CommandError::from)
+        })?;
 
         if !stash_output.status.success() {
             let stderr = String::from_utf8_lossy(&stash_output.stderr);
+            if let Some(gap) = crate::utils::git_environment_gap(&stderr) {
+                warn!(error = %stderr.trim(), "git blocked by an environment gap while stashing");
+                return Err(gap);
+            }
             return Err((format!("Failed to stash changes: {stderr}")).into());
         }
     }
@@ -186,33 +182,31 @@ pub async fn restore_backup(
     let branch_name = format!("restore-{short_hash}");
 
     // Check if branch already exists and delete it if so
-    let branch_exists = create_command("git")
+    let branch_exists = crate::utils::git_command_in(&validated_path)?
         .args(["rev-parse", "--verify", &branch_name])
-        .current_dir(&validated_path)
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
 
     if branch_exists {
         // Delete the existing branch
-        let _ = create_command("git")
+        let _ = crate::utils::git_command_in(&validated_path)?
             .args(["branch", "-D", &branch_name])
-            .current_dir(&validated_path)
             .output();
     }
 
-    let create_output = create_command("git")
-        .args(["checkout", "-b", &branch_name])
-        .current_dir(&validated_path)
-        .output()
-        .map_err(|e| e.to_string())?;
+    let create_output = crate::utils::output_retrying_index_lock(|| {
+        crate::utils::git_command_in(&validated_path)?
+            .args(["checkout", "-b", &branch_name])
+            .output()
+            .map_err(CommandError::from)
+    })?;
 
     if !create_output.status.success() {
         // Restore stash if we created one
         if has_changes {
-            if let Err(e) = create_command("git")
+            if let Err(e) = crate::utils::git_command_in(&validated_path)?
                 .args(["stash", "pop"])
-                .current_dir(&validated_path)
                 .output()
             {
                 warn!(
@@ -226,17 +220,17 @@ pub async fn restore_backup(
     }
 
     // 3. Checkout all files from the target commit
-    let checkout_output = create_command("git")
-        .args(["checkout", &commit_hash, "--", "."])
-        .current_dir(&validated_path)
-        .output()
-        .map_err(|e| e.to_string())?;
+    let checkout_output = crate::utils::output_retrying_index_lock(|| {
+        crate::utils::git_command_in(&validated_path)?
+            .args(["checkout", &commit_hash, "--", "."])
+            .output()
+            .map_err(CommandError::from)
+    })?;
 
     if !checkout_output.status.success() {
         // Switch back to original branch and restore stash
-        if let Err(e) = create_command("git")
+        if let Err(e) = crate::utils::git_command_in(&validated_path)?
             .args(["checkout", &current_branch])
-            .current_dir(&validated_path)
             .output()
         {
             warn!(
@@ -244,17 +238,15 @@ pub async fn restore_backup(
                 e
             );
         }
-        if let Err(e) = create_command("git")
+        if let Err(e) = crate::utils::git_command_in(&validated_path)?
             .args(["branch", "-D", &branch_name])
-            .current_dir(&validated_path)
             .output()
         {
             warn!("Failed to delete restore branch during recovery: {}", e);
         }
         if has_changes {
-            if let Err(e) = create_command("git")
+            if let Err(e) = crate::utils::git_command_in(&validated_path)?
                 .args(["stash", "pop"])
-                .current_dir(&validated_path)
                 .output()
             {
                 warn!("Failed to restore stash during recovery: {}", e);
@@ -264,16 +256,19 @@ pub async fn restore_backup(
         return Err((format!("Failed to restore files: {stderr}")).into());
     }
 
-    // 4. Stage and commit the restored files
+    // 4. Stage and commit the restored files. Self-heal a missing
+    // user.name/user.email from the gh CLI identity first, mirroring
+    // commit_changes/publishing/conflicts — without it the restore commit dies
+    // on git's "Please tell me who you are" (issue #679, same class as #276).
+    let _ = crate::commands::github::ensure_git_identity(&validated_path);
     let commit_message = format!("Restore to: {target_message}");
     let committed = git_stage_and_commit(&validated_path, &commit_message)?;
 
     if !committed {
         // No changes means we're already at this state
         // Switch back to original branch and clean up
-        if let Err(e) = create_command("git")
+        if let Err(e) = crate::utils::git_command_in(&validated_path)?
             .args(["checkout", &current_branch])
-            .current_dir(&validated_path)
             .output()
         {
             warn!(
@@ -281,17 +276,15 @@ pub async fn restore_backup(
                 e
             );
         }
-        if let Err(e) = create_command("git")
+        if let Err(e) = crate::utils::git_command_in(&validated_path)?
             .args(["branch", "-D", &branch_name])
-            .current_dir(&validated_path)
             .output()
         {
             warn!("Failed to delete restore branch after no-op restore: {}", e);
         }
         if has_changes {
-            if let Err(e) = create_command("git")
+            if let Err(e) = crate::utils::git_command_in(&validated_path)?
                 .args(["stash", "pop"])
-                .current_dir(&validated_path)
                 .output()
             {
                 warn!("Failed to restore stash after no-op restore: {}", e);
@@ -302,9 +295,8 @@ pub async fn restore_backup(
 
     // 5. Push the new branch to remote
     info!("Pushing restore branch");
-    let push_output = create_command("git")
+    let push_output = crate::utils::git_command_in(&validated_path)?
         .args(["push", "-u", "origin", &branch_name])
-        .current_dir(&validated_path)
         .output()
         .map_err(|e| e.to_string())?;
 
@@ -322,4 +314,27 @@ pub async fn restore_backup(
         branch_name,
         commit_message,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CommandError;
+
+    /// Every `git` spawn in this file maps its `io::Error` with
+    /// `CommandError::from`, never by hand-constructing `CommandError::Io`.
+    /// Six copy-pasted `map_err(|e| CommandError::Io { … })` blocks bypassed
+    /// the `From` impl's `windows_out_of_memory` classification, so a Windows
+    /// paging-file exhaustion during a stash/checkout reached the user as a
+    /// bare OS string and telemetry as an app malfunction (issues #356/#783).
+    #[test]
+    fn spawn_failures_keep_the_windows_out_of_memory_classification() {
+        let oom = std::io::Error::from_raw_os_error(1455);
+        let err = CommandError::from(oom);
+        assert!(matches!(err, CommandError::Expected { .. }), "got: {err:?}");
+        assert!(err.to_string().contains("paging file"), "got: {err}");
+
+        // Ordinary spawn failures still land in Io so telemetry keeps them.
+        let other = std::io::Error::other("boom");
+        assert!(matches!(CommandError::from(other), CommandError::Io { .. }));
+    }
 }

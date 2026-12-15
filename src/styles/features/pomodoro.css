@@ -1,10 +1,15 @@
 .pomodoro {
+  --pomodoro-attention-size: 5px;
+  --pomodoro-attention-ring-width: 2px;
+  --pomodoro-attention-timing: 1.5s ease-in-out;
+  --pomodoro-popover-width: 292px;
+  --pomodoro-field-width: 72px;
   position: relative;
 }
 
 .pomodoro-trigger {
   position: relative;
-  min-width: 28px;
+  min-width: var(--size-control-standard);
 }
 
 .pomodoro-trigger-time,
@@ -14,21 +19,21 @@
 
 .pomodoro-trigger-time {
   color: var(--text-primary);
-  font-family: var(--font-mono);
-  font-size: var(--font-size-sm);
+  font-family: var(--font-code);
+  font-size: var(--font-size-body-sm);
 }
 
 .pomodoro-trigger.needs-attention::after {
   position: absolute;
   top: var(--spacing-xs);
   right: var(--spacing-xs);
-  width: 5px;
-  height: 5px;
-  border-radius: var(--radius-full);
-  background: var(--warning);
-  box-shadow: 0 0 0 2px var(--bg-tertiary);
+  width: var(--pomodoro-attention-size);
+  height: var(--pomodoro-attention-size);
+  border-radius: var(--radius-pill);
+  background: var(--accent-warning);
+  box-shadow: 0 0 0 var(--pomodoro-attention-ring-width) var(--surface-control);
   content: '';
-  animation: pomodoro-attention 1.5s ease-in-out infinite;
+  animation: pomodoro-attention var(--pomodoro-attention-timing) infinite;
 }
 
 .pomodoro-popover {
@@ -36,11 +41,11 @@
   z-index: var(--z-dropdown);
   top: calc(100% + var(--spacing-sm));
   left: 0;
-  width: min(292px, calc(100vw - 24px));
+  width: min(var(--pomodoro-popover-width), calc(100vw - var(--spacing-xl)));
   padding: var(--spacing-lg);
-  border: 1px solid var(--border);
+  border: var(--border-width-default) solid var(--border-default);
   border-radius: var(--radius-lg);
-  background: var(--bg-secondary);
+  background: var(--surface-panel);
   box-shadow: var(--shadow-lg);
   color: var(--text-primary);
 }
@@ -61,39 +66,24 @@
 
 .pomodoro-heading {
   color: var(--text-secondary);
-  font-size: var(--font-size-sm);
-  font-weight: 600;
+  font-size: var(--font-size-label);
+  font-weight: var(--font-weight-heading);
   letter-spacing: 0.06em;
   line-height: 1.4;
   text-transform: uppercase;
 }
 
 .pomodoro-heading:focus-visible,
-.pomodoro-trigger:focus-visible,
-.pomodoro-settings-button:focus-visible,
 .pomodoro-field input:focus-visible {
-  outline: 2px solid var(--info-light);
-  outline-offset: 2px;
-}
-
-.pomodoro-settings-button {
-  min-height: 28px;
-  padding: 0 var(--spacing-sm);
-  background: transparent;
-  color: var(--text-muted);
-  font-size: var(--font-size-sm);
-}
-
-.pomodoro-settings-button:hover {
-  background: var(--tint);
-  color: var(--text-primary);
+  outline: var(--focus-ring-width) solid var(--accent-focus);
+  outline-offset: var(--spacing-2xs);
 }
 
 .pomodoro-time {
-  color: var(--text-bright);
-  font-family: var(--font-mono);
+  color: var(--text-white);
+  font-family: var(--font-code);
   font-size: var(--font-size-3xl);
-  font-weight: 600;
+  font-weight: var(--font-weight-heading);
   letter-spacing: -0.04em;
   line-height: 1;
 }
@@ -101,12 +91,12 @@
 .pomodoro-session,
 .pomodoro-completion-copy {
   color: var(--text-muted);
-  font-size: var(--font-size-base);
+  font-size: var(--font-size-body-md);
   line-height: 1.5;
 }
 
 .pomodoro-completion-copy {
-  color: var(--warning-light);
+  color: var(--accent-warning-light);
 }
 
 .pomodoro-actions {
@@ -122,31 +112,31 @@
 
 .pomodoro-field {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 72px;
+  grid-template-columns: minmax(0, 1fr) var(--pomodoro-field-width);
   align-items: center;
   gap: var(--spacing-sm);
   color: var(--text-secondary);
-  font-size: var(--font-size-base);
+  font-size: var(--font-size-body-md);
 }
 
 .pomodoro-field input {
   width: 100%;
-  height: 32px;
+  height: var(--size-control-standard);
   padding: 0 var(--spacing-sm);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--bg-deep);
+  border: var(--border-width-default) solid var(--border-default);
+  border-radius: var(--radius-control);
+  background: var(--surface-recessed);
   color: var(--text-primary);
   font: inherit;
   font-variant-numeric: tabular-nums;
   text-align: right;
   transition:
-    border-color var(--transition),
-    background-color var(--transition);
+    border-color var(--transition-interaction),
+    background-color var(--transition-interaction);
 }
 
 .pomodoro-field input:hover {
-  border-color: var(--border-hover);
+  border-color: var(--border-strong);
 }
 
 @keyframes pomodoro-attention {

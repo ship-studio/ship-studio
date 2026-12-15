@@ -24,7 +24,7 @@ import { useModal } from '../../contexts/ModalContext';
 import { useAsyncState } from '../../hooks/useAsyncState';
 import { useCopyToClipboard } from '../../hooks/useCopyToClipboard';
 import { useOptionalToast } from '../../contexts/ToastContext';
-import { GlobeIcon, CloseIcon } from '../icons';
+import { GlobeIcon, CloseIcon } from '@/components/icons';
 import { asCommandError, formatCommandError } from '../../lib/errors';
 import { trackEvent } from '../../lib/analytics';
 import {
@@ -250,7 +250,6 @@ export function LanguagesModal({ projectPath, onSendToClaude }: LanguagesModalPr
     if (!updated || removed.length === 0) return;
     // Ship Studio never deletes files, so removed languages leave translated
     // content behind (which Astro keeps serving). Offer an optional cleanup.
-    void trackEvent('i18n_removal_cleanup_offered', { removed_count: removed.length });
     setPromptReview({
       description: `${removed.map(localeDisplayName).join(', ')} removed from the config. The translated files stay in your project${
         updated.framework === 'astro'
@@ -453,7 +452,7 @@ export function LanguagesModal({ projectPath, onSendToClaude }: LanguagesModalPr
             <div className="languages-error">
               {saveError}
               {needsAiFallback && (
-                <Button variant="secondary" size="sm" onClick={handleAiFallback}>
+                <Button variant="secondary" onClick={handleAiFallback}>
                   Fix with AI
                 </Button>
               )}

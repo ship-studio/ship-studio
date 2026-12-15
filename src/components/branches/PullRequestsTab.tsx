@@ -18,12 +18,21 @@ import {
   switchBranch,
 } from '../../lib/branches';
 import { useAsyncState } from '../../hooks/useAsyncState';
-import { GitHubIcon, WarningIcon, BranchIcon } from '../icons';
+import { GitHubIcon, WarningIcon, BranchIcon } from '@/components/icons';
 import { trackEvent, trackError } from '../../lib/analytics';
 import { ModalFrame } from '../primitives/ModalFrame';
 import { Button } from '../primitives/Button';
+import { IconButton } from '../primitives/IconButton';
 import { Spinner } from '../primitives/Spinner';
 import { useOptionalToast } from '../../contexts/ToastContext';
+import {
+  asCommandError,
+  formatCommandError,
+  humanizeGitError,
+  isMergeConflictError,
+  isRecognizedGitFailure,
+} from '../../lib/errors';
+import { logger } from '../../lib/logger';
 
 interface PullRequestsTabProps {
   /** Project path for PR operations */
@@ -52,7 +61,8 @@ export function PullRequestsTab({
   onResolveConflicts,
 }: PullRequestsTabProps) {
   const { showToast } = useOptionalToast();
-  const onToast = (message: string, type?: 'success' | 'error') => showToast(message, type);
+  const onToast = (message: string, type?: 'success' | 'error' | 'info') =>
+    showToast(message, type);
 
   const fetchPrsFn = useCallback(async (path: string) => {
     try {
@@ -114,11 +124,7 @@ export function PullRequestsTab({
     setMergingPr(prNumber);
     try {
       await mergePullRequest(projectPath, prNumber);
-      void trackEvent('pr_merged', {
-        head_ref: headRef,
-        base_ref: baseRef,
-        $screen_name: 'Workspace',
-      });
+      void trackEvent('pr_merged', { $screen_name: 'Workspace' });
       onToast?.('Pull request merged', 'success');
       await fetchPullRequests();
       onRefresh();
@@ -126,7 +132,32 @@ export function PullRequestsTab({
       setPostMergeInfo({ branchName: headRef, baseBranch: baseRef });
     } catch (e) {
       trackError('pr_merge', e, 'Workspace');
-      onToast?.(`Failed to merge: ${String(e)}`, 'error');
+      // A PR can turn unmergeable between list fetch and click (stale/UNKNOWN
+      // `mergeable`). Route to the conflict-resolution flow like the Resolve
+      // button does, instead of dumping gh's raw multi-line stderr into a
+      // toast (issue #278).
+      if (isMergeConflictError(e) && onResolveConflicts) {
+        // Expected, by-design state with dedicated follow-up UI (the conflict
+        // resolver opens right below) — info toast, NOT 'error': error toasts
+        // auto-file bug reports and this isn't a bug (issue #632).
+        onToast?.('This pull request has merge conflicts', 'info');
+        onResolveConflicts(headRef, baseRef);
+      } else {
+        // Everything else: a recognized git/GitHub condition (GitHub 5xx, the
+        // head branch deleted, auth, network) is already Expected on the
+        // backend, so an unconditional 'error' toast re-reports it through the
+        // toast telemetry pipeline — and the raw gh stderr told the user
+        // nothing (issue #715).
+        const message = humanizeGitError(e, { branch: headRef, base: baseRef });
+        if (isRecognizedGitFailure(e, { branch: headRef, base: baseRef })) {
+          logger.warn('[PullRequests] Merge refused for a recognized reason', {
+            error: formatCommandError(asCommandError(e)),
+          });
+          onToast?.(`Couldn't merge: ${message}`, 'info');
+        } else {
+          onToast?.(`Failed to merge: ${message}`, 'error');
+        }
+      }
     } finally {
       setMergingPr(null);
     }
@@ -140,12 +171,19 @@ export function PullRequestsTab({
       const result = await switchBranch(projectPath, postMergeInfo.baseBranch, true);
       if (result.success) {
         onBranchSwitch?.(postMergeInfo.baseBranch);
-        // Delete the merged branch
-        await deleteBranch(projectPath, postMergeInfo.branchName, true);
-        void trackEvent('post_merge_cleanup', {
-          deleted_branch: postMergeInfo.branchName,
-          $screen_name: 'Workspace',
-        });
+        // Delete the merged branch. The switch above can report success while
+        // HEAD hasn't landed on the base branch yet, making the delete's
+        // "current branch" guard fire even though the user did everything
+        // right — re-assert the switch and retry once (issue #458).
+        try {
+          await deleteBranch(projectPath, postMergeInfo.branchName, true);
+        } catch (e) {
+          const msg = formatCommandError(asCommandError(e));
+          if (!msg.includes('Cannot delete the current branch')) throw e;
+          await switchBranch(projectPath, postMergeInfo.baseBranch, true);
+          await deleteBranch(projectPath, postMergeInfo.branchName, true);
+        }
+        void trackEvent('post_merge_cleanup', { $screen_name: 'Workspace' });
         onToast?.(
           `Switched to ${postMergeInfo.baseBranch} and deleted ${postMergeInfo.branchName}`,
           'success'
@@ -156,7 +194,7 @@ export function PullRequestsTab({
       }
     } catch (e) {
       trackError('pr_post_merge_cleanup', e, 'Workspace');
-      onToast?.(`Cleanup failed: ${String(e)}`, 'error');
+      onToast?.(`Cleanup failed: ${formatCommandError(asCommandError(e))}`, 'error');
     } finally {
       setIsCleaningUp(false);
       setPostMergeInfo(null);
@@ -169,11 +207,11 @@ export function PullRequestsTab({
       await checkoutPullRequest(projectPath, prNumber);
       setCheckedOutHead(headRef);
       onBranchSwitch?.(headRef);
-      void trackEvent('pr_checked_out', { head_ref: headRef, $screen_name: 'Workspace' });
+      void trackEvent('pr_checked_out', { $screen_name: 'Workspace' });
       onToast?.(`Checked out branch ${headRef}`, 'success');
     } catch (e) {
       trackError('pr_checkout', e, 'Workspace');
-      onToast?.(`Failed to checkout: ${String(e)}`, 'error');
+      onToast?.(`Failed to checkout: ${formatCommandError(asCommandError(e))}`, 'error');
     } finally {
       setCheckingOutPr(null);
     }
@@ -188,8 +226,22 @@ export function PullRequestsTab({
       await fetchPullRequests();
       onRefresh();
     } catch (e) {
-      trackError('pr_close', e, 'Workspace');
-      onToast?.(`Failed to close PR: ${String(e)}`, 'error');
+      // gh refuses to close a PR GitHub already merged — the list this button
+      // was clicked from can be stale by seconds, so the backend classifies it
+      // Expected (issue #798), as it does for the auth/network/no-repo
+      // refusals. trackError + an 'error' toast filed all of those as bugs.
+      const message = humanizeGitError(e);
+      if (isRecognizedGitFailure(e)) {
+        logger.warn('[PullRequests] Close refused for a recognized reason', {
+          error: formatCommandError(asCommandError(e)),
+        });
+        onToast?.(`Couldn't close: ${message}`, 'info');
+        // Whatever the reason, the on-screen list may no longer match GitHub.
+        await fetchPullRequests();
+      } else {
+        trackError('pr_close', e, 'Workspace');
+        onToast?.(`Failed to close PR: ${message}`, 'error');
+      }
     } finally {
       setClosingPr(null);
     }
@@ -215,7 +267,9 @@ export function PullRequestsTab({
       <div className="prs-tab">
         <div className="prs-tab-error">
           <p>Failed to load pull requests</p>
-          <button onClick={() => void fetchPullRequests()}>Try Again</button>
+          <Button variant="secondary" onClick={() => void fetchPullRequests()}>
+            Try Again
+          </Button>
         </div>
       </div>
     );
@@ -237,9 +291,9 @@ export function PullRequestsTab({
               branch. Create a branch, make your changes, then submit it for review.
             </p>
             {onNavigateToBranches && (
-              <button className="prs-tab-empty-action" onClick={onNavigateToBranches}>
+              <Button variant="primary" onClick={onNavigateToBranches}>
                 Go to Branches
-              </button>
+              </Button>
             )}
           </div>
         ) : (
@@ -478,7 +532,9 @@ function PrCard({
   };
 
   const hasConflicts = pr.mergeable === false;
-  const canMerge = pr.state === 'OPEN' && pr.mergeable !== false;
+  // Drafts are refused by GitHub with a raw GraphQL error — don't offer a
+  // Merge that's doomed to fail (issue #482).
+  const canMerge = pr.state === 'OPEN' && pr.mergeable !== false && !pr.isDraft;
 
   return (
     <div className={`pr-card${isCheckedOut ? ' pr-card-checked-out' : ''}`}>
@@ -487,6 +543,11 @@ function PrCard({
           <div className={`pr-card-status ${pr.state.toLowerCase()}`} />
           <div className="pr-card-title">{pr.title}</div>
           <span className="pr-card-number">#{pr.number}</span>
+          {pr.isDraft && (
+            <span className="pr-card-number" title="Draft pull requests can't be merged yet">
+              Draft
+            </span>
+          )}
           {isCheckedOut && <span className="pr-card-current-label">you are here</span>}
         </div>
 
@@ -514,22 +575,28 @@ function PrCard({
 
       {pr.state === 'OPEN' && (
         <div className="pr-card-actions">
-          <button
-            className="branch-card-action pr-card-icon-btn"
+          <IconButton
+            variant="secondary"
+            size="compact"
             onClick={() => void openUrl(pr.url)}
             title="View on GitHub"
-          >
-            <GitHubIcon size={16} />
-          </button>
+            aria-label="View on GitHub"
+            icon={<GitHubIcon size={16} />}
+          />
           {onCheckout && !isCheckedOut && (
-            <Button variant="secondary" size="sm" onClick={onCheckout} disabled={isCheckingOut}>
+            <Button
+              variant="secondary"
+              size="compact"
+              onClick={onCheckout}
+              disabled={isCheckingOut}
+            >
               {isCheckingOut ? 'Pulling...' : 'Pull'}
             </Button>
           )}
           {hasConflicts && onResolveConflicts ? (
             <Button
               variant="primary"
-              size="sm"
+              size="compact"
               onClick={() => onResolveConflicts(pr.headRef, pr.baseRef)}
             >
               Resolve
@@ -538,7 +605,7 @@ function PrCard({
             onMerge && (
               <Button
                 variant={canMerge ? 'primary' : 'secondary'}
-                size="sm"
+                size="compact"
                 onClick={onMerge}
                 disabled={isMerging || !canMerge}
               >
@@ -547,7 +614,7 @@ function PrCard({
             )
           )}
           {onClose && (
-            <Button variant="danger" size="sm" onClick={onClose} disabled={isClosing}>
+            <Button variant="danger" size="compact" onClick={onClose} disabled={isClosing}>
               {isClosing ? 'Closing...' : 'Close'}
             </Button>
           )}

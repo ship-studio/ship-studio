@@ -7,6 +7,7 @@
 
 import { Button } from '../../primitives/Button';
 import { Spinner } from '../../primitives/Spinner';
+import { CloseIcon } from '@/components/icons';
 import type { GitHubRepo } from '../../../lib/github';
 
 export interface Step2RepoSelectionProps {
@@ -51,18 +52,14 @@ export function Step2RepoSelection({
             )}
           </p>
         </div>
-        <button className="create-modal-close" onClick={onCancel} type="button">
-          <svg
-            width="20"
-            height="20"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-          >
-            <line x1="18" y1="6" x2="6" y2="18" />
-            <line x1="6" y1="6" x2="18" y2="18" />
-          </svg>
+        <button
+          className="create-modal-close"
+          onClick={onCancel}
+          type="button"
+          title="Close"
+          aria-label="Close"
+        >
+          <CloseIcon size={20} />
         </button>
       </div>
 

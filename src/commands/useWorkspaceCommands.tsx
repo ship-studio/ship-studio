@@ -1,5 +1,15 @@
 import { useCommands } from './useCommands';
-import { BranchIcon, PlusIcon } from '../components/icons';
+import { useOpenModal } from '../contexts/ModalContext';
+import { hasPushableRemote, remoteLabel, type ProjectGitHubStatus } from '../lib/github';
+import {
+  BranchIcon,
+  PlusIcon,
+  PullIcon,
+  PullRequestIcon,
+  PushIcon,
+  GlobeIcon,
+  WarningIcon,
+} from '@/components/icons';
 
 /**
  * Workspace-scoped palette commands (Branches, PR flows).
@@ -18,43 +28,28 @@ export interface UseWorkspaceCommandsParams {
   setWorkspaceTab: (tab: 'preview' | 'code' | 'branches' | 'prs') => void;
   setShowSubmitReview: (branch: string | null) => void;
   handleResolveConflicts: () => void | Promise<void>;
+  /** Opens the header Push dropdown */
+  openPushDropdown: () => void;
+  /** Opens the header Branches workflow menu */
+  openBranchesMenu: () => void;
+  /** Opens the full Branches view with its creation form active. */
+  openCreateBranch: () => void;
+  /** Pulls the latest changes from GitHub (routes conflicts to the resolver) */
+  handlePullLatest: () => void;
+  /**
+   * The project's remote, as the backend reported it.
+   *
+   * Everything here used to hang off one "is GitHub connected" boolean, which
+   * hid a distinction that matters: push, pull, switch and create are plain git
+   * and work against any forge, while pull requests are GitHub's. Gating all of
+   * them together cost a GitLab project every branch command in the palette.
+   */
+  projectStatus: ProjectGitHubStatus | null;
+  /** Opens the "New worktree" modal. */
+  openWorktreeCreate: () => void;
+  /** Worktree commands only make sense in a git repo (list is empty otherwise). */
+  hasWorktreeData: boolean;
 }
-
-const PullRequestGlyph = () => (
-  <svg
-    width="14"
-    height="14"
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="2"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-  >
-    <circle cx="6" cy="6" r="3" />
-    <circle cx="6" cy="18" r="3" />
-    <path d="M6 9v6" />
-    <circle cx="18" cy="18" r="3" />
-    <path d="M13 6h3a2 2 0 0 1 2 2v7" />
-  </svg>
-);
-
-const AlertGlyph = () => (
-  <svg
-    width="14"
-    height="14"
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="2"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-  >
-    <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
-    <line x1="12" y1="9" x2="12" y2="13" />
-    <line x1="12" y1="17" x2="12.01" y2="17" />
-  </svg>
-);
 
 export function useWorkspaceCommands({
   currentBranch,
@@ -63,27 +58,75 @@ export function useWorkspaceCommands({
   setWorkspaceTab,
   setShowSubmitReview,
   handleResolveConflicts,
+  openPushDropdown,
+  openBranchesMenu,
+  openCreateBranch,
+  handlePullLatest,
+  projectStatus,
+  openWorktreeCreate,
+  hasWorktreeData,
 }: UseWorkspaceCommandsParams) {
+  const openModal = useOpenModal();
+  /** Pull requests are GitHub's. */
+  const isGitHubConnected = projectStatus?.status === 'connected';
+  /** Branch and sync commands need a remote, not a particular forge. */
+  const repoAvailable = hasPushableRemote(projectStatus);
+  /** "GitHub", "GitLab", or a bare host — never a guessed vendor. */
+  const target = remoteLabel(projectStatus) ?? 'the remote';
+
   useCommands(
     () => [
+      {
+        id: 'hosting.deployments',
+        title: 'View deployments',
+        subtitle: 'Recent deploys and their build output',
+        icon: <GlobeIcon size={14} />,
+        category: 'branch',
+        when: 'project',
+        keywords: ['deploy', 'vercel', 'netlify', 'cloudflare', 'hosting', 'build', 'logs'],
+        run: () => openModal('deployments'),
+      },
+      {
+        id: 'git.push',
+        title: `Push to ${target}`,
+        subtitle: hasUncommittedChanges ? 'Commits your changes, then pushes' : undefined,
+        icon: <PushIcon size={14} />,
+        category: 'branch',
+        when: ({ kind }) => kind === 'project' && repoAvailable,
+        keywords: ['publish', 'sync', 'upload', 'commit', 'git'],
+        run: openPushDropdown,
+      },
+      {
+        id: 'git.pull',
+        title: `Pull latest from ${target}`,
+        icon: <PullIcon size={14} />,
+        category: 'branch',
+        when: ({ kind }) => kind === 'project' && repoAvailable,
+        keywords: ['sync', 'fetch', 'update', 'download', 'git'],
+        run: handlePullLatest,
+      },
       {
         id: 'branch.switch',
         title: 'Switch branch…',
         subtitle: currentBranch ? `Currently on ${currentBranch}` : undefined,
         icon: <BranchIcon size={14} />,
         category: 'branch',
-        when: 'project',
+        // `useWorkspaceLayout` projects the branches tab back to preview when
+        // the project has no remote, so without this gate the command was
+        // listed, selectable, and did nothing at all (issue #612). It tracks
+        // that projection, which is now "has a remote" rather than "is GitHub".
+        when: ({ kind }) => kind === 'project' && repoAvailable,
         keywords: ['checkout', 'change', 'git'],
-        run: () => setWorkspaceTab('branches'),
+        run: openBranchesMenu,
       },
       {
         id: 'branch.create',
         title: 'Create new branch…',
         icon: <PlusIcon size={14} />,
         category: 'branch',
-        when: 'project',
+        when: ({ kind }) => kind === 'project' && repoAvailable,
         keywords: ['new', 'git', 'checkout -b'],
-        run: () => setWorkspaceTab('branches'),
+        run: openCreateBranch,
       },
       {
         id: 'branch.submitReview',
@@ -91,12 +134,17 @@ export function useWorkspaceCommands({
         subtitle: hasUncommittedChanges
           ? 'You have uncommitted changes — they will be committed first'
           : undefined,
-        icon: <PullRequestGlyph />,
+        icon: <PullRequestIcon size={14} />,
         category: 'branch',
         // Only available on a feature branch — opening a PR from main/
-        // master into itself isn't a real workflow.
+        // master into itself isn't a real workflow — and only where pull
+        // requests exist at all. Without the GitHub gate the palette offered
+        // this to a GitLab project, where it opens a modal that ends in
+        // `gh pr create` against a repo GitHub has never heard of. Every
+        // other GitHub command here was already gated; this one was missed.
         when: ({ kind }) =>
           kind === 'project' &&
+          isGitHubConnected &&
           currentBranch !== null &&
           currentBranch !== 'main' &&
           currentBranch !== 'master',
@@ -106,16 +154,37 @@ export function useWorkspaceCommands({
       {
         id: 'branch.viewPRs',
         title: 'View open pull requests',
-        icon: <PullRequestGlyph />,
+        icon: <PullRequestIcon size={14} />,
         category: 'branch',
-        when: 'project',
+        when: ({ kind }) => kind === 'project' && isGitHubConnected,
         keywords: ['prs', 'reviews'],
         run: () => setWorkspaceTab('prs'),
       },
       {
+        id: 'worktree.create',
+        title: 'New worktree…',
+        subtitle: 'Work on another branch side by side',
+        icon: <BranchIcon size={14} />,
+        category: 'branch',
+        when: ({ kind }) => kind === 'project' && hasWorktreeData,
+        keywords: ['worktree', 'parallel', 'branch', 'git', 'side by side'],
+        run: openWorktreeCreate,
+      },
+      {
+        id: 'worktree.manage',
+        title: 'Manage worktrees',
+        icon: <BranchIcon size={14} />,
+        category: 'branch',
+        // Lives inside the Branches pane, so it needs the same gate (#612) —
+        // which is now "has a remote", since that pane no longer needs GitHub.
+        when: ({ kind }) => kind === 'project' && hasWorktreeData && repoAvailable,
+        keywords: ['worktree', 'remove', 'prune', 'git'],
+        run: () => setWorkspaceTab('branches'),
+      },
+      {
         id: 'branch.resolveConflicts',
         title: 'Resolve merge conflicts',
-        icon: <AlertGlyph />,
+        icon: <WarningIcon size={14} />,
         category: 'branch',
         when: ({ kind }) => kind === 'project' && hasConflicts,
         keywords: ['merge', 'conflict'],
@@ -129,6 +198,15 @@ export function useWorkspaceCommands({
       setWorkspaceTab,
       setShowSubmitReview,
       handleResolveConflicts,
+      openPushDropdown,
+      openBranchesMenu,
+      openCreateBranch,
+      handlePullLatest,
+      isGitHubConnected,
+      repoAvailable,
+      target,
+      openWorktreeCreate,
+      hasWorktreeData,
     ]
   );
 }

@@ -58,7 +58,7 @@ async function resolveDevServerCwd(projectPath: string): Promise<string> {
   } catch (err) {
     logger.error('[DevServer] getWorkspaceSubpath failed; using repo root as cwd', {
       projectPath,
-      error: err instanceof Error ? err.message : String(err),
+      error: formatCommandError(asCommandError(err)),
     });
     return projectPath;
   }
@@ -78,16 +78,54 @@ import {
   shopifyThemeDevCommand,
 } from '../lib/shopify';
 import { logger } from '../lib/logger';
+import { withTimeoutFallback } from '../lib/withTimeout';
 import { trackEvent } from '../lib/analytics';
 import { getWindowLabel } from '../lib/window';
 import type { HealthTabPanelRef } from '../components/code/HealthTabPanel';
 import { stripAnsi } from '../lib/ansi';
+import { extractAnnouncedPort } from '../lib/ports';
+import { asCommandError, formatCommandError } from '../lib/errors';
+import { useOptionalToast } from '../contexts/ToastContext';
+
+/**
+ * How long a restart waits for the dev-server PTY to come back.
+ *
+ * The budget exists so the restart button can't hang forever, not to police
+ * how fast a machine is. 10s was too tight for what it was actually measuring:
+ * by the time this window opens, the restart has already spent up to 5s on
+ * `kill_port`, half a second of settle, and up to 10s clearing the project
+ * cache — and the spawn itself has to resolve the package manager and get a
+ * pseudo-terminal from an OS that is, by hypothesis, busy. Restarts on loaded
+ * machines were timing out and leaving a stopped preview behind (issue #906).
+ * The initial start path deliberately has no ceiling at all.
+ */
+const RESTART_SPAWN_TIMEOUT_MS = 30_000;
+
+/** Record of a dev-server process that died without Ship Studio stopping it. */
+export interface DevServerUnexpectedExit {
+  /** Exit code reported by the PTY, when known. 137 / -9 style codes usually
+   *  mean an external `kill` (e.g. an agent freeing the port). */
+  exitCode: number | null;
+  /** Epoch ms when the exit watcher observed the death. */
+  at: number;
+}
 
 /** All the per-project server state we track in the map. */
 interface ProjectServerState {
   handle: DevServerHandle | null;
   port: number;
+  /** False until `port` holds a value that affirmatively belongs to THIS
+   *  project — a reservation, a static-server bind, or a port the server
+   *  announced in its own output. While false, `port` is just the 3000
+   *  placeholder and must not be used for anything that writes per-project
+   *  artifacts (thumbnail capture targets the port and saves under the
+   *  project — a guessed port screenshots someone else's server). */
+  portKnown: boolean;
   type: ProjectType;
+  /** True once project-type detection has completed, including a deliberate
+   *  `unknown` result. Keeps the Preview surface mounted while detection is
+   *  still in flight without treating an unpreviewable project as a web app. */
+  projectTypeResolved: boolean;
   customCommand: string | null;
   outputBuffer: string;
   healthBuffer: string;
@@ -113,6 +151,12 @@ interface ProjectServerState {
   /** Set when the login prompt was seen but `handle` wasn't assigned yet
    *  (the prompt can race the spawn call's resolution). */
   shopifyLoginNudgePending: boolean;
+  /** Set by the exit watcher when the dev-server process died WITHOUT Ship
+   *  Studio asking it to (crash, or an external `kill` — the classic case is
+   *  an AI agent in the terminal killing the port or racing its own dev
+   *  server against ours, issue #161). Cleared on every (re)spawn. Drives
+   *  the Preview pane's "dev server stopped → Restart" affordance. */
+  unexpectedExit: DevServerUnexpectedExit | null;
 }
 
 const DEFAULT_PORT = 3000;
@@ -145,7 +189,9 @@ function makeState(): ProjectServerState {
   return {
     handle: null,
     port: DEFAULT_PORT,
+    portKnown: false,
     type: 'unknown',
+    projectTypeResolved: false,
     customCommand: null,
     outputBuffer: '',
     healthBuffer: '',
@@ -160,6 +206,7 @@ function makeState(): ProjectServerState {
     pendingOutputLine: '',
     shopifyLoginDetector: null,
     shopifyLoginNudgePending: false,
+    unexpectedExit: null,
   };
 }
 
@@ -218,7 +265,17 @@ export function filterProbeChunk(
 }
 
 export function useDevServer(currentProjectPath: string | null) {
+  // Optional so the hook still works in tests and isolated renders; inside the
+  // app it always resolves to the app-root provider.
+  const { showToast } = useOptionalToast();
   const statesRef = useRef<Map<string, ProjectServerState>>(new Map());
+  // Last-known capability info per project path. `stopServer` drops a
+  // project's live state entirely (by design), but the Preview tab must stay
+  // visible while nothing is running — so we keep the detected type and any
+  // custom dev command here and fall back to them in the scalar views below.
+  const lastKnownRef = useRef<
+    Map<string, { type: ProjectType; projectTypeResolved: boolean; customCommand: string | null }>
+  >(new Map());
   // Sync the ref synchronously during render so handlers that fire between
   // a `setCurrentProject(...)` state update and the next committed render
   // still see the incoming path via the optional `projectPath` argument.
@@ -258,11 +315,20 @@ export function useDevServer(currentProjectPath: string | null) {
   );
 
   const devServerPort = activeState?.port ?? DEFAULT_PORT;
-  const projectType = activeState?.type ?? 'unknown';
-  const customDevCommand = activeState?.customCommand ?? null;
+  // Null until the current project's port is affirmatively its own (reserved,
+  // static-bound, or announced by the server). Consumers that write
+  // per-project artifacts (thumbnail capture) must use this and skip on null
+  // rather than fall back to the 3000 placeholder.
+  const knownDevServerPort = activeState?.portKnown ? activeState.port : null;
+  const lastKnown = currentProjectPath ? lastKnownRef.current.get(currentProjectPath) : undefined;
+  const projectType = activeState?.type ?? lastKnown?.type ?? 'unknown';
+  const projectTypeResolved =
+    activeState?.projectTypeResolved ?? lastKnown?.projectTypeResolved ?? false;
+  const customDevCommand = activeState?.customCommand ?? lastKnown?.customCommand ?? null;
   const needsInstall = activeState?.needsInstall ?? null;
   const devServerOutputVersion = activeState?.outputVersion ?? 0;
   const healthOutputVersion = activeState?.healthVersion ?? 0;
+  const devServerUnexpectedExit = activeState?.unexpectedExit ?? null;
 
   // Synthetic refs so existing callers that read `devServerOutputRef.current`
   // (and `devServerRef.current` for beforeunload cleanup) keep working without
@@ -325,6 +391,7 @@ export function useDevServer(currentProjectPath: string | null) {
       if (!path) return;
       const s = getOrCreateState(path);
       s.port = port;
+      s.portKnown = true;
       bump();
     },
     [bump, getOrCreateState]
@@ -336,6 +403,7 @@ export function useDevServer(currentProjectPath: string | null) {
       if (!path) return;
       const s = getOrCreateState(path);
       s.type = type;
+      s.projectTypeResolved = true;
       bump();
     },
     [bump, getOrCreateState]
@@ -406,6 +474,12 @@ export function useDevServer(currentProjectPath: string | null) {
             exitCode: exitCode ?? null,
           });
           current.handle = null;
+          // Only exits Ship Studio did NOT initiate reach this point:
+          // stopServer deletes the map entry and restart paths null the
+          // handle before their kill lands, so `current.handle !== handle`
+          // filters both out above. Record it so the Preview pane can offer
+          // a real process restart instead of a poll-only Retry.
+          current.unexpectedExit = { exitCode: exitCode ?? null, at: Date.now() };
           bump();
         });
       } catch (e) {
@@ -439,6 +513,26 @@ export function useDevServer(currentProjectPath: string | null) {
         const { kept, pending } = filterProbeChunk(s.pendingOutputLine, data);
         s.pendingOutputLine = pending;
         if (!kept) return; // chunk was entirely buffered or entirely filtered
+        // Frameworks silently auto-increment when their requested port is
+        // taken, so the "Local: http://localhost:XXXX" line in their own
+        // output is the ground truth for which port THIS server bound —
+        // adopt it over the port we asked for. (Cheap substring pre-filter:
+        // every announcement shape contains "local" or "url:".)
+        if (/local|url:/i.test(kept)) {
+          for (const line of kept.split('\n')) {
+            const announced = line ? extractAnnouncedPort(stripAnsi(line)) : null;
+            if (announced !== null && (announced !== s.port || !s.portKnown)) {
+              logger.info('[DevServer] Adopting port announced by dev server', {
+                projectPath,
+                announced,
+                previous: s.port,
+              });
+              s.port = announced;
+              s.portKnown = true;
+              if (projectPath === currentPathRef.current) bump();
+            }
+          }
+        }
         s.outputBuffer += kept;
         if (s.outputBuffer.length > OUTPUT_BUFFER_MAX) {
           s.outputBuffer = s.outputBuffer.slice(-OUTPUT_BUFFER_MAX);
@@ -498,6 +592,11 @@ export function useDevServer(currentProjectPath: string | null) {
       // Re-enable output handling for the (possibly new) server on this path.
       s.suppressed = false;
       s.port = port;
+      s.portKnown = true;
+      s.projectTypeResolved = false;
+      // A fresh spawn supersedes any prior death — clear the record so the
+      // Preview pane doesn't keep reporting a stale "process stopped".
+      s.unexpectedExit = null;
 
       // For monorepo projects, dev server / project-type detection should run
       // against the picked workspace subdir. Git/PR ops still use the repo root.
@@ -521,18 +620,20 @@ export function useDevServer(currentProjectPath: string | null) {
 
       // A plain static site that carries a root `package.json` only for build
       // tooling (PostCSS, autoprefixer, a CSS minifier) is detected as `generic`
-      // and would start no server. The user can opt into static serving via
+      // and would start no server; a site whose HTML lives somewhere detection
+      // doesn't look is `unknown`. The user can opt into static serving via
       // `.shipstudio/project.json` → `force_static_serve`; when set, treat it as
       // a static-HTML project so it serves over the static server and the
-      // Preview pane renders (it gates out `generic`). Scoped to `generic` —
-      // the override is specifically for the package.json-present case.
+      // Preview pane renders (it gates out `generic`/`unknown`). Never applied
+      // to detected web frameworks — the override exists only for the two
+      // "no server would start" outcomes.
       let forceStatic = false;
       try {
         forceStatic = await getForceStaticServe(projectPath);
       } catch {
         /* default: respect detection */
       }
-      if (forceStatic && detectedType === 'generic') {
+      if (forceStatic && (detectedType === 'generic' || detectedType === 'unknown')) {
         logger.info('[OpenProject] force_static_serve set; serving as static HTML', {
           projectPath,
           detectedType,
@@ -541,6 +642,7 @@ export function useDevServer(currentProjectPath: string | null) {
       }
 
       s.type = detectedType;
+      s.projectTypeResolved = true;
       bump();
 
       // Now verify `node_modules` exists. If not, the dev server would fail
@@ -549,19 +651,33 @@ export function useDevServer(currentProjectPath: string | null) {
       // Shopify themes are exempt: `shopify theme dev` needs no npm install,
       // and a theme's optional package.json (Tailwind tooling, or one an
       // agent added) must not block the preview behind an install gate.
+      // Whether the project has a package.json at all — a framework detected
+      // via its config file alone can't run a dev script (issue #593).
+      // null = unknown (dependency check failed or was exempt).
+      let hasPackageJson: boolean | null = null;
+      // Same, but at the resolved dev-server cwd (workspace subpath for
+      // monorepos). The root-OR-workspace flag above is right for install
+      // gating but wrong for "will the dev spawn at cwd find a package.json"
+      // (issue #656).
+      let cwdHasPackageJson: boolean | null = null;
       try {
         // Shopify themes and force-static projects don't need an npm install to
         // preview: the theme runs via `shopify theme dev`, and a force-static
         // site is served straight off disk regardless of its build tooling.
         const depStatus =
           detectedType === 'shopifytheme' || forceStatic
-            ? { installed: true, hasPackageJson: false }
+            ? { installed: true, hasPackageJson: false, workspaceHasPackageJson: false }
             : await checkDependenciesInstalled(projectPath);
+        if (detectedType !== 'shopifytheme' && !forceStatic) {
+          hasPackageJson = depStatus.hasPackageJson;
+          // Older backends predate the field; keep null (= unknown) then.
+          cwdHasPackageJson = depStatus.workspaceHasPackageJson ?? null;
+        }
         if (!depStatus.installed && depStatus.hasPackageJson) {
           const packageManager = await detectPackageManager(projectPath).catch((err) => {
             logger.warn(
               '[OpenProject] detectPackageManager failed; falling back to npm. This will be wrong for pnpm/yarn projects.',
-              { error: err instanceof Error ? err.message : String(err) }
+              { error: formatCommandError(asCommandError(err)) }
             );
             return 'npm';
           });
@@ -576,16 +692,11 @@ export function useDevServer(currentProjectPath: string | null) {
         }
       } catch (err) {
         logger.warn('[OpenProject] Dependency check failed; attempting dev server anyway', {
-          error: err instanceof Error ? err.message : String(err),
+          error: formatCommandError(asCommandError(err)),
         });
       }
       s.needsInstall = null;
 
-      void trackEvent('project_type_detected', {
-        project_type: detectedType,
-        project_name: projectName,
-        $screen_name: 'Workspace',
-      });
       logger.info(`[OpenProject] Detected project type: ${detectedType}`);
 
       if (detectedType === 'generic') {
@@ -632,6 +743,7 @@ export function useDevServer(currentProjectPath: string | null) {
         try {
           const staticPort = await startStaticServer(windowLabel, cwd);
           s.port = staticPort;
+          s.portKnown = true;
           bump();
           void trackEvent('dev_server_started', {
             project_type: 'statichtml',
@@ -701,6 +813,36 @@ export function useDevServer(currentProjectPath: string | null) {
             { projectPath }
           );
         }
+      } else if (detectedType === 'unknown') {
+        // No framework config, no package.json, no HTML — Ship Studio doesn't
+        // know how to preview this project. Spawning `npm run dev` anyway just
+        // produced a doomed spawn plus a spurious package.json read error in
+        // telemetry (issue #330).
+        logger.info('[OpenProject] Unknown project type; skipping dev server', {
+          projectPath,
+        });
+      } else if (hasPackageJson === false && cwd === projectPath) {
+        // A framework detected from its config file alone (next.config.js /
+        // vite.config.ts / …) with no package.json: there's no dev script to
+        // run, so spawning `npm run dev` is doomed and produced a spurious
+        // "File not found: package.json" error in telemetry (issue #593).
+        // Mirrors the `unknown`-type skip above.
+        logger.info(
+          '[OpenProject] Framework config found but no package.json; skipping dev server',
+          { projectPath, projectType: detectedType }
+        );
+      } else if (cwdHasPackageJson === false && cwd !== projectPath) {
+        // Monorepo workspace subpath without its own package.json: the
+        // root-OR-workspace hasPackageJson flag can be true (the repo root has
+        // one), but the dev server spawns at the subpath, where the
+        // package.json read is doomed — this produced the same spurious
+        // "File not found: package.json" error plus a doomed `npm run dev` at
+        // the subpath (issue #656, the case #593 intentionally exempted).
+        logger.info('[OpenProject] Workspace subpath has no package.json; skipping dev server', {
+          projectPath,
+          cwd,
+          projectType: detectedType,
+        });
       } else {
         try {
           s.outputBuffer = '';
@@ -775,12 +917,15 @@ export function useDevServer(currentProjectPath: string | null) {
         /* not started / already stopped */
       }
 
-      s.type = 'unknown';
-      bump();
-
-      // Drop the entry entirely so the map doesn't leak for closed projects.
-      // (Pinned-project guards in useProjectLifecycle make sure we don't call
-      // stopServer for hot projects we intend to keep.)
+      // Keep the last-known type/custom command for the Preview tab (see
+      // lastKnownRef), then drop the live entry so the map doesn't leak for
+      // closed projects. (Pinned-project guards in useProjectLifecycle make
+      // sure we don't call stopServer for hot projects we intend to keep.)
+      lastKnownRef.current.set(targetPath, {
+        type: s.type,
+        projectTypeResolved: s.projectTypeResolved,
+        customCommand: s.customCommand,
+      });
       statesRef.current.delete(targetPath);
       bump();
     },
@@ -819,30 +964,25 @@ export function useDevServer(currentProjectPath: string | null) {
 
       const cwd = await resolveDevServerCwd(projectPath);
 
-      const withTimeout = <T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> => {
-        return Promise.race([
-          promise,
-          new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
-        ]);
-      };
       const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
       const stopAndRestart = async (customCmd?: string) => {
         if (s.handle) {
           try {
-            await withTimeout(s.handle.stop(), 5000, undefined);
+            await withTimeoutFallback(s.handle.stop(), 5000, undefined);
           } catch (e) {
             logger.warn('Error stopping dev server, continuing with restart', { error: e });
           }
           s.handle = null;
         }
+        s.unexpectedExit = null;
         s.outputBuffer = '';
         s.healthBuffer = '';
         s.outputVersion = 0;
         s.healthVersion = 0;
         bump();
         await delay(500);
-        s.handle = await withTimeout(
+        s.handle = await withTimeoutFallback(
           startDevServer(
             cwd,
             effectivePort,
@@ -850,12 +990,27 @@ export function useDevServer(currentProjectPath: string | null) {
             createOutputHandler(projectPath),
             customCmd
           ),
-          10000,
+          RESTART_SPAWN_TIMEOUT_MS,
           null as unknown as DevServerHandle
         );
         if (!s.handle) {
-          logger.error('Failed to start dev server: spawn timed out');
+          // Say so. The only trace this left was a context-free log line, so
+          // the restart button finished, the preview stayed dark, and nothing
+          // told the user why (issue #906).
+          logger.error('[DevServer] Restart failed: the dev server did not start in time', {
+            projectPath,
+            port: effectivePort,
+            timeoutMs: RESTART_SPAWN_TIMEOUT_MS,
+          });
+          showToast(
+            `The dev server didn't come back within ${Math.round(
+              RESTART_SPAWN_TIMEOUT_MS / 1000
+            )}s. Try restarting it again, or check the dev-server logs.`,
+            'error'
+          );
         } else {
+          s.port = effectivePort;
+          s.portKnown = true;
           wireExitWatcher(projectPath, s);
         }
       };
@@ -879,7 +1034,11 @@ export function useDevServer(currentProjectPath: string | null) {
             return;
           }
           try {
-            await withTimeout(invoke('kill_port', { port: effectivePort }), 5000, undefined);
+            await withTimeoutFallback(
+              invoke('kill_port', { port: effectivePort }),
+              5000,
+              undefined
+            );
           } catch {
             /* Ignore if nothing to kill */
           }
@@ -900,15 +1059,24 @@ export function useDevServer(currentProjectPath: string | null) {
           await delay(300);
           const newPort = await startStaticServer(windowLabel, cwd);
           s.port = newPort;
+          s.portKnown = true;
           bump();
         } else {
           try {
-            await withTimeout(invoke('kill_port', { port: effectivePort }), 5000, undefined);
+            await withTimeoutFallback(
+              invoke('kill_port', { port: effectivePort }),
+              5000,
+              undefined
+            );
           } catch {
             /* Ignore if nothing to kill */
           }
           try {
-            await withTimeout(invoke('clear_project_cache', { projectPath }), 10000, undefined);
+            await withTimeoutFallback(
+              invoke('clear_project_cache', { projectPath }),
+              10000,
+              undefined
+            );
           } catch {
             /* Non-critical */
           }
@@ -919,12 +1087,14 @@ export function useDevServer(currentProjectPath: string | null) {
           $screen_name: 'Workspace',
         });
       } catch (error) {
-        logger.error('Failed to restart dev server', { error });
+        logger.error('Failed to restart dev server', {
+          error: formatCommandError(asCommandError(error)),
+        });
       } finally {
         setIsRestartingDevServer(false);
       }
     },
-    [bump, createOutputHandler, getOrCreateState, wireExitWatcher]
+    [bump, createOutputHandler, getOrCreateState, wireExitWatcher, showToast]
   );
 
   /** Type into the current project's dev-server PTY — lets the user answer
@@ -972,6 +1142,7 @@ export function useDevServer(currentProjectPath: string | null) {
 
       if (command) {
         try {
+          s.unexpectedExit = null;
           s.outputBuffer = '';
           s.healthBuffer = '';
           s.outputVersion = 0;
@@ -1003,8 +1174,10 @@ export function useDevServer(currentProjectPath: string | null) {
 
     // Current-project scalars
     devServerPort,
+    knownDevServerPort,
     setDevServerPort,
     projectType,
+    projectTypeResolved,
     setProjectType,
     isRestartingDevServer,
     customDevCommand,
@@ -1012,6 +1185,7 @@ export function useDevServer(currentProjectPath: string | null) {
     devServerOutputVersion,
     healthOutputVersion,
     needsInstall,
+    devServerUnexpectedExit,
 
     // Handlers
     handleHealthOutput,

@@ -11,20 +11,25 @@
  * @module components/CreateProject
  */
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { trackEvent } from '../../lib/analytics';
 import { logger } from '../../lib/logger';
-import { UploadIcon } from '../icons';
+import { asCommandError, formatCommandError } from '../../lib/errors';
+import { CheckIcon, CloseIcon, FileIcon, PendingCircleIcon, UploadIcon } from '@/components/icons';
 import { Button } from '../primitives/Button';
 import { Spinner } from '../primitives/Spinner';
+import { Tabs, TabsList, TabsPanel, TabsTab } from '../primitives/Tabs';
 import {
   useProjectCreation,
   TEMPLATES,
+  TEMPLATE_GROUPS,
   STEPS,
   STATUS_MESSAGES,
 } from '../../hooks/useProjectCreation';
+import { useAsyncState } from '../../hooks/useAsyncState';
 import { TemplateGallery, type CommunityTemplate } from './TemplateGallery';
+import { TemplateCard } from './TemplateCard';
+import { SiteUrlPanel, normaliseUrl } from '../migration/SiteUrlPanel';
 
 /** Props for the CreateProject component */
 interface CreateProjectProps {
@@ -64,18 +69,23 @@ export function CreateProject({ onComplete, onCancel }: CreateProjectProps) {
     handleRemoveZip,
     setZipPath,
     setZipFileName,
+    setError,
     saveDefaultTemplate,
     defaultTemplateId,
+    setMigrationUrl,
   } = useProjectCreation({ onComplete, onCancel });
 
   const [setAsDefaultChecked, setSetAsDefaultChecked] = useState(false);
 
   // Tab state: "scratch" = start from scratch, "template" = community templates
-  const [activeTab, setActiveTab] = useState<'scratch' | 'template'>('scratch');
+  const [activeTab, setActiveTab] = useState<'scratch' | 'template' | 'url'>('scratch');
+  // The address being rebuilt, as typed. Normalised only when it is used,
+  // so the field never rewrites what someone is halfway through typing.
+  const [siteUrl, setSiteUrl] = useState('');
+  const normalisedSiteUrl = normaliseUrl(siteUrl);
+  const siteUrlInvalid = siteUrl.trim().length > 0 && normalisedSiteUrl === null;
 
   // Community templates from API
-  const [communityTemplates, setCommunityTemplates] = useState<CommunityTemplate[]>([]);
-  const [communityLoading, setCommunityLoading] = useState(true);
   const [communitySearch, setCommunitySearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [selectedCommunityId, setSelectedCommunityId] = useState<string | null>(null);
@@ -87,32 +97,53 @@ export function CreateProject({ onComplete, onCancel }: CreateProjectProps) {
     return () => clearTimeout(timer);
   }, [communitySearch]);
 
-  // Fetch templates from API (server-side search)
-  const fetchTemplates = useCallback(() => {
-    setCommunityLoading(true);
-    const params: Record<string, string | number> = {};
-    if (debouncedSearch) params.search = debouncedSearch;
-    invoke<string>('fetch_community_templates', params)
-      .then((raw) => {
-        const data = JSON.parse(raw) as { templates: CommunityTemplate[] };
-        setCommunityTemplates(data.templates);
-      })
-      .catch(() => {
-        // Silently fail — user sees empty state
-      })
-      .finally(() => setCommunityLoading(false));
-  }, [debouncedSearch]);
+  // Fetch templates from API (server-side search). The search term is an
+  // argument, not a closure, so `execute` stays stable across keystrokes.
+  const {
+    data: fetchedTemplates,
+    isLoading: isFetchingTemplates,
+    error: fetchTemplatesError,
+    execute: fetchTemplates,
+  } = useAsyncState<CommunityTemplate[], [string]>(
+    async (search: string) => {
+      const params: Record<string, string | number> = {};
+      if (search) params.search = search;
+      const raw = await invoke<string>('fetch_community_templates', params);
+      return (JSON.parse(raw) as { templates: CommunityTemplate[] }).templates;
+    },
+    {
+      onError: (err) => {
+        // The backend classifies these Expected (offline / API unreachable), so
+        // warn rather than error — but the user must still be told the fetch
+        // failed instead of being shown "No templates found" (issue #754).
+        logger.warn('[CreateProject] Failed to fetch community templates', { error: err.message });
+      },
+    }
+  );
+
+  /**
+   * Set when the fetch itself failed (offline, API down, parse error) so the
+   * gallery can say so and offer a retry, instead of the identical-looking
+   * "No templates found" the search-miss case shows (issue #754).
+   */
+  const communityError = fetchTemplatesError?.message ?? null;
+  // A failed fetch shows the error, never a stale list from an earlier search.
+  const communityTemplates = communityError ? [] : (fetchedTemplates ?? []);
+  // `data === null` means the first fetch hasn't landed yet — still loading, so
+  // the first paint is skeletons rather than a momentary "No templates found".
+  const communityLoading =
+    isFetchingTemplates || (fetchedTemplates === null && fetchTemplatesError === null);
 
   // Fetch on mount and when search changes
   useEffect(() => {
-    fetchTemplates();
-  }, [fetchTemplates]);
+    void fetchTemplates(debouncedSearch);
+  }, [fetchTemplates, debouncedSearch]);
 
   // Re-fetch every 50 minutes to keep signed zip_urls fresh (they expire after 1 hour)
   useEffect(() => {
-    const interval = setInterval(fetchTemplates, 50 * 60 * 1000);
+    const interval = setInterval(() => void fetchTemplates(debouncedSearch), 50 * 60 * 1000);
     return () => clearInterval(interval);
-  }, [fetchTemplates]);
+  }, [fetchTemplates, debouncedSearch]);
 
   const handleCommunitySelect = (template: CommunityTemplate) => {
     setSelectedCommunityId(template.id === selectedCommunityId ? null : template.id);
@@ -121,7 +152,33 @@ export function CreateProject({ onComplete, onCancel }: CreateProjectProps) {
   const selectedCommunityTemplate =
     communityTemplates.find((t) => t.id === selectedCommunityId) ?? null;
 
+  /**
+   * A project name from the site's host.
+   *
+   * The host, never the path: naming it after the page someone happened to
+   * paste would give `/pricing` and `/about` different project names for the
+   * same site.
+   */
+  const nameFromUrl = (url: string): string => {
+    try {
+      return new URL(url).hostname.replace(/^www\./, '').replace(/[^a-z0-9]+/gi, '-');
+    } catch {
+      return 'migrated-site';
+    }
+  };
+
   const handleContinue = async () => {
+    if (activeTab === 'url') {
+      if (!normalisedSiteUrl || !selectedTemplate) return;
+      // Carried into creation so the hand-off happens in the same breath as
+      // the workspace opening; the name is only a suggestion and the next
+      // step still lets it be changed.
+      setMigrationUrl(normalisedSiteUrl);
+      setProjectName(nameFromUrl(normalisedSiteUrl));
+      rawHandleContinue();
+      return;
+    }
+
     if (activeTab === 'scratch') {
       if (setAsDefaultChecked && selectedTemplate) {
         saveDefaultTemplate(selectedTemplate.id);
@@ -141,8 +198,17 @@ export function CreateProject({ onComplete, onCancel }: CreateProjectProps) {
         setZipFileName(selectedCommunityTemplate.name + '.zip');
         rawHandleContinue();
       } catch (err) {
-        // Show error inline — don't block the modal
-        logger.error('Failed to download community template', { error: err });
+        // Surface the failure (don't block the modal) — a silent catch left the
+        // button snapping back to "Continue" with no explanation.
+        const detail = formatCommandError(asCommandError(err));
+        logger.error('Failed to download community template', {
+          template: selectedCommunityTemplate.name,
+          error: detail,
+        });
+        setError(
+          `Couldn't download "${selectedCommunityTemplate.name}": ${detail}. ` +
+            'Check your connection and try again.'
+        );
       } finally {
         setDownloading(false);
       }
@@ -172,29 +238,11 @@ export function CreateProject({ onComplete, onCancel }: CreateProjectProps) {
               return (
                 <div key={step.id} className={`checklist-item ${status}`}>
                   {status === 'done' ? (
-                    <svg
-                      width="18"
-                      height="18"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2.5"
-                    >
-                      <polyline points="20 6 9 17 4 12" />
-                    </svg>
+                    <CheckIcon size={18} />
                   ) : status === 'active' ? (
                     <Spinner />
                   ) : (
-                    <svg
-                      width="18"
-                      height="18"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                    >
-                      <circle cx="12" cy="12" r="10" />
-                    </svg>
+                    <PendingCircleIcon size={18} />
                   )}
                   <span>{step.label}</span>
                 </div>
@@ -233,155 +281,136 @@ export function CreateProject({ onComplete, onCancel }: CreateProjectProps) {
               <p>Select a starting point</p>
             </div>
             <button className="create-modal-close" onClick={onCancel} type="button">
-              <svg
-                width="20"
-                height="20"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-              >
-                <line x1="18" y1="6" x2="6" y2="18" />
-                <line x1="6" y1="6" x2="18" y2="18" />
-              </svg>
+              <CloseIcon size={20} />
             </button>
           </div>
 
-          <div className="create-tabs">
-            <button
-              type="button"
-              className={`create-tab ${activeTab === 'scratch' ? 'active' : ''}`}
-              onClick={() => setActiveTab('scratch')}
-            >
-              Start from Scratch
-            </button>
-            <button
-              type="button"
-              className={`create-tab ${activeTab === 'template' ? 'active' : ''}`}
-              onClick={() => setActiveTab('template')}
-            >
-              Start from Template
-            </button>
-          </div>
+          <Tabs value={activeTab} onValueChange={(next) => setActiveTab(next as typeof activeTab)}>
+            <TabsList className="create-tabs" variant="stretch" aria-label="Project source">
+              <TabsTab value="scratch" className="create-tab">
+                Start from Scratch
+              </TabsTab>
+              <TabsTab value="template" className="create-tab">
+                Start from Template
+              </TabsTab>
+              <TabsTab value="url" className="create-tab">
+                From a URL
+              </TabsTab>
+            </TabsList>
 
-          {activeTab === 'scratch' && (
-            <>
-              <div className="stack-grid">
-                {TEMPLATES.map((template) => (
-                  <button
-                    key={template.id}
-                    type="button"
-                    className={`stack-card ${selectedTemplate?.id === template.id && !hasZipTemplate ? 'stack-card-selected' : ''}`}
-                    onClick={() => {
-                      handleTemplateSelect(template);
-                      void trackEvent('template_selected', {
-                        template_id: template.id,
-                        $screen_name: 'Create Project',
-                      });
-                      setSetAsDefaultChecked(false);
-                    }}
-                  >
-                    <span className="stack-card-name">{template.name}</span>
-                    <span className="stack-card-desc">{template.description}</span>
-                    {selectedTemplate?.id === template.id && !hasZipTemplate && (
-                      <div className="stack-card-check">
-                        <svg
-                          width="14"
-                          height="14"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="3"
-                        >
-                          <polyline points="20 6 9 17 4 12" />
-                        </svg>
+            <TabsPanel value="scratch" className="create-tab-panel">
+              {activeTab === 'scratch' && (
+                <>
+                  {TEMPLATE_GROUPS.map((group) => {
+                    const groupTemplates = TEMPLATES.filter((t) => t.category === group.id);
+                    if (groupTemplates.length === 0) return null;
+                    return (
+                      <div key={group.id} className="stack-group">
+                        <h3 className="stack-group-title">{group.label}</h3>
+                        <div className="stack-grid">
+                          {groupTemplates.map((template) => (
+                            <TemplateCard
+                              key={template.id}
+                              name={template.name}
+                              description={template.description}
+                              selected={selectedTemplate?.id === template.id && !hasZipTemplate}
+                              onSelect={() => {
+                                handleTemplateSelect(template);
+                                setSetAsDefaultChecked(false);
+                              }}
+                            />
+                          ))}
+                        </div>
                       </div>
+                    );
+                  })}
+
+                  {selectedTemplate &&
+                    selectedTemplate.id !== defaultTemplateId &&
+                    !hasZipTemplate && (
+                      <button
+                        type="button"
+                        className={`template-default-toggle ${setAsDefaultChecked ? 'active' : ''}`}
+                        onClick={() => setSetAsDefaultChecked(!setAsDefaultChecked)}
+                      >
+                        {setAsDefaultChecked ? 'Will be your default' : 'Set as default?'}
+                      </button>
                     )}
-                  </button>
-                ))}
-              </div>
-
-              {selectedTemplate && selectedTemplate.id !== defaultTemplateId && !hasZipTemplate && (
-                <button
-                  type="button"
-                  className={`template-default-toggle ${setAsDefaultChecked ? 'active' : ''}`}
-                  onClick={() => setSetAsDefaultChecked(!setAsDefaultChecked)}
-                >
-                  {setAsDefaultChecked ? 'Will be your default' : 'Set as default?'}
-                </button>
+                </>
               )}
-            </>
-          )}
+            </TabsPanel>
 
-          {activeTab === 'template' && (
-            <>
-              <TemplateGallery
-                templates={communityTemplates}
-                loading={communityLoading}
-                onSelect={handleCommunitySelect}
-                selectedId={selectedCommunityId}
-                searchQuery={communitySearch}
-                onSearchChange={setCommunitySearch}
-              />
-
-              <div className="template-divider">
-                <span>or upload a template</span>
-              </div>
-
-              {!hasZipTemplate ? (
-                <div
-                  ref={dropZoneRef}
-                  className={`template-dropzone ${isDragging ? 'dragging' : ''}`}
-                  onDragEnter={handleDragEnter}
-                  onDragOver={handleDragOver}
-                  onDragLeave={handleDragLeave}
-                  onDrop={handleDrop}
-                  onClick={() => fileInputRef.current?.click()}
-                >
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept=".zip"
-                    onChange={handleFileSelect}
-                    style={{ display: 'none' }}
+            <TabsPanel value="template" className="create-tab-panel">
+              {activeTab === 'template' && (
+                <>
+                  <TemplateGallery
+                    templates={communityTemplates}
+                    loading={communityLoading}
+                    onSelect={handleCommunitySelect}
+                    selectedId={selectedCommunityId}
+                    searchQuery={communitySearch}
+                    onSearchChange={setCommunitySearch}
+                    loadError={communityError}
+                    onRetry={() => void fetchTemplates(debouncedSearch)}
                   />
-                  <UploadIcon size={24} />
-                  <p>Drop a template .zip file here</p>
-                  <span>or click to browse</span>
-                </div>
-              ) : (
-                <div className="template-zip-selected">
-                  <div className="template-zip-info">
-                    <svg
-                      width="20"
-                      height="20"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                    >
-                      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                      <polyline points="14 2 14 8 20 8" />
-                    </svg>
-                    <span>{displayZipName}</span>
+
+                  <div className="template-divider">
+                    <span>or upload a template</span>
                   </div>
-                  <button type="button" className="template-zip-remove" onClick={handleRemoveZip}>
-                    <svg
-                      width="16"
-                      height="16"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
+
+                  {!hasZipTemplate ? (
+                    <div
+                      ref={dropZoneRef}
+                      className={`template-dropzone ${isDragging ? 'dragging' : ''}`}
+                      onDragEnter={handleDragEnter}
+                      onDragOver={handleDragOver}
+                      onDragLeave={handleDragLeave}
+                      onDrop={handleDrop}
+                      onClick={() => fileInputRef.current?.click()}
                     >
-                      <line x1="18" y1="6" x2="6" y2="18" />
-                      <line x1="6" y1="6" x2="18" y2="18" />
-                    </svg>
-                  </button>
-                </div>
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        accept=".zip"
+                        onChange={handleFileSelect}
+                        style={{ display: 'none' }}
+                      />
+                      <UploadIcon size={24} />
+                      <p>Drop a template .zip file here</p>
+                      <span>or click to browse</span>
+                    </div>
+                  ) : (
+                    <div className="template-zip-selected">
+                      <div className="template-zip-info">
+                        <FileIcon size={20} />
+                        <span>{displayZipName}</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="template-zip-remove"
+                        onClick={handleRemoveZip}
+                      >
+                        <CloseIcon size={16} />
+                      </button>
+                    </div>
+                  )}
+                </>
               )}
-            </>
-          )}
+            </TabsPanel>
+
+            <TabsPanel value="url" className="create-tab-panel">
+              {activeTab === 'url' && (
+                <SiteUrlPanel
+                  url={siteUrl}
+                  onUrlChange={setSiteUrl}
+                  templates={TEMPLATES.filter((t) => t.category === 'web')}
+                  selectedTemplateId={selectedTemplate?.id ?? null}
+                  onSelectTemplate={handleTemplateSelect}
+                  invalid={siteUrlInvalid}
+                />
+              )}
+            </TabsPanel>
+          </Tabs>
 
           {error && <p className="error">{error}</p>}
 
@@ -396,7 +425,9 @@ export function CreateProject({ onComplete, onCancel }: CreateProjectProps) {
                 downloading ||
                 (activeTab === 'scratch'
                   ? !selectedTemplate && !hasZipTemplate
-                  : !selectedCommunityId && !hasZipTemplate)
+                  : activeTab === 'url'
+                    ? !normalisedSiteUrl || !selectedTemplate
+                    : !selectedCommunityId && !hasZipTemplate)
               }
               onClick={() => void handleContinue()}
             >
@@ -421,17 +452,7 @@ export function CreateProject({ onComplete, onCancel }: CreateProjectProps) {
             </p>
           </div>
           <button className="create-modal-close" onClick={onCancel} type="button">
-            <svg
-              width="20"
-              height="20"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-            >
-              <line x1="18" y1="6" x2="6" y2="18" />
-              <line x1="6" y1="6" x2="18" y2="18" />
-            </svg>
+            <CloseIcon size={20} />
           </button>
         </div>
 

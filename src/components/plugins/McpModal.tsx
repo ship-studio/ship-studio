@@ -9,13 +9,31 @@
  */
 
 import { useEffect, useState, useCallback, useRef } from 'react';
-import { SearchIcon } from '../icons';
+import { Button } from '../primitives/Button';
 import { ModalFrame } from '../primitives/ModalFrame';
-import { Spinner } from '../primitives/Spinner';
-import { type McpServer, listMcpServers, addMcpServer, removeMcpServer } from '../../lib/mcp';
-import { trackEvent, trackSearch } from '../../lib/analytics';
+import { Tabs, TabsList, TabsPanel, TabsTab } from '../primitives/Tabs';
+import {
+  type McpServer,
+  listMcpServers,
+  addMcpServer,
+  removeMcpServer,
+  validateMcpAddCommand,
+  isMcpUnsupportedCliError,
+  isMcpInvalidInputError,
+  isMcpExpectedFailure,
+} from '../../lib/mcp';
+import { trackEvent } from '../../lib/analytics';
 import { logger } from '../../lib/logger';
+import { asCommandError, formatCommandError, isAgentNotInstalledError } from '../../lib/errors';
 import { useModal } from '../../contexts/ModalContext';
+import { useOptionalToast } from '../../contexts/ToastContext';
+import {
+  ExtensionListRow,
+  ExtensionManagerLayout,
+  ExtensionSearchField,
+  ExtensionState,
+  ScopeBadge,
+} from './extension';
 
 type Tab = 'connected' | 'add';
 type ScopeFilter = 'all' | 'user' | 'project';
@@ -35,6 +53,7 @@ export function McpModal({
   agentBinaryName = 'claude',
 }: McpModalProps) {
   const { isOpen, close: onClose } = useModal('mcp');
+  const { showToast } = useOptionalToast();
   const [activeTab, setActiveTab] = useState<Tab>('connected');
   const [scopeFilter, setScopeFilter] = useState<ScopeFilter>('all');
   const [servers, setServers] = useState<McpServer[]>([]);
@@ -72,8 +91,12 @@ export function McpModal({
       const result = await listMcpServers(projectPath, agentId);
       setServers(result);
     } catch (err) {
-      logger.error('Failed to load MCP servers', {
-        error: err instanceof Error ? err.message : String(err),
+      // "Agent CLI not installed" (backend marks it Expected, issue #594) and
+      // "CLI too old for mcp subcommands" (issue #550) are user-environment
+      // states — logger.error would auto-file a bug report for them.
+      const expected = isAgentNotInstalledError(err) || isMcpUnsupportedCliError(err);
+      logger[expected ? 'warn' : 'error']('Failed to load MCP servers', {
+        error: formatCommandError(asCommandError(err)),
       });
       setServers([]);
     } finally {
@@ -102,6 +125,18 @@ export function McpModal({
   const handleAdd = async () => {
     if (!addCommand.trim()) return;
 
+    // Validate before shelling out: a name with no command/URL would only
+    // fail at the CLI level with a raw "missing required argument
+    // 'commandOrUrl'" usage error (issue #588). Inline feedback, no toast,
+    // no log — the user just hasn't finished typing the command. The agentId
+    // selects OpenCode's stricter flag-unaware grammar (issue #655).
+    const validationError = validateMcpAddCommand(addCommand.trim(), agentBinaryName, agentId);
+    if (validationError) {
+      setAddError(validationError);
+      setAddSuccess(false);
+      return;
+    }
+
     setIsAdding(true);
     setAddError(null);
     setAddSuccess(false);
@@ -115,10 +150,44 @@ export function McpModal({
       await fetchServers();
       setActiveTab('connected');
     } catch (err) {
-      logger.error('Failed to add MCP server', {
-        error: err instanceof Error ? err.message : String(err),
-      });
-      setAddError(err instanceof Error ? err.message : String(err));
+      const message = formatCommandError(asCommandError(err));
+      if (isMcpUnsupportedCliError(err)) {
+        // The installed CLI predates `mcp add` entirely (older Codex builds) —
+        // a friendly "update your CLI" beats clap's raw usage dump (issue #550).
+        logger.warn('Failed to add MCP server: agent CLI lacks mcp subcommands', {
+          error: message,
+        });
+        setAddError(
+          `Your ${agentDisplayName} CLI is too old to manage MCP servers — update ${agentDisplayName} to its latest version, then try again.`
+        );
+      } else if (isAgentNotInstalledError(err)) {
+        // Missing CLI is a user-environment state, not a bug (issue #594).
+        logger.warn('Failed to add MCP server: agent CLI not installed', { error: message });
+        setAddError(
+          `${agentDisplayName} doesn't appear to be installed on this computer, so its MCP servers can't be managed. Install ${agentDisplayName} first, then try again.`
+        );
+      } else if (isMcpInvalidInputError(err)) {
+        // The backend's own input-shape validation (OpenCode config path) —
+        // a user-input problem the frontend pre-flight didn't catch, not an
+        // app bug. Inline feedback + warn, no auto-filed report (issue #655).
+        logger.warn('Failed to add MCP server: input rejected by agent parser', {
+          error: message,
+        });
+        setAddError(message);
+      } else if (isMcpExpectedFailure(err)) {
+        // Enterprise policy, an unreachable org gateway, the agent CLI's own
+        // config, or an upstream `mcp add -e` parser bug — the backend already
+        // classified all of these Expected and wrote the guidance into the
+        // message. Nothing Ship Studio can fix, so don't auto-file a report
+        // (issues #755, #763, #799, #800).
+        logger.warn('Failed to add MCP server: environment or agent-config condition', {
+          error: message,
+        });
+        setAddError(message);
+      } else {
+        logger.error('Failed to add MCP server', { error: message });
+        setAddError(message);
+      }
     } finally {
       setIsAdding(false);
     }
@@ -134,9 +203,37 @@ export function McpModal({
       void trackEvent('mcp_server_removed', { scope: server.scope, $screen_name: 'MCP Modal' });
       await fetchServers();
     } catch (err) {
-      logger.error('Failed to remove MCP server', {
-        error: err instanceof Error ? err.message : String(err),
-      });
+      const message = formatCommandError(asCommandError(err));
+      // CLI wording varies ("No MCP server named …", "No project-local MCP
+      // server found with name: …") — match the shape, not exact phrases
+      // (#295). The backend now also treats these as success (mcp.rs), so
+      // this is defense for wordings that slip through.
+      if (/no .*mcp server|not found|no such/i.test(message)) {
+        // Already gone (e.g. the preview bridge's remove-then-re-add cycle
+        // raced this click) — that's the outcome the user wanted, not an error.
+        // (This shape check also swallows "binary not found" — an uninstalled
+        // CLI has no servers to remove either way.)
+        await fetchServers();
+      } else if (isMcpUnsupportedCliError(err)) {
+        // CLI too old for `mcp remove` — environment state, not a bug (#550).
+        logger.warn('Failed to remove MCP server: agent CLI lacks mcp subcommands', {
+          error: message,
+        });
+        showToast(
+          `Your ${agentDisplayName} CLI is too old to manage MCP servers — update it, then try again.`,
+          'info'
+        );
+      } else if (isMcpExpectedFailure(err)) {
+        // Same Expected shapes as the add path (#755, #763, #799, #800). The
+        // remove path had no user-facing feedback at all on failure, so the
+        // row simply stopped spinning — surface the backend's guidance.
+        logger.warn('Failed to remove MCP server: environment or agent-config condition', {
+          error: message,
+        });
+        showToast(message, 'info');
+      } else {
+        logger.error('Failed to remove MCP server', { error: message });
+      }
     } finally {
       setRemovingServer(null);
     }
@@ -170,186 +267,174 @@ export function McpModal({
       className="mcp-modal"
     >
       <>
-        <div className="mcp-tabs">
-          <button
-            className={`mcp-tab ${activeTab === 'connected' ? 'active' : ''}`}
-            onClick={() => setActiveTab('connected')}
-          >
-            Connected
-          </button>
-          <button
-            className={`mcp-tab ${activeTab === 'add' ? 'active' : ''}`}
-            onClick={() => {
-              setActiveTab('add');
+        <Tabs
+          value={activeTab}
+          onValueChange={(next) => {
+            const tab = next as Tab;
+            setActiveTab(tab);
+            if (tab === 'add') {
               setAddError(null);
               setAddSuccess(false);
-            }}
+            }
+          }}
+        >
+          <ExtensionManagerLayout
+            tabs={
+              <TabsList className="mcp-tabs" aria-label="MCP servers view">
+                <TabsTab value="connected" className="mcp-tab">
+                  Connected
+                </TabsTab>
+                <TabsTab value="add" className="mcp-tab">
+                  Add
+                </TabsTab>
+              </TabsList>
+            }
+            footer={
+              <span className="extension-manager-layout__footer-hint">
+                Press <span className="help-shortcut">Esc</span> to close
+              </span>
+            }
           >
-            Add
-          </button>
-        </div>
-
-        <div className="mcp-modal-body">
-          {activeTab === 'connected' && (
-            <>
-              <div className="mcp-connected-controls">
-                <div className="mcp-search">
-                  <SearchIcon size={12} />
-                  <input
-                    ref={searchRef}
-                    type="text"
-                    className="mcp-search-input"
-                    placeholder="Filter servers..."
-                    value={searchQuery}
-                    onChange={(e) => {
-                      setSearchQuery(e.target.value);
-                      trackSearch('mcp_filter', e.target.value, 'MCP Modal');
-                    }}
-                    autoComplete="off"
-                    autoCorrect="off"
-                    autoCapitalize="off"
-                    spellCheck={false}
-                  />
-                </div>
-                <div className="mcp-filter-bar">
-                  <button
-                    className={`mcp-filter-btn ${scopeFilter === 'all' ? 'active' : ''}`}
-                    onClick={() => setScopeFilter('all')}
-                  >
-                    All
-                  </button>
-                  <button
-                    className={`mcp-filter-btn ${scopeFilter === 'user' ? 'active' : ''}`}
-                    onClick={() => setScopeFilter('user')}
-                  >
-                    User
-                  </button>
-                  <button
-                    className={`mcp-filter-btn ${scopeFilter === 'project' ? 'active' : ''}`}
-                    onClick={() => setScopeFilter('project')}
-                  >
-                    Project
-                  </button>
-                </div>
-              </div>
-
-              {isLoadingServers && servers.length === 0 && (
-                <div className="mcp-loading">
-                  <Spinner className="mcp-loading-spinner" />
-                  Loading MCP servers...
-                </div>
-              )}
-
-              {!isLoadingServers && filteredServers.length === 0 && (
-                <div className="mcp-empty">
-                  {debouncedQuery
-                    ? 'No matching servers found'
-                    : scopeFilter === 'all'
-                      ? 'No MCP servers configured yet'
-                      : `No ${scopeFilter}-scoped servers configured`}
-                </div>
-              )}
-
-              <div className="mcp-list">
-                {filteredServers.map((server) => (
-                  <div key={`${server.scope}-${server.name}`} className="mcp-row">
-                    <div className="mcp-server-info">
-                      <div className="mcp-server-name-row">
-                        <span
-                          className={`mcp-status-dot ${server.status}`}
-                          title={statusLabel(server.status)}
-                        />
-                        <span className="mcp-server-name">{server.name}</span>
-                      </div>
-                      <div className="mcp-server-meta">
-                        <span
-                          className={`mcp-scope-badge ${server.scope === 'project' ? 'project' : ''}`}
-                        >
-                          {server.scope}
-                        </span>
-                        <span className="mcp-status-label">{statusLabel(server.status)}</span>
-                      </div>
-                      {server.command_or_url && (
-                        <div className="mcp-server-command">{server.command_or_url}</div>
-                      )}
-                    </div>
-                    <button
-                      className="mcp-remove-btn"
-                      onClick={() => void handleRemove(server)}
-                      disabled={removingServer === serverKey(server)}
+            <TabsPanel value="connected" className="mcp-modal-body">
+              {activeTab === 'connected' && (
+                <>
+                  <div className="mcp-connected-controls">
+                    <ExtensionSearchField
+                      ref={searchRef}
+                      placeholder="Filter servers..."
+                      aria-label="Filter MCP servers"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="off"
+                      spellCheck={false}
+                    />
+                    <Tabs
+                      value={scopeFilter}
+                      mode="navigation"
+                      onValueChange={(next) => setScopeFilter(next as ScopeFilter)}
                     >
-                      {removingServer === serverKey(server) ? 'Removing...' : 'Remove'}
-                    </button>
+                      <TabsList aria-label="Filter MCP servers by scope">
+                        <TabsTab value="all">All</TabsTab>
+                        <TabsTab value="user">User</TabsTab>
+                        <TabsTab value="project">Project</TabsTab>
+                      </TabsList>
+                    </Tabs>
                   </div>
-                ))}
-              </div>
-            </>
-          )}
 
-          {activeTab === 'add' && (
-            <>
-              <div className="mcp-add-section">
-                <p className="mcp-add-description">
-                  Paste the full command to add an MCP server. The{' '}
-                  <code>{agentBinaryName} mcp add</code> prefix is optional.
-                </p>
-                <div className="mcp-add-input-wrapper">
-                  <input
-                    type="text"
-                    className="mcp-add-input"
-                    placeholder={`e.g. my-server -- npx -y @some/mcp-server`}
-                    value={addCommand}
-                    onChange={(e) => {
-                      setAddCommand(e.target.value);
-                      setAddError(null);
-                      setAddSuccess(false);
-                    }}
-                    onKeyDown={handleAddKeyDown}
-                    autoComplete="off"
-                    autoCorrect="off"
-                    autoCapitalize="off"
-                    spellCheck={false}
-                  />
-                  <button
-                    className="mcp-add-btn"
-                    onClick={() => void handleAdd()}
-                    disabled={isAdding || !addCommand.trim()}
-                  >
-                    {isAdding ? 'Adding...' : 'Add'}
-                  </button>
-                </div>
-                <div className="mcp-scope-toggle">
-                  <span className="mcp-scope-toggle-label">Scope:</span>
-                  <button
-                    type="button"
-                    className={`mcp-scope-btn ${addScope === 'user' ? 'active' : ''}`}
-                    onClick={() => setAddScope('user')}
-                  >
-                    User
-                  </button>
-                  <button
-                    type="button"
-                    className={`mcp-scope-btn ${addScope === 'project' ? 'active' : ''}`}
-                    onClick={() => setAddScope('project')}
-                    disabled={!projectPath}
-                  >
-                    Project
-                  </button>
-                </div>
-              </div>
+                  {isLoadingServers && servers.length === 0 && (
+                    <ExtensionState kind="loading" loadingLabel="Loading MCP servers">
+                      Loading MCP servers...
+                    </ExtensionState>
+                  )}
 
-              {addError && <div className="mcp-error">{addError}</div>}
+                  {!isLoadingServers && filteredServers.length === 0 && (
+                    <ExtensionState kind="empty">
+                      {debouncedQuery
+                        ? 'No matching servers found'
+                        : scopeFilter === 'all'
+                          ? 'No MCP servers configured yet'
+                          : `No ${scopeFilter}-scoped servers configured`}
+                    </ExtensionState>
+                  )}
 
-              {addSuccess && <div className="mcp-success">MCP server added successfully.</div>}
-            </>
-          )}
-        </div>
+                  <div className="mcp-list">
+                    {filteredServers.map((server) => (
+                      <ExtensionListRow
+                        key={`${server.scope}-${server.name}`}
+                        action={
+                          <Button
+                            variant="danger"
+                            size="compact"
+                            onClick={() => void handleRemove(server)}
+                            disabled={removingServer === serverKey(server)}
+                          >
+                            {removingServer === serverKey(server) ? 'Removing...' : 'Remove'}
+                          </Button>
+                        }
+                      >
+                        <div className="mcp-server-info">
+                          <div className="mcp-server-name-row">
+                            <span
+                              className={`mcp-status-dot ${server.status}`}
+                              title={statusLabel(server.status)}
+                            />
+                            <span className="mcp-server-name">{server.name}</span>
+                          </div>
+                          <div className="mcp-server-meta">
+                            <ScopeBadge scope={server.scope} />
+                            <span className="mcp-status-label">{statusLabel(server.status)}</span>
+                          </div>
+                          {server.command_or_url && (
+                            <div className="mcp-server-command">{server.command_or_url}</div>
+                          )}
+                        </div>
+                      </ExtensionListRow>
+                    ))}
+                  </div>
+                </>
+              )}
+            </TabsPanel>
 
-        <div className="mcp-footer">
-          <span className="mcp-footer-hint">
-            Press <span className="help-shortcut">Esc</span> to close
-          </span>
-        </div>
+            <TabsPanel value="add" className="mcp-modal-body">
+              {activeTab === 'add' && (
+                <>
+                  <div className="mcp-add-section">
+                    <p className="mcp-add-description">
+                      Paste the full command to add an MCP server. The{' '}
+                      <code>{agentBinaryName} mcp add</code> prefix is optional.
+                    </p>
+                    <div className="mcp-add-input-wrapper">
+                      <input
+                        type="text"
+                        className="mcp-add-input"
+                        placeholder={`e.g. my-server -- npx -y @some/mcp-server`}
+                        value={addCommand}
+                        onChange={(e) => {
+                          setAddCommand(e.target.value);
+                          setAddError(null);
+                          setAddSuccess(false);
+                        }}
+                        onKeyDown={handleAddKeyDown}
+                        autoComplete="off"
+                        autoCorrect="off"
+                        autoCapitalize="off"
+                        spellCheck={false}
+                      />
+                      <Button
+                        variant="primary"
+                        onClick={() => void handleAdd()}
+                        disabled={isAdding || !addCommand.trim()}
+                      >
+                        {isAdding ? 'Adding...' : 'Add'}
+                      </Button>
+                    </div>
+                    <div className="mcp-scope-toggle">
+                      <span className="mcp-scope-toggle-label">Scope:</span>
+                      <Tabs
+                        value={addScope}
+                        mode="navigation"
+                        onValueChange={(next) => setAddScope(next as AddScope)}
+                      >
+                        <TabsList aria-label="MCP server scope">
+                          <TabsTab value="user">User</TabsTab>
+                          <TabsTab value="project" disabled={!projectPath}>
+                            Project
+                          </TabsTab>
+                        </TabsList>
+                      </Tabs>
+                    </div>
+                  </div>
+
+                  {addError && <ExtensionState kind="error">{addError}</ExtensionState>}
+
+                  {addSuccess && <div className="mcp-success">MCP server added successfully.</div>}
+                </>
+              )}
+            </TabsPanel>
+          </ExtensionManagerLayout>
+        </Tabs>
       </>
     </ModalFrame>
   );

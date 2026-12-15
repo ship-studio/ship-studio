@@ -1,14 +1,15 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ModalFrame } from '../primitives/ModalFrame';
-import { SearchIcon } from '../icons';
+import { Tabs, TabsList, TabsPanel, TabsTab } from '../primitives/Tabs';
+import { CommandPlaceholderIcon, SearchIcon } from '@/components/icons';
 import { useConsumePendingTab, type PaletteContextKind } from './paletteContext';
 import { useRankedCommands, type RankedCommand } from '../../commands/useRankedCommands';
 import { recordRun } from '../../commands/frecency';
 import type { CommandCategory } from '../../commands/types';
 import { logger } from '../../lib/logger';
-import { trackEvent, trackSearch, cancelTrackedSearch } from '../../lib/analytics';
-
-type DismissReason = 'command_run' | 'manual';
+import { asCommandError, formatCommandError } from '../../lib/errors';
+import { useOptionalToast } from '../../contexts/ToastContext';
+import { trackEvent } from '../../lib/analytics';
 
 interface CommandPaletteProps {
   isOpen: boolean;
@@ -66,6 +67,7 @@ export function CommandPalette({
   context,
   currentProjectName,
 }: CommandPaletteProps) {
+  const { showToast } = useOptionalToast();
   const [query, setQuery] = useState('');
   const [activeTab, setActiveTabRaw] = useState<TabId>('all');
   const [selectedIdx, setSelectedIdx] = useState(0);
@@ -76,8 +78,6 @@ export function CommandPalette({
   // Analytics: track open duration and dismissal reason. The reason ref is set
   // by runSelected before it calls onClose so the close-side effect knows the
   // user invoked a command vs. dismissed via esc / click-outside.
-  const openedAtRef = useRef<number | null>(null);
-  const dismissReasonRef = useRef<DismissReason>('manual');
 
   const ranked = useRankedCommands({ kind: context, currentProjectName }, query);
 
@@ -106,25 +106,11 @@ export function CommandPalette({
       const pending = consumePendingTab();
       setActiveTabRaw(pending ?? 'all');
       inputRef.current?.focus();
-      openedAtRef.current = Date.now();
-      dismissReasonRef.current = 'manual';
       void trackEvent('palette_opened', {
         context,
         initial_tab: pending ?? 'all',
       });
     } else {
-      // Drop any pending debounced search — otherwise it fires *after* the
-      // palette is gone, attributing a search to a closed surface.
-      cancelTrackedSearch('palette');
-      // Fire close event before resetting state so we have the active tab.
-      if (openedAtRef.current !== null) {
-        void trackEvent('palette_closed', {
-          context,
-          dismissed_with: dismissReasonRef.current,
-          duration_ms: Date.now() - openedAtRef.current,
-        });
-        openedAtRef.current = null;
-      }
       setQuery('');
       setActiveTabRaw('all');
       setSelectedIdx(0);
@@ -148,24 +134,11 @@ export function CommandPalette({
 
   const tabs = context === 'project' ? PROJECT_TABS : HOME_TABS;
 
-  // Tab-switch tracking. `cause` distinguishes between explicit clicks and
-  // keyboard navigation so we can tell whether power users prefer arrows.
-  const setActiveTab = (next: TabId, cause: 'click' | 'keyboard') => {
-    if (next !== activeTab) {
-      void trackEvent('palette_tab_switched', {
-        from_tab: activeTab,
-        to_tab: next,
-        cause,
-        context,
-      });
-    }
+  const setActiveTab = (next: TabId, _cause: 'click' | 'keyboard') => {
     setActiveTabRaw(next);
   };
 
   const runSelected = (cmd: RankedCommand, position: number) => {
-    // Mark dismissal reason before close so the open/close effect tags the
-    // resulting palette_closed event correctly.
-    dismissReasonRef.current = 'command_run';
     const trimmedQuery = query.trim();
     void trackEvent('palette_command_run', {
       command_id: cmd.id,
@@ -174,7 +147,6 @@ export function CommandPalette({
       // with `total_results` so the metric is interpretable across queries.
       position,
       total_results: filtered.length,
-      query: trimmedQuery.slice(0, 100),
       query_length: trimmedQuery.length,
       had_query: trimmedQuery.length > 0,
       tab: activeTab,
@@ -183,15 +155,20 @@ export function CommandPalette({
     // Close first so the UI doesn't block on long-running handlers.
     onClose();
     recordRun(cmd.id);
+    // Surface failures — a silently-failing palette command kills trust in
+    // the palette. The toast carries the command title plus the real error.
+    const reportFailure = (kind: 'failed' | 'threw', err: unknown) => {
+      const detail = formatCommandError(asCommandError(err));
+      logger.error(`[CommandPalette] command ${kind}`, { id: cmd.id, error: detail });
+      showToast(`"${cmd.title}" failed: ${detail}`, 'error');
+    };
     try {
       const result = cmd.run();
       if (result && typeof (result as Promise<unknown>).then === 'function') {
-        (result as Promise<unknown>).catch((err) =>
-          logger.error('[CommandPalette] command failed', { id: cmd.id, error: String(err) })
-        );
+        (result as Promise<unknown>).catch((err) => reportFailure('failed', err));
       }
     } catch (err) {
-      logger.error('[CommandPalette] command threw', { id: cmd.id, error: String(err) });
+      reportFailure('threw', err);
     }
   };
 
@@ -240,11 +217,7 @@ export function CommandPalette({
           className="command-palette-input"
           placeholder={placeholderFor(context, currentProjectName)}
           value={query}
-          onChange={(e) => {
-            setQuery(e.target.value);
-            // Debounced (1s) — only the final query lands in PostHog.
-            trackSearch('palette', e.target.value);
-          }}
+          onChange={(e) => setQuery(e.target.value)}
           onKeyDown={handleKeyDown}
           autoComplete="off"
           autoCorrect="off"
@@ -261,56 +234,57 @@ export function CommandPalette({
         </div>
       )}
 
-      <div className="command-palette-tabs" role="tablist">
-        {tabs.map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            role="tab"
-            aria-selected={activeTab === tab.id}
-            className={`command-palette-tab ${activeTab === tab.id ? 'is-active' : ''}`}
-            onClick={() => setActiveTab(tab.id, 'click')}
-          >
-            {tab.label}
-          </button>
-        ))}
-      </div>
-
-      <div className="command-palette-list" role="listbox" ref={listRef}>
-        {filtered.length === 0 ? (
-          <div className="command-palette-empty">
-            {query ? `No matches for "${query}"` : 'No commands available here yet'}
+      <Tabs value={activeTab} onValueChange={(next) => setActiveTab(next as TabId, 'click')}>
+        <TabsList
+          variant="stretch"
+          appearance="underline"
+          className="command-palette-tabs"
+          aria-label="Command categories"
+        >
+          {tabs.map((tab) => (
+            <TabsTab key={tab.id} value={tab.id} width="fill" className="command-palette-tab">
+              {tab.label}
+            </TabsTab>
+          ))}
+        </TabsList>
+        <TabsPanel value={activeTab} className="command-palette-list-panel">
+          <div className="command-palette-list" role="listbox" ref={listRef}>
+            {filtered.length === 0 ? (
+              <div className="command-palette-empty">
+                {query ? `No matches for "${query}"` : 'No commands available here yet'}
+              </div>
+            ) : grouped ? (
+              grouped.map((group) => (
+                <div key={group.category} className="command-palette-group">
+                  <div className="command-palette-group-header">{GROUP_LABEL[group.category]}</div>
+                  {group.rows.map((cmd) => {
+                    const idx = flatIdx++;
+                    return (
+                      <CommandRow
+                        key={cmd.id}
+                        cmd={cmd}
+                        selected={idx === selectedIdx}
+                        onMouseEnter={() => setSelectedIdx(idx)}
+                        onClick={() => runSelected(cmd, idx)}
+                      />
+                    );
+                  })}
+                </div>
+              ))
+            ) : (
+              filtered.map((cmd, idx) => (
+                <CommandRow
+                  key={cmd.id}
+                  cmd={cmd}
+                  selected={idx === selectedIdx}
+                  onMouseEnter={() => setSelectedIdx(idx)}
+                  onClick={() => runSelected(cmd, idx)}
+                />
+              ))
+            )}
           </div>
-        ) : grouped ? (
-          grouped.map((group) => (
-            <div key={group.category} className="command-palette-group">
-              <div className="command-palette-group-header">{GROUP_LABEL[group.category]}</div>
-              {group.rows.map((cmd) => {
-                const idx = flatIdx++;
-                return (
-                  <CommandRow
-                    key={cmd.id}
-                    cmd={cmd}
-                    selected={idx === selectedIdx}
-                    onMouseEnter={() => setSelectedIdx(idx)}
-                    onClick={() => runSelected(cmd, idx)}
-                  />
-                );
-              })}
-            </div>
-          ))
-        ) : (
-          filtered.map((cmd, idx) => (
-            <CommandRow
-              key={cmd.id}
-              cmd={cmd}
-              selected={idx === selectedIdx}
-              onMouseEnter={() => setSelectedIdx(idx)}
-              onClick={() => runSelected(cmd, idx)}
-            />
-          ))
-        )}
-      </div>
+        </TabsPanel>
+      </Tabs>
 
       <div className="command-palette-footer">
         <span className="command-palette-hint">
@@ -363,7 +337,7 @@ function CommandRow({ cmd, selected, onMouseEnter, onClick }: RowProps) {
       </span>
       {cmd.shortcut && (
         <span className="command-palette-row-meta">
-          <kbd className="command-palette-kbd">{cmd.shortcut}</kbd>
+          <kbd className="workspace-sidebar-filter-shortcut">{cmd.shortcut}</kbd>
         </span>
       )}
     </button>
@@ -371,18 +345,5 @@ function CommandRow({ cmd, selected, onMouseEnter, onClick }: RowProps) {
 }
 
 function DefaultIcon(): ReactNode {
-  return (
-    <svg
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <circle cx="12" cy="12" r="3" />
-    </svg>
-  );
+  return <CommandPlaceholderIcon />;
 }

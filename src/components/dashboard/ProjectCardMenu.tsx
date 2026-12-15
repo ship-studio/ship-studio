@@ -4,23 +4,30 @@
  * Provides options for:
  * - Toggling main branch warning
  * - Moving to folder / exporting as template
- * - Deleting the project
+ * - Removing the project from Ship Studio or deleting local files
  *
  * @module components/ProjectCardMenu
  */
 
 import {
   TrashIcon,
-  FolderIcon,
+  MoveToFolderIcon,
+  PinIcon,
   WarningIcon,
-  DownloadIcon,
+  TemplateIcon,
   CloseIcon,
-  ImageIcon,
-  EditIcon,
-} from '../icons';
+  ImageUploadIcon,
+  EditFieldIcon,
+  MoveToWorkspaceIcon,
+  MoreHorizontalIcon,
+  SettingsIcon,
+} from '@/components/icons';
 import { Dropdown, DropdownItem, DropdownDivider } from '../primitives/Dropdown';
+import { IconButton } from '../primitives/IconButton';
 
 interface ProjectCardMenuProps {
+  /** Callback to open settings for this project */
+  onOpenSettings?: () => void;
   /** Whether main branch warning is hidden */
   hideMainBranchWarning: boolean;
   /** Callback when main branch warning toggle is clicked */
@@ -30,29 +37,33 @@ interface ProjectCardMenuProps {
   onRename?: () => void;
   /** Callback to move project to a folder */
   onMoveToFolder?: () => void;
+  /** Callback to move project to a different workspace */
+  onMoveToWorkspace?: () => void;
   /** Callback to export project as a template zip */
   onExportAsTemplate?: () => void;
   /** Callback to upload a custom thumbnail image. When set, shows the
    *  "Upload new thumbnail" item; the parent owns the file picker. */
   onUploadThumbnail?: () => void;
-  /** Callback when delete is clicked */
+  /** Callback when deleting files from disk is clicked */
   onDelete: () => void;
-  /** Whether this is an external project (shows "Remove from list" instead of delete) */
+  /** Whether this is an external project */
   isExternal?: boolean;
-  /** Callback when remove from list is clicked (for external projects) */
+  /** Callback when remove from Ship Studio is clicked */
   onRemove?: () => void;
   /** Whether the project is currently pinned to the rail. Optional — when
    *  omitted, the pin/unpin row is hidden entirely (legacy callers). */
   isPinned?: boolean;
   /** Toggle pin state. Receives the desired new state. */
-  onTogglePin?: (pinned: boolean) => void;
+  onTogglePin?: (pinned: boolean) => void | Promise<void>;
 }
 
 export function ProjectCardMenu({
+  onOpenSettings,
   hideMainBranchWarning,
   onToggleMainBranchWarning,
   onRename,
   onMoveToFolder,
+  onMoveToWorkspace,
   onExportAsTemplate,
   onUploadThumbnail,
   onDelete,
@@ -66,16 +77,20 @@ export function ProjectCardMenu({
       <Dropdown
         align="right"
         trigger={(p) => (
-          <button
-            className="project-card-menu"
+          <IconButton
+            variant="ghost"
+            icon={<MoreHorizontalIcon />}
             title="Project options"
             aria-label="Project options"
             {...p}
-          >
-            &bull;&bull;&bull;
-          </button>
+          />
         )}
       >
+        {onOpenSettings && (
+          <DropdownItem icon={<SettingsIcon size={14} />} onSelect={onOpenSettings}>
+            <span>Project Settings</span>
+          </DropdownItem>
+        )}
         <DropdownItem
           icon={<WarningIcon size={14} />}
           onSelect={() => onToggleMainBranchWarning(!hideMainBranchWarning)}
@@ -86,48 +101,49 @@ export function ProjectCardMenu({
           </span>
         </DropdownItem>
         {onRename && !isExternal && (
-          <DropdownItem icon={<EditIcon size={14} />} onSelect={onRename}>
+          <DropdownItem icon={<EditFieldIcon size={14} />} onSelect={onRename}>
             <span>Rename project</span>
           </DropdownItem>
         )}
         {onMoveToFolder && (
-          <DropdownItem icon={<FolderIcon size={14} />} onSelect={onMoveToFolder}>
+          <DropdownItem icon={<MoveToFolderIcon size={14} />} onSelect={onMoveToFolder}>
             <span>Move to folder</span>
           </DropdownItem>
         )}
+        {onMoveToWorkspace && (
+          <DropdownItem icon={<MoveToWorkspaceIcon size={14} />} onSelect={onMoveToWorkspace}>
+            <span>Move to workspace</span>
+          </DropdownItem>
+        )}
         {onExportAsTemplate && (
-          <DropdownItem icon={<DownloadIcon size={14} />} onSelect={onExportAsTemplate}>
+          <DropdownItem icon={<TemplateIcon size={14} />} onSelect={onExportAsTemplate}>
             <span>Export as template</span>
           </DropdownItem>
         )}
         {onUploadThumbnail && (
-          <DropdownItem icon={<ImageIcon size={14} />} onSelect={onUploadThumbnail}>
+          <DropdownItem icon={<ImageUploadIcon size={14} />} onSelect={onUploadThumbnail}>
             <span>Upload new thumbnail</span>
           </DropdownItem>
         )}
         {onTogglePin && (
           <DropdownItem
-            icon={
-              <span
-                aria-hidden="true"
-                style={{ width: 14, display: 'inline-block', textAlign: 'center' }}
-              >
-                {isPinned ? '○' : '●'}
-              </span>
-            }
-            onSelect={() => onTogglePin(!isPinned)}
+            icon={<PinIcon size={14} />}
+            onSelect={() => {
+              void onTogglePin(!isPinned);
+            }}
           >
             <span>{isPinned ? 'Unpin from sidebar' : 'Pin to sidebar'}</span>
           </DropdownItem>
         )}
         <DropdownDivider />
-        {isExternal && onRemove ? (
-          <DropdownItem variant="danger" icon={<CloseIcon size={14} />} onSelect={onRemove}>
-            <span>Remove from list</span>
+        {onRemove && (
+          <DropdownItem icon={<CloseIcon size={14} />} onSelect={onRemove}>
+            <span>Remove from Ship Studio</span>
           </DropdownItem>
-        ) : (
+        )}
+        {!isExternal && (
           <DropdownItem variant="danger" icon={<TrashIcon size={14} />} onSelect={onDelete}>
-            <span>Delete project</span>
+            <span>Delete files from computer</span>
           </DropdownItem>
         )}
       </Dropdown>

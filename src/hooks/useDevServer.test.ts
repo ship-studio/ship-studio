@@ -14,6 +14,11 @@ vi.mock('../lib/project', () => ({
   getWorkspaceSubpath: vi.fn().mockResolvedValue(null),
   resolveWorkspacePath: (path: string, subpath: string | null) =>
     subpath ? `${path}/${subpath}` : path,
+  checkDependenciesInstalled: vi.fn().mockResolvedValue({
+    installed: true,
+    hasPackageJson: true,
+    workspaceHasPackageJson: true,
+  }),
 }));
 
 vi.mock('../lib/static-server', () => ({
@@ -57,13 +62,22 @@ describe('useDevServer', () => {
     vi.mocked(project.getCustomDevCommand).mockResolvedValue(null);
     vi.mocked(project.getForceStaticServe).mockResolvedValue(false);
     vi.mocked(project.getWorkspaceSubpath).mockResolvedValue(null);
+    vi.mocked(project.checkDependenciesInstalled).mockResolvedValue({
+      installed: true,
+      hasPackageJson: true,
+      workspaceHasPackageJson: true,
+    });
   });
 
   it('initializes with default state', () => {
     const { result } = renderHook(() => useDevServer('/path/to/project'));
 
     expect(result.current.devServerPort).toBe(3000);
+    // No reservation, bind, or announcement yet — 3000 is a placeholder, not
+    // a port that belongs to this project.
+    expect(result.current.knownDevServerPort).toBeNull();
     expect(result.current.projectType).toBe('unknown');
+    expect(result.current.projectTypeResolved).toBe(false);
     expect(result.current.isRestartingDevServer).toBe(false);
     expect(result.current.devServerOutputVersion).toBe(0);
     expect(result.current.healthOutputVersion).toBe(0);
@@ -137,6 +151,84 @@ describe('useDevServer', () => {
       });
 
       expect(result.current.devServerPort).toBe(8080);
+      expect(result.current.knownDevServerPort).toBe(8080);
+    });
+  });
+
+  describe('announced-port adoption', () => {
+    /** Start a PTY dev server and capture its output callback so tests can
+     *  feed it framework banner lines. */
+    async function startWithCapturedOutput(result: {
+      current: ReturnType<typeof useDevServer>;
+    }): Promise<(data: string) => void> {
+      const project = await import('../lib/project');
+      let onOutput: ((data: string) => void) | undefined;
+      vi.mocked(project.startDevServer).mockImplementation((_cwd, _port, _label, out) => {
+        onOutput = out;
+        return Promise.resolve({
+          pty: { kill: vi.fn(), onExit: vi.fn() } as never,
+          stop: vi.fn().mockResolvedValue(undefined),
+        } as never);
+      });
+      await act(async () => {
+        await result.current.startServerForProject('/path/to/project', 'proj', 3100, 'main');
+      });
+      expect(onOutput).toBeDefined();
+      return onOutput!;
+    }
+
+    it('adopts the port the dev server announces in its own output', async () => {
+      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const onOutput = await startWithCapturedOutput(result);
+
+      expect(result.current.devServerPort).toBe(3100);
+      expect(result.current.knownDevServerPort).toBe(3100);
+
+      // The requested port was taken — the framework auto-incremented.
+      act(() => {
+        onOutput('  ➜  Local:   http://localhost:3101/\n');
+      });
+
+      expect(result.current.devServerPort).toBe(3101);
+      expect(result.current.knownDevServerPort).toBe(3101);
+    });
+
+    it('strips ANSI colors before reading the announcement', async () => {
+      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const onOutput = await startWithCapturedOutput(result);
+
+      act(() => {
+        onOutput(
+          '  \x1b[32m➜\x1b[0m  \x1b[1mLocal\x1b[0m:   \x1b[36mhttp://localhost:4444/\x1b[0m\n'
+        );
+      });
+
+      expect(result.current.devServerPort).toBe(4444);
+    });
+
+    it('does not move the port for incidental localhost mentions', async () => {
+      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const onOutput = await startWithCapturedOutput(result);
+
+      act(() => {
+        onOutput('proxying api requests to http://localhost:8080\n');
+      });
+
+      expect(result.current.devServerPort).toBe(3100);
+    });
+
+    it('handles announcements split across PTY chunks', async () => {
+      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const onOutput = await startWithCapturedOutput(result);
+
+      act(() => {
+        onOutput('  - Local:        http://loc');
+      });
+      expect(result.current.devServerPort).toBe(3100);
+      act(() => {
+        onOutput('alhost:3102\n');
+      });
+      expect(result.current.devServerPort).toBe(3102);
     });
   });
 
@@ -149,6 +241,7 @@ describe('useDevServer', () => {
       });
 
       expect(result.current.projectType).toBe('statichtml');
+      expect(result.current.projectTypeResolved).toBe(true);
     });
   });
 
@@ -240,6 +333,97 @@ describe('useDevServer', () => {
       );
     });
 
+    it('skips the dev server when a framework config exists but no package.json (issue #593)', async () => {
+      const { detectProjectType } = await import('../lib/static-server');
+      const { startDevServer, checkDependenciesInstalled } = await import('../lib/project');
+      vi.mocked(detectProjectType).mockResolvedValue('nextjs');
+      vi.mocked(checkDependenciesInstalled).mockResolvedValue({
+        installed: true,
+        hasPackageJson: false,
+        workspaceHasPackageJson: false,
+      });
+
+      const { result } = renderHook(() => useDevServer('/path/to/project'));
+
+      await act(async () => {
+        await result.current.startServerForProject('/path/to/project', 'my-project', 3000, 'main');
+      });
+
+      expect(result.current.projectType).toBe('nextjs');
+      expect(startDevServer).not.toHaveBeenCalled();
+    });
+
+    it('skips the dev server when the workspace subpath has no package.json even though the repo root does (issue #656)', async () => {
+      const { detectProjectType } = await import('../lib/static-server');
+      const { startDevServer, checkDependenciesInstalled, getWorkspaceSubpath } =
+        await import('../lib/project');
+      vi.mocked(detectProjectType).mockResolvedValue('nextjs');
+      vi.mocked(getWorkspaceSubpath).mockResolvedValue('apps/web');
+      // Root has a package.json (so the OR-based flag is true), but the picked
+      // workspace subpath does not — the spawn at the subpath would be doomed.
+      vi.mocked(checkDependenciesInstalled).mockResolvedValue({
+        installed: true,
+        hasPackageJson: true,
+        workspaceHasPackageJson: false,
+      });
+
+      const { result } = renderHook(() => useDevServer('/path/to/project'));
+
+      await act(async () => {
+        await result.current.startServerForProject('/path/to/project', 'my-project', 3000, 'main');
+      });
+
+      expect(result.current.projectType).toBe('nextjs');
+      expect(startDevServer).not.toHaveBeenCalled();
+    });
+
+    it('starts the dev server at the workspace subpath when it has its own package.json', async () => {
+      const { detectProjectType } = await import('../lib/static-server');
+      const { startDevServer, checkDependenciesInstalled, getWorkspaceSubpath } =
+        await import('../lib/project');
+      vi.mocked(detectProjectType).mockResolvedValue('nextjs');
+      vi.mocked(getWorkspaceSubpath).mockResolvedValue('apps/web');
+      vi.mocked(checkDependenciesInstalled).mockResolvedValue({
+        installed: true,
+        hasPackageJson: true,
+        workspaceHasPackageJson: true,
+      });
+
+      const { result } = renderHook(() => useDevServer('/path/to/project'));
+
+      await act(async () => {
+        await result.current.startServerForProject('/path/to/project', 'my-project', 3000, 'main');
+      });
+
+      expect(startDevServer).toHaveBeenCalledWith(
+        '/path/to/project/apps/web',
+        3000,
+        'main',
+        expect.any(Function)
+      );
+    });
+
+    it('still starts the dev server when the backend predates workspaceHasPackageJson', async () => {
+      const { detectProjectType } = await import('../lib/static-server');
+      const { startDevServer, checkDependenciesInstalled, getWorkspaceSubpath } =
+        await import('../lib/project');
+      vi.mocked(detectProjectType).mockResolvedValue('nextjs');
+      vi.mocked(getWorkspaceSubpath).mockResolvedValue('apps/web');
+      // Older backend: field absent from the payload.
+      vi.mocked(checkDependenciesInstalled).mockResolvedValue({
+        installed: true,
+        hasPackageJson: true,
+      } as never);
+
+      const { result } = renderHook(() => useDevServer('/path/to/project'));
+
+      await act(async () => {
+        await result.current.startServerForProject('/path/to/project', 'my-project', 3000, 'main');
+      });
+
+      expect(startDevServer).toHaveBeenCalled();
+    });
+
     it('does not start a web dev server for native mobile projects', async () => {
       const { detectProjectType } = await import('../lib/static-server');
       const { startDevServer } = await import('../lib/project');
@@ -272,11 +456,95 @@ describe('useDevServer', () => {
       });
 
       expect(detectedType).toBe('unknown');
+      expect(result.current.projectTypeResolved).toBe(true);
+    });
+  });
+
+  describe('unexpected dev-server exit (issue #161)', () => {
+    /** Mock a dev-server handle whose pty exposes onExit, capturing the exit
+     *  watcher's callback so tests can simulate an external death. */
+    async function mockDevServerWithExit() {
+      const { detectProjectType } = await import('../lib/static-server');
+      const project = await import('../lib/project');
+      vi.mocked(detectProjectType).mockResolvedValue('nextjs');
+      const captured: { exitCb?: (e: { exitCode: number }) => void } = {};
+      vi.mocked(project.startDevServer).mockResolvedValue({
+        pty: {
+          kill: vi.fn(),
+          onExit: (cb: (e: { exitCode: number }) => void) => {
+            captured.exitCb = cb;
+            return { dispose: vi.fn() };
+          },
+        },
+        stop: vi.fn().mockResolvedValue(undefined),
+      } as never);
+      return captured;
+    }
+
+    it('records the exit when the process dies externally; a respawn clears it', async () => {
+      const captured = await mockDevServerWithExit();
+      const { result } = renderHook(() => useDevServer('/path/to/project'));
+
+      await act(async () => {
+        await result.current.startServerForProject('/path/to/project', 'p', 3000, 'main');
+      });
+      expect(result.current.devServerUnexpectedExit).toBeNull();
+      expect(result.current.isServerRunning('/path/to/project')).toBe(true);
+
+      // External death — e.g. an agent in the terminal kills the port.
+      act(() => {
+        captured.exitCb?.({ exitCode: 137 });
+      });
+      expect(result.current.devServerUnexpectedExit).toMatchObject({ exitCode: 137 });
+      expect(result.current.isServerRunning('/path/to/project')).toBe(false);
+
+      // A fresh spawn supersedes the record.
+      await act(async () => {
+        await result.current.startServerForProject('/path/to/project', 'p', 3000, 'main');
+      });
+      expect(result.current.devServerUnexpectedExit).toBeNull();
+      expect(result.current.isServerRunning('/path/to/project')).toBe(true);
+    });
+
+    it('does not record an exit for a stop Ship Studio initiated', async () => {
+      const captured = await mockDevServerWithExit();
+      const { result } = renderHook(() => useDevServer('/path/to/project'));
+
+      await act(async () => {
+        await result.current.startServerForProject('/path/to/project', 'p', 3000, 'main');
+      });
+      await act(async () => {
+        await result.current.stopServer('/path/to/project');
+      });
+      // The PTY's exit event fires after our own kill — must NOT be flagged.
+      act(() => {
+        captured.exitCb?.({ exitCode: 0 });
+      });
+      expect(result.current.devServerUnexpectedExit).toBeNull();
+    });
+
+    it('a restart clears the record before respawning', async () => {
+      const captured = await mockDevServerWithExit();
+      const { result } = renderHook(() => useDevServer('/path/to/project'));
+
+      await act(async () => {
+        await result.current.startServerForProject('/path/to/project', 'p', 3000, 'main');
+      });
+      act(() => {
+        captured.exitCb?.({ exitCode: 1 });
+      });
+      expect(result.current.devServerUnexpectedExit).not.toBeNull();
+
+      await act(async () => {
+        await result.current.handleRestartDevServer('/path/to/project');
+      });
+      expect(result.current.devServerUnexpectedExit).toBeNull();
+      expect(result.current.isServerRunning('/path/to/project')).toBe(true);
     });
   });
 
   describe('stopServer', () => {
-    it('clears project type', async () => {
+    it('keeps the last-known project type so the Preview tab survives a stop', async () => {
       const { result } = renderHook(() => useDevServer('/path/to/project'));
 
       act(() => {
@@ -287,7 +555,11 @@ describe('useDevServer', () => {
         await result.current.stopServer();
       });
 
-      expect(result.current.projectType).toBe('unknown');
+      // Live state is dropped (isServerRunning false), but the scalar view
+      // falls back to the last-known type — this is what keeps hasPreview
+      // (and therefore the Preview tab) true while nothing is running.
+      expect(result.current.isServerRunning('/path/to/project')).toBe(false);
+      expect(result.current.projectType).toBe('nextjs');
     });
   });
 

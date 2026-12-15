@@ -2,29 +2,17 @@
 
 use crate::cache::GIT_CACHE;
 use crate::errors::CommandError;
-use crate::external_command::run_with_timeout;
 use crate::types::{BranchInfo, SwitchResult};
 use crate::utils::{create_command, validate_project_path};
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, instrument, warn};
 
-/// Timeout for git network operations (fetch, push). Matches git/sync.rs.
-const GIT_NETWORK_TIMEOUT_SECS: u64 = 60;
-
-/// Run a network-facing git command with a timeout.
-async fn run_git_net(
-    args: &[&str],
-    cwd: &Path,
-    label: &str,
-) -> Result<std::process::Output, CommandError> {
-    let mut cmd = create_command("git");
-    cmd.args(args).current_dir(cwd);
-    let tokio_cmd = tokio::process::Command::from(cmd);
-    run_with_timeout(tokio_cmd, format!("git {label}"), GIT_NETWORK_TIMEOUT_SECS).await
-}
+// Network git ops (fetch, push --delete) go through the workspace-scoped helper
+// in the parent module so they authenticate as the project's workspace login;
+// their failures classify through classify_git_net_error (issue #560).
+use super::{classify_git_net_error, run_git_net};
 
 /// Tracks the last time `git fetch` was run per project path.
 /// Prevents redundant network I/O when the frontend polls `list_branches` frequently.
@@ -38,6 +26,29 @@ use super::{
     get_ahead_behind_batch, get_current_branch_sync, git_has_any_changes, load_project_metadata,
     save_project_metadata,
 };
+
+/// Failure message for a non-zero `git branch -a` exit. Git can die with a
+/// completely silent stderr (killed by the OS, an exec-level failure on
+/// Windows), and the unconditional `: {stderr}` suffix then produced "Failed
+/// to list branches: " — an empty, undiagnosable report (issue #811). Fall
+/// back to the exit code so telemetry always carries something, mirroring
+/// `git_status_failure_message` in status.rs (issue #682).
+fn list_branches_failure_message(stderr_trimmed: &str, exit_code: Option<i32>) -> String {
+    if stderr_trimmed.is_empty() {
+        return match exit_code {
+            Some(code) => format!("Failed to list branches (exit {code})"),
+            None => "Failed to list branches (terminated by signal)".to_string(),
+        };
+    }
+    // Include git's stderr — a bare "Failed to list branches" is
+    // undiagnosable from telemetry (issue #252) — but capped, like its
+    // status.rs twin: an unbounded dump floods the toast and telemetry
+    // (issue #547).
+    format!(
+        "Failed to list branches: {}",
+        super::status::truncate_stderr(stderr_trimmed)
+    )
+}
 
 /// List all branches (local and remote) with metadata
 #[tauri::command]
@@ -71,19 +82,51 @@ pub async fn list_branches(project_path: String) -> Result<Vec<BranchInfo>, Comm
         });
     }
 
-    // Get all branches (local and remote)
-    let output = create_command("git")
-        .args(["branch", "-a", "--format=%(refname:short)|%(objectname:short)|%(committerdate:unix)|%(authorname)|%(HEAD)"])
-        .current_dir(&validated_path)
-        .output()
-        .map_err(|e| e.to_string())?;
+    // Get all branches (local and remote). Labeled + EAGAIN-retried: this is
+    // polled frequently, so a transient spawn failure used to reach telemetry
+    // as a bare "os error 35" with no call-site context (issue #555).
+    let mut branch_cmd = crate::utils::git_command_in(&validated_path)?;
+    branch_cmd.args([
+        "branch",
+        "-a",
+        "--format=%(refname:short)|%(objectname:short)|%(committerdate:unix)|%(authorname)|%(HEAD)",
+    ]);
+    let output = crate::external_command::spawn_with_pressure_retry("git branch -a", || {
+        branch_cmd.output()
+    })?;
 
     if !output.status.success() {
-        return Err(("Failed to list branches".to_string()).into());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // Environment gaps (unaccepted Xcode license, missing CLT, macOS TCC
+        // denial) mean git itself can't run — an expected machine state with a
+        // user-side fix, not an app malfunction (issues #603/#546).
+        if let Some(gap) = crate::utils::git_environment_gap(&stderr) {
+            warn!(error = %stderr.trim(), "git blocked by an environment gap while listing branches");
+            return Err(gap);
+        }
+        if stderr.trim().is_empty() {
+            if let Some(gap) = crate::utils::git_exit_code_gap(output.status.code()) {
+                warn!(exit_code = ?output.status.code(), "git branch died silently with a known Windows crash code");
+                return Err(gap);
+            }
+        }
+        return Err(list_branches_failure_message(stderr.trim(), output.status.code()).into());
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Names that have a remote-tracking ref (origin/<name>) — i.e. published to
+    // GitHub. Collected across all lines so a local branch knows whether its
+    // remote counterpart exists.
+    let mut remote_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for line in stdout.lines() {
+        let raw = line.split('|').next().unwrap_or("").trim();
+        if let Some(name) = raw.strip_prefix("origin/") {
+            if !name.is_empty() && name != "HEAD" {
+                remote_names.insert(name.to_string());
+            }
+        }
+    }
 
     // First pass: collect branch metadata without ahead/behind
     struct BranchData {
@@ -144,6 +187,9 @@ pub async fn list_branches(project_path: String) -> Result<Vec<BranchInfo>, Comm
         .into_iter()
         .map(|b| {
             let (ahead, behind) = ahead_behind.get(&b.name).copied().unwrap_or((0, 0));
+            // Published if it's a remote branch itself, or a local branch with a
+            // matching origin/<name> ref.
+            let pushed = b.is_remote || remote_names.contains(&b.name);
             BranchInfo {
                 is_default: b.name == "main" || b.name == "master",
                 name: b.name,
@@ -153,6 +199,7 @@ pub async fn list_branches(project_path: String) -> Result<Vec<BranchInfo>, Comm
                 last_commit_author: b.last_commit_author,
                 ahead_of_main: ahead,
                 behind_main: behind,
+                pushed,
             }
         })
         .collect();
@@ -183,11 +230,10 @@ pub async fn get_current_branch(project_path: String) -> Result<String, CommandE
 
     let validated_path = validate_project_path(&project_path)?;
 
-    let output = create_command("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(&validated_path)
-        .output()
-        .map_err(|e| e.to_string())?;
+    let mut head_cmd = crate::utils::git_command_in(&validated_path)?;
+    head_cmd.args(["rev-parse", "--abbrev-ref", "HEAD"]);
+    let output =
+        crate::external_command::spawn_with_pressure_retry("git rev-parse", || head_cmd.output())?;
 
     if !output.status.success() {
         return Err(("Not a git repository".to_string()).into());
@@ -195,7 +241,10 @@ pub async fn get_current_branch(project_path: String) -> Result<String, CommandE
 
     let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if branch == "HEAD" {
-        return Err(("Detached HEAD state".to_string()).into());
+        // A normal git state (checked-out tag/commit, mid-rebase), not a
+        // malfunction — every caller already treats it as recoverable, so
+        // keep it out of telemetry (issue #317).
+        return Err(crate::errors::CommandError::expected("Detached HEAD state"));
     }
 
     // Cache the result
@@ -233,16 +282,17 @@ pub async fn switch_branch(
     let has_changes = git_has_any_changes(&validated_path)?;
 
     if has_changes && auto_stash {
-        let stash_output = create_command("git")
-            .args([
-                "stash",
-                "push",
-                "-m",
-                &format!("Auto-stash by Ship Studio (from {current_branch})"),
-            ])
-            .current_dir(&validated_path)
-            .output()
-            .map_err(|e| e.to_string())?;
+        let mut stash_cmd = crate::utils::git_command_in(&validated_path)?;
+        stash_cmd.args([
+            "stash",
+            "push",
+            "-m",
+            &format!("Auto-stash by Ship Studio (from {current_branch})"),
+        ]);
+        let stash_output =
+            crate::external_command::spawn_with_pressure_retry("git stash push", || {
+                stash_cmd.output()
+            })?;
 
         if stash_output.status.success() {
             let stdout = String::from_utf8_lossy(&stash_output.stdout);
@@ -274,19 +324,45 @@ pub async fn switch_branch(
         });
     }
 
-    // Try to checkout the branch
-    let checkout_output = create_command("git")
-        .args(["checkout", "--end-of-options", &branch_name])
-        .current_dir(&validated_path)
+    // Try to checkout the branch. When no local branch of that name exists,
+    // a bare `checkout <name>` leaves the choice to git's DWIM resolution,
+    // which refuses outright ("matched multiple (2) remote tracking branches")
+    // in a project with more than one remote carrying the same branch name.
+    // Qualify against origin ourselves in that case — the same explicit
+    // base-ref approach create_branch already takes (issue #729).
+    let local_exists = crate::utils::git_command_in(&validated_path)?
+        .args(["show-ref", "--verify", "--quiet"])
+        .arg(format!("refs/heads/{branch_name}"))
         .output()
-        .map_err(|e| e.to_string())?;
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let origin_exists = !local_exists
+        && crate::utils::git_command_in(&validated_path)?
+            .args(["show-ref", "--verify", "--quiet"])
+            .arg(format!("refs/remotes/origin/{branch_name}"))
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+
+    let mut checkout_cmd = crate::utils::git_command_in(&validated_path)?;
+    if origin_exists {
+        checkout_cmd
+            .arg("checkout")
+            .arg("--track")
+            .arg(format!("origin/{branch_name}"));
+    } else {
+        checkout_cmd.args(["checkout", "--end-of-options", &branch_name]);
+    }
+    let checkout_output =
+        crate::external_command::spawn_with_pressure_retry("git checkout", || {
+            checkout_cmd.output()
+        })?;
 
     if !checkout_output.status.success() {
         // Checkout failed - restore the stash if we made one
         if stashed {
-            if let Err(e) = create_command("git")
+            if let Err(e) = crate::utils::git_command_in(&validated_path)?
                 .args(["stash", "pop"])
-                .current_dir(&validated_path)
                 .output()
             {
                 warn!("Failed to restore stash after checkout failure: {}", e);
@@ -300,12 +376,46 @@ pub async fn switch_branch(
         }
 
         let stderr = String::from_utf8_lossy(&checkout_output.stderr);
+        // Pre-2.24 git doesn't understand the `--end-of-options` injection
+        // guard and fails resolving it as a pathspec — turn that confusing
+        // two-line error into a clear "your git is too old" (issue #364).
+        let error_message = if stderr.contains("pathspec '--end-of-options'") {
+            // Remediation must match the OS the app is running on — telling a
+            // Windows user to `brew install git` is a dead end (issue #513).
+            let remediation = if cfg!(target_os = "windows") {
+                "run `winget install --id Git.Git` or download the installer from \
+                 git-scm.com/download/win"
+            } else if cfg!(target_os = "linux") {
+                "install it with your distribution's package manager (e.g. `apt install git`, \
+                 `dnf install git`, or `pacman -S git`)"
+            } else {
+                "update the Xcode Command Line Tools or run `brew install git`"
+            };
+            format!(
+                "Your installed Git is too old for Ship Studio (Git 2.24 from 2019 or newer \
+                 is required). Update Git — {remediation} — then try again."
+            )
+        } else if stderr.contains("resolve your current index first")
+            || stderr.contains("needs merge")
+        {
+            // An abandoned merge left unmerged entries in the index — the
+            // conflict-resolution flow deliberately leaves git mid-merge, and
+            // closing it without finishing strands the repo there. Git's raw
+            // "you need to resolve your current index first" says nothing a
+            // user can act on (issue #417).
+            "A merge with unresolved conflicts is still in progress in this project. Finish \
+             resolving the conflicts (or discard the merge) before switching branches — the \
+             Resolve Conflicts flow will pick up where it left off."
+                .to_string()
+        } else {
+            stderr.to_string()
+        };
         return Ok(SwitchResult {
             success: false,
             stashed_changes: false,
             pending_stash_from: None,
             stash_applied: false,
-            error: Some(stderr.to_string()),
+            error: Some(error_message),
         });
     }
 
@@ -317,9 +427,8 @@ pub async fn switch_branch(
         // If we're switching back to the branch where we stashed from, offer to apply
         if stash_info.from_branch == branch_name {
             // Try to auto-apply the stash
-            let pop_output = create_command("git")
+            let pop_output = crate::utils::git_command_in(&validated_path)?
                 .args(["stash", "pop"])
-                .current_dir(&validated_path)
                 .output();
 
             if let Ok(output) = pop_output {
@@ -342,9 +451,8 @@ pub async fn switch_branch(
     }
 
     // Pull latest changes from remote
-    if let Err(e) = create_command("git")
+    if let Err(e) = crate::utils::git_command_in(&validated_path)?
         .args(["pull", "--ff-only"])
-        .current_dir(&validated_path)
         .output()
     {
         warn!("Failed to pull latest changes after branch switch: {}", e);
@@ -382,6 +490,15 @@ pub async fn switch_branch(
     })
 }
 
+/// User-facing message for the taken-name case, naming the branch instead of
+/// echoing git's raw `fatal:` line (issue #791).
+fn branch_already_exists_error(branch_name: &str) -> CommandError {
+    CommandError::expected(format!(
+        "A branch named '{branch_name}' already exists. Pick a different name, or switch to the \
+         existing branch."
+    ))
+}
+
 /// Create a new branch from a base branch
 #[tauri::command]
 #[instrument(name = "create_branch", skip(project_path), fields(project = %project_path, branch = %branch_name, from = %from_branch))]
@@ -400,11 +517,10 @@ pub async fn create_branch(
     }
 
     // Get the current branch name
-    let current_branch_output = create_command("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(&validated_path)
-        .output()
-        .map_err(|e| e.to_string())?;
+    let mut head_cmd = crate::utils::git_command_in(&validated_path)?;
+    head_cmd.args(["rev-parse", "--abbrev-ref", "HEAD"]);
+    let current_branch_output =
+        crate::external_command::spawn_with_pressure_retry("git rev-parse", || head_cmd.output())?;
 
     let current_branch = String::from_utf8_lossy(&current_branch_output.stdout)
         .trim()
@@ -413,39 +529,116 @@ pub async fn create_branch(
     let is_from_current =
         from_branch == current_branch || from_branch == format!("origin/{current_branch}");
 
+    // Capture the plain base name (strip any `origin/` prefix) before the checkout
+    // logic below moves `from_branch` — used to record fork lineage afterward.
+    let base_name = from_branch
+        .strip_prefix("origin/")
+        .unwrap_or(&from_branch)
+        .to_string();
+
     if is_from_current {
         // Create branch from current HEAD (preserves local changes)
-        let output = create_command("git")
-            .args(["checkout", "-b", &branch_name])
-            .current_dir(&validated_path)
-            .output()
-            .map_err(|e| e.to_string())?;
+        let mut co_cmd = crate::utils::git_command_in(&validated_path)?;
+        co_cmd.args(["checkout", "-b", &branch_name]);
+        let output = crate::external_command::spawn_with_pressure_retry("git checkout -b", || {
+            co_cmd.output()
+        })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            if is_branch_already_exists_error(&stderr) {
+                warn!(error = %stderr, "Branch creation blocked: name already taken");
+                return Err(branch_already_exists_error(&branch_name));
+            }
             return Err((stderr.to_string()).into());
         }
     } else {
-        // Creating from a different branch - fetch and use origin
-        let _ = run_git_net(&["fetch", "origin"], &validated_path, "fetch origin").await;
+        // Creating from a branch other than the one checked out. Prefer a LOCAL
+        // branch of that name and only fall back to the remote-tracking ref when
+        // no local branch exists (e.g. a teammate's branch we've only fetched).
+        // The old code always used `origin/<name>`, which failed for local-only
+        // branches once users could branch from any branch (not just always-
+        // pushed main): `origin/<name> is not a commit`.
+        let plain = from_branch
+            .strip_prefix("origin/")
+            .unwrap_or(&from_branch)
+            .to_string();
+        let explicit_remote = from_branch.starts_with("origin/");
 
-        let base_ref = if from_branch.starts_with("origin/") {
-            from_branch
+        let local_exists = !explicit_remote
+            && crate::utils::git_command_in(&validated_path)?
+                .args(["show-ref", "--verify", "--quiet"])
+                .arg(format!("refs/heads/{plain}"))
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+
+        let base_ref = if local_exists {
+            // Branch off the local tip; no network needed (may be unpushed).
+            plain.clone()
         } else {
-            format!("origin/{from_branch}")
+            // Only the remote has it — fetch, then use the tracking ref.
+            let _ = run_git_net(&["fetch", "origin"], &validated_path, "fetch origin").await;
+            format!("origin/{plain}")
         };
 
-        let output = create_command("git")
-            .args(["checkout", "-b", &branch_name, &base_ref])
-            .current_dir(&validated_path)
-            .output()
-            .map_err(|e| e.to_string())?;
+        let mut co_cmd = crate::utils::git_command_in(&validated_path)?;
+        co_cmd.args(["checkout", "-b", &branch_name, &base_ref]);
+        let output = crate::external_command::spawn_with_pressure_retry("git checkout -b", || {
+            co_cmd.output()
+        })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            // Uncommitted changes blocking the checkout is an everyday state
+            // the frontend already resolves with its commit-or-stash modal —
+            // error!() would page telemetry for it (issue #502). The raw
+            // stderr must still be returned: BranchesTab matches its wording.
+            if stderr.contains("overwritten by checkout")
+                || stderr.contains("commit your changes or stash")
+            {
+                warn!(error = %stderr, "Branch creation blocked by uncommitted changes");
+                // Everyday user state, not a malfunction — Expected keeps it
+                // out of telemetry while preserving the stderr text verbatim
+                // (BranchesTab/humanizeGitError match its wording). Covers
+                // both the tracked-file and untracked-file ("untracked working
+                // tree files would be overwritten") variants (issue #566).
+                return Err(crate::errors::CommandError::expected(stderr.to_string()));
+            }
+            // The base ref didn't resolve: "fatal: 'origin/Y' is not a commit
+            // and a branch 'X' cannot be created from it". The base branch was
+            // deleted or renamed on GitHub after the branch list loaded (or
+            // the fetch above failed) — a stale-state race with a user-side
+            // fix, not a malfunction (issue #692). The message wording is
+            // matched by isRecognizedGitFailure in src/lib/errors.ts — keep
+            // them byte-identical.
+            if is_missing_base_ref_error(&stderr) {
+                warn!(error = %stderr, "Branch creation base ref no longer exists");
+                return Err(crate::errors::CommandError::expected(
+                    "The branch this was based on no longer exists on GitHub. \
+                     Refresh your branches and try again.",
+                ));
+            }
+            // The name is already taken locally — a retried create or a stale
+            // branch list, fixable by picking another name (issue #791).
+            if is_branch_already_exists_error(&stderr) {
+                warn!(error = %stderr, "Branch creation blocked: name already taken");
+                return Err(branch_already_exists_error(&branch_name));
+            }
             error!(error = %stderr, "Failed to create branch");
             return Err((stderr.to_string()).into());
         }
+    }
+
+    // Record where this branch was cut from so the branch-graph visual can draw
+    // its fork lineage.
+    let mut metadata = load_project_metadata(&validated_path);
+    metadata
+        .branch_lineage
+        .get_or_insert_with(std::collections::HashMap::new)
+        .insert(branch_name.clone(), base_name);
+    if let Err(e) = save_project_metadata(&validated_path, &metadata) {
+        warn!(error = %e, "Failed to persist branch lineage");
     }
 
     // Invalidate branch cache after creating a new branch
@@ -456,6 +649,109 @@ pub async fn create_branch(
 
     info!("Branch created successfully");
     Ok(())
+}
+
+/// Publish a single branch to GitHub without opening a PR: `git push -u origin
+/// <branch>`. Pushes the named local branch (which need not be checked out) and
+/// sets its upstream. Used by the per-branch "Publish" action.
+#[tauri::command]
+#[instrument(name = "push_branch", skip(project_path), fields(project = %project_path, branch = %branch_name))]
+pub async fn push_branch(
+    app: tauri::AppHandle,
+    project_path: String,
+    branch_name: String,
+) -> Result<(), CommandError> {
+    let validated_path = validate_project_path(&project_path)?;
+
+    // Reject names git couldn't safely take as a ref argument.
+    if branch_name.is_empty()
+        || branch_name.contains(' ')
+        || branch_name.contains("..")
+        || branch_name.starts_with('-')
+    {
+        return Err(("Invalid branch name".to_string()).into());
+    }
+
+    info!("Publishing branch to GitHub");
+    // A blown network budget maps to Expected inside run_git_net itself, so
+    // every push path gets it, not just this one (issue #819).
+    let output = run_git_net(
+        &["push", "-u", "origin", &branch_name],
+        &validated_path,
+        "push branch",
+    )
+    .await?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // An already-published, unchanged branch is a success, not an error.
+        if !stderr.contains("Everything up-to-date") {
+            // run_git_net routes credential resolution through gh, so auth
+            // and connectivity failures wear gh/git wording — classify them
+            // as the expected states they are instead of raw telemetry-
+            // reported stderr (issue #560). Classified = environment, so log
+            // at warn (error! auto-files bug reports).
+            if let Some(err) = classify_git_net_error(&stderr) {
+                warn!(error = %stderr, "Publishing branch hit an expected gh/git failure");
+                return Err(err);
+            }
+            error!(error = %stderr, "Failed to publish branch");
+            return Err(crate::external_command::truncate_output(&stderr).into());
+        }
+    }
+
+    // Branch now has a remote counterpart — refresh cached branch data.
+    GIT_CACHE.invalidate(&project_path);
+    if let Ok(mut map) = LAST_FETCH.lock() {
+        map.remove(&project_path);
+    }
+
+    info!("Branch published successfully");
+    // Fire any `on push` workflows for this project. Spawned rather than
+    // awaited: publishing a branch must not sit behind an agent run.
+    crate::workflow_scheduler::spawn_event(
+        &app,
+        &validated_path.to_string_lossy(),
+        crate::commands::workflows::WorkflowEvent::Push,
+    );
+    Ok(())
+}
+
+/// Git refusing `checkout -b <new> <base>` because the base ref doesn't
+/// resolve to a commit — "fatal: 'origin/Y' is not a commit and a branch 'X'
+/// cannot be created from it". Happens when the base branch was deleted or
+/// renamed on the remote after the branch list loaded (issue #692).
+fn is_missing_base_ref_error(stderr: &str) -> bool {
+    stderr.contains("is not a commit and a branch")
+}
+
+/// Git refusing `checkout -b <name>` because that branch name is taken —
+/// "fatal: a branch named 'X' already exists". An everyday user state (a
+/// retried create, or a stale branch list), not a malfunction (issue #791).
+fn is_branch_already_exists_error(stderr: &str) -> bool {
+    let lower = stderr.to_lowercase();
+    lower.contains("a branch named") && lower.contains("already exists")
+}
+
+/// GitHub's pre-receive hook refusing `push --delete` for the repository's
+/// default branch — "! [remote rejected] X (refusing to delete the current
+/// branch: refs/heads/X)". By design on GitHub's side, whatever the branch is
+/// named, so the local main/master name check can't catch it (issue #792).
+fn is_default_branch_delete_refusal(stderr: &str) -> bool {
+    stderr
+        .to_lowercase()
+        .contains("refusing to delete the current branch")
+}
+
+/// Git refusing `branch -D` because the branch is checked out in another
+/// worktree — a by-design guard, not a malfunction (issue #562). Wording
+/// varies across git versions: newer git says "cannot delete branch '…' used
+/// by worktree at '…'", older git says "Cannot delete branch '…' checked out
+/// at '…'".
+fn is_worktree_delete_refusal(stderr: &str) -> bool {
+    let lower = stderr.to_lowercase();
+    lower.contains("cannot delete branch")
+        && (lower.contains("used by worktree") || lower.contains("checked out at"))
 }
 
 /// Delete a branch (local and optionally remote)
@@ -481,30 +777,41 @@ pub async fn delete_branch(
     }
 
     // Get current branch to make sure we're not on it
-    let current = create_command("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(&validated_path)
-        .output()
-        .map_err(|e| e.to_string())?;
+    let mut head_cmd = crate::utils::git_command_in(&validated_path)?;
+    head_cmd.args(["rev-parse", "--abbrev-ref", "HEAD"]);
+    let current =
+        crate::external_command::spawn_with_pressure_retry("git rev-parse", || head_cmd.output())?;
 
     let current_branch = String::from_utf8_lossy(&current.stdout).trim().to_string();
     if current_branch == branch_name {
-        return Err(
-            "Cannot delete the current branch. Switch to another branch first."
-                .to_string()
-                .into(),
-        );
+        // By-design guard, not a malfunction — Expected keeps the (rare)
+        // post-merge-cleanup race out of telemetry (issue #458).
+        return Err(crate::errors::CommandError::expected(
+            "Cannot delete the current branch. Switch to another branch first.",
+        ));
     }
 
     // Delete local branch
-    let local_output = create_command("git")
-        .args(["branch", "-D", "--", &branch_name])
-        .current_dir(&validated_path)
-        .output()
-        .map_err(|e| e.to_string())?;
+    let mut del_cmd = crate::utils::git_command_in(&validated_path)?;
+    del_cmd.args(["branch", "-D", "--", &branch_name]);
+    let local_output =
+        crate::external_command::spawn_with_pressure_retry("git branch -D", || del_cmd.output())?;
 
     if !local_output.status.success() {
         let stderr = String::from_utf8_lossy(&local_output.stderr);
+        // Git refuses to delete a branch that's checked out in another
+        // worktree — a by-design guard exactly like the current-branch case
+        // above, not a malfunction. Replace the raw stderr (which leaks the
+        // other worktree's absolute path into the toast) with a clear,
+        // actionable message naming the branch (issue #562).
+        if is_worktree_delete_refusal(&stderr) {
+            warn!(error = %stderr, "Branch delete blocked: checked out in another worktree");
+            return Err(crate::errors::CommandError::expected(format!(
+                "The branch '{branch_name}' is checked out in another worktree, so it can't be \
+                 deleted. Remove that worktree first (Branches → Worktrees), then delete the \
+                 branch."
+            )));
+        }
         if !stderr.contains("not found") {
             return Err((stderr.to_string()).into());
         }
@@ -512,6 +819,7 @@ pub async fn delete_branch(
 
     // Delete remote branch if requested
     if delete_remote {
+        // Timeouts map to Expected inside run_git_net (issue #819).
         let remote_output = run_git_net(
             &["push", "origin", "--delete", &branch_name],
             &validated_path,
@@ -522,8 +830,32 @@ pub async fn delete_branch(
         if !remote_output.status.success() {
             let stderr = String::from_utf8_lossy(&remote_output.stderr);
             if !stderr.contains("remote ref does not exist") {
+                // GitHub refuses `push --delete` for the repo's default branch
+                // ("refusing to delete the current branch: refs/heads/<name>")
+                // — by design, and the name check above only covers
+                // main/master, so a renamed default branch landed here as raw
+                // stderr + telemetry (issue #792).
+                if is_default_branch_delete_refusal(&stderr) {
+                    warn!(error = %stderr, "Remote branch delete refused: default branch on GitHub");
+                    return Err(CommandError::expected(format!(
+                        "'{branch_name}' is this repository's default branch on GitHub, so GitHub \
+                         won't let it be deleted. The local copy has been removed; change the \
+                         default branch in the repository's GitHub settings if you also want the \
+                         remote one gone."
+                    )));
+                }
+                // Same expected gh/git failure classification as push_branch
+                // (issue #560).
+                if let Some(err) = classify_git_net_error(&stderr) {
+                    warn!(error = %stderr, "Remote branch delete hit an expected gh/git failure");
+                    return Err(err);
+                }
                 error!(error = %stderr, "Failed to delete remote branch");
-                return Err((format!("Failed to delete remote branch: {stderr}")).into());
+                return Err(format!(
+                    "Failed to delete remote branch: {}",
+                    crate::external_command::truncate_output(&stderr)
+                )
+                .into());
             }
         }
 
@@ -534,10 +866,22 @@ pub async fn delete_branch(
         // surfaces remote-tracking refs as branches, that stale ref makes the branch
         // look undeleted (the reported "auto clean doesn't delete the branch anymore").
         // `-rD` is a harmless no-op when the ref is already gone or there's no remote.
-        let _ = create_command("git")
+        let _ = crate::utils::git_command_in(&validated_path)?
             .args(["branch", "-rD", &format!("origin/{branch_name}")])
-            .current_dir(&validated_path)
             .output();
+    }
+
+    // Drop the deleted branch's lineage record — without this the map grows
+    // forever across a project's life. Entries whose *base* was this branch
+    // stay: their child branches still exist and the graph falls back to
+    // merge-base inference for them.
+    let mut metadata = load_project_metadata(&validated_path);
+    if let Some(lineage) = metadata.branch_lineage.as_mut() {
+        if lineage.remove(&branch_name).is_some() {
+            if let Err(e) = save_project_metadata(&validated_path, &metadata) {
+                warn!(error = %e, "Failed to prune branch lineage after delete");
+            }
+        }
     }
 
     // Invalidate caches so next list_branches gets fresh data
@@ -548,4 +892,117 @@ pub async fn delete_branch(
 
     info!("Branch deleted successfully");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        is_branch_already_exists_error, is_default_branch_delete_refusal,
+        is_missing_base_ref_error, is_worktree_delete_refusal, list_branches_failure_message,
+    };
+
+    // The #562 shape: deleting a branch that another worktree has checked out.
+    #[test]
+    fn worktree_delete_refusal_matches_current_git_wording() {
+        let stderr = "error: cannot delete branch 'acss-prog/data-fetch-stats' used by worktree at '/Users/x/ShipStudio/acss-poc'";
+        assert!(is_worktree_delete_refusal(stderr));
+    }
+
+    #[test]
+    fn worktree_delete_refusal_matches_older_git_wording() {
+        let stderr =
+            "error: Cannot delete branch 'feature/x' checked out at '/Users/x/ShipStudio/proj'";
+        assert!(is_worktree_delete_refusal(stderr));
+    }
+
+    // The #692 shape: creating a branch from a base whose remote ref is gone.
+    #[test]
+    fn missing_base_ref_error_matches_git_wording() {
+        let stderr = "fatal: 'origin/feature-x' is not a commit and a branch 'my-branch' cannot be created from it";
+        assert!(is_missing_base_ref_error(stderr));
+    }
+
+    #[test]
+    fn missing_base_ref_error_ignores_other_checkout_failures() {
+        assert!(!is_missing_base_ref_error(
+            "error: Your local changes to the following files would be overwritten by checkout"
+        ));
+        assert!(!is_missing_base_ref_error(
+            "fatal: a branch named 'my-branch' already exists"
+        ));
+        assert!(!is_missing_base_ref_error(""));
+    }
+
+    // The #791 shape: creating a branch whose name is already taken locally.
+    #[test]
+    fn branch_already_exists_error_matches_git_wording() {
+        assert!(is_branch_already_exists_error(
+            "fatal: a branch named 'relaynorth/field-technician-execution' already exists"
+        ));
+        // Older git capitalizes the sentence.
+        assert!(is_branch_already_exists_error(
+            "fatal: A branch named 'feature/x' already exists."
+        ));
+        // An open PR collision says "already exists" too, but not about a
+        // branch — that one belongs to the PR flow, not branch creation.
+        assert!(!is_branch_already_exists_error(
+            "a pull request for branch \"feature/x\" already exists"
+        ));
+        assert!(!is_branch_already_exists_error(""));
+    }
+
+    // The #792 shape: GitHub refusing to delete the repo's default branch,
+    // whatever it's named.
+    #[test]
+    fn default_branch_delete_refusal_matches_github_wording() {
+        let stderr = " ! [remote rejected] studio-eg/showcase (refusing to delete the current \
+                       branch: refs/heads/studio-eg/showcase)";
+        assert!(is_default_branch_delete_refusal(stderr));
+        // An ordinary non-fast-forward rejection must keep its own handling.
+        assert!(!is_default_branch_delete_refusal(
+            " ! [rejected] main -> main (non-fast-forward)"
+        ));
+        assert!(!is_default_branch_delete_refusal(""));
+    }
+
+    // Issue #811: git can exit non-zero with nothing on stderr, and the old
+    // unconditional suffix produced a message with no signal at all.
+    #[test]
+    fn list_branches_failure_message_falls_back_to_exit_code() {
+        assert_eq!(
+            list_branches_failure_message("", Some(128)),
+            "Failed to list branches (exit 128)"
+        );
+        assert_eq!(
+            list_branches_failure_message("", None),
+            "Failed to list branches (terminated by signal)"
+        );
+        assert_eq!(
+            list_branches_failure_message("fatal: bad object", Some(128)),
+            "Failed to list branches: fatal: bad object"
+        );
+    }
+
+    /// Same cap as `git_status_failure_message` (issue #547): an unbounded
+    /// stderr dump floods the toast and telemetry.
+    #[test]
+    fn list_branches_failure_message_truncates_a_huge_stderr() {
+        let huge = "x".repeat(5000);
+        let msg = list_branches_failure_message(&huge, Some(128));
+        assert!(msg.len() < 700, "must be capped, got {} chars", msg.len());
+        assert!(msg.ends_with('…'), "got tail: {}", &msg[msg.len() - 20..]);
+        assert!(msg.starts_with("Failed to list branches: xxx"));
+    }
+
+    #[test]
+    fn worktree_delete_refusal_ignores_other_delete_failures() {
+        assert!(!is_worktree_delete_refusal(
+            "error: branch 'ghost' not found."
+        ));
+        // Checkout refusal (a *switch* problem, not a delete refusal).
+        assert!(!is_worktree_delete_refusal(
+            "fatal: 'feature/x' is already used by worktree at '/tmp/w'"
+        ));
+        assert!(!is_worktree_delete_refusal(""));
+    }
 }

@@ -13,6 +13,7 @@ import { useModal } from '../../contexts/ModalContext';
 import { useOptionalToast } from '../../contexts/ToastContext';
 import { getShopifyStore, setShopifyStore, normalizeStoreDomain } from '../../lib/shopify';
 import { logger } from '../../lib/logger';
+import { asCommandError, formatCommandError } from '../../lib/errors';
 
 interface ShopifyStoreModalProps {
   projectPath: string;
@@ -59,7 +60,7 @@ export function ShopifyStoreModal({ projectPath, onStoreSaved }: ShopifyStoreMod
       onStoreSaved();
     } catch (err) {
       logger.error('[ShopifyStoreModal] Failed to save store', { error: String(err) });
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatCommandError(asCommandError(err)));
     } finally {
       setIsSaving(false);
     }
@@ -68,7 +69,7 @@ export function ShopifyStoreModal({ projectPath, onStoreSaved }: ShopifyStoreMod
   return (
     <ModalFrame isOpen={isOpen} onClose={close} title="Shopify store">
       <div className="shopify-store-modal-body">
-        <p className="hint">
+        <p className="text-style-hint">
           The preview renders this theme against a real store via <code>shopify theme dev</code>.
         </p>
         <input
@@ -85,10 +86,10 @@ export function ShopifyStoreModal({ projectPath, onStoreSaved }: ShopifyStoreMod
         />
         {error && <p className="shopify-setup-error">{error}</p>}
         <div className="shopify-store-modal-actions">
-          <Button variant="secondary" size="sm" onClick={close} disabled={isSaving}>
+          <Button variant="secondary" onClick={close} disabled={isSaving}>
             Cancel
           </Button>
-          <Button variant="primary" size="sm" onClick={() => void handleSave()} disabled={isSaving}>
+          <Button variant="primary" onClick={() => void handleSave()} disabled={isSaving}>
             {isSaving ? 'Saving…' : 'Save & restart preview'}
           </Button>
         </div>

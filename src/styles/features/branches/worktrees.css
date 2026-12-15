@@ -1,0 +1,297 @@
+/* Worktrees — Branches-tab section rows + the "New worktree" modal. */
+
+/* ---- Branches tab section ---- */
+
+.worktrees-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.worktrees-section-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--button-gap);
+  /* The uppercase header styling shouldn't leak into the action buttons. */
+  text-transform: none;
+  letter-spacing: normal;
+}
+
+.worktree-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-md);
+  padding: var(--spacing-md);
+  margin-bottom: var(--spacing-sm);
+  background: var(--surface-panel);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-card);
+}
+
+.worktree-row.is-current {
+  background: var(--tint-subtle);
+}
+
+.worktree-row-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.worktree-row-title {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm);
+  color: var(--text-primary);
+  font-size: var(--font-size-body-lg);
+  font-weight: 500;
+}
+
+.worktree-row-branch {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.worktree-chip {
+  flex-shrink: 0;
+  padding: 1px var(--spacing-sm);
+  border-radius: var(--radius-pill);
+  background: var(--tint-subtle);
+  border: 1px solid var(--border-default);
+  color: var(--text-muted);
+  font-size: var(--font-size-badge);
+  font-weight: 500;
+}
+
+.worktree-chip.is-current-chip {
+  border: none;
+  background: transparent;
+}
+
+.worktree-chip.is-prunable-chip {
+  color: var(--accent-warning);
+  border-color: rgba(var(--accent-warning-rgb), 0.4);
+  background: rgba(var(--accent-warning-rgb), 0.1);
+}
+
+.worktree-row-path {
+  margin-top: var(--spacing-xs);
+  color: var(--text-muted);
+  font-size: var(--font-size-body-sm);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl; /* ellipsize the front — the tail of a path is the useful part */
+  text-align: left;
+}
+
+.worktree-row-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--button-gap);
+  flex-shrink: 0;
+}
+
+.worktree-row-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition:
+    background-color var(--transition),
+    color var(--transition);
+}
+
+.worktree-row-icon-btn:hover {
+  background: var(--tint);
+  color: var(--text-primary);
+}
+
+.worktree-row-icon-btn.is-danger:hover {
+  background: rgba(var(--accent-error-rgb), 0.1);
+  color: var(--accent-error);
+}
+
+.worktree-remove-error {
+  margin-top: var(--spacing-md);
+  padding: var(--spacing-sm) var(--spacing-md);
+  border-radius: var(--radius-card);
+  background: rgba(var(--accent-error-rgb), 0.1);
+  border: 1px solid rgba(var(--accent-error-rgb), 0.3);
+  color: var(--text-primary);
+  font-size: var(--font-size-body-lg);
+  word-break: break-word;
+}
+
+/* ---- Create modal ---- */
+
+.worktree-create-modal {
+  width: 440px;
+  max-width: 90vw;
+}
+
+.worktree-create-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-md);
+  padding: var(--spacing-lg);
+}
+
+.worktree-create-intro {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--font-size-body-lg);
+  line-height: 1.5;
+}
+
+.worktree-mode-toggle {
+  width: 100%;
+}
+
+.worktree-mode-toggle .tabs__tab {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+  font-size: var(--font-size-body-md);
+}
+
+.worktree-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-xs);
+}
+
+.worktree-field-label {
+  color: var(--text-secondary);
+  font-size: var(--font-size-body-sm);
+  font-weight: 500;
+}
+
+.worktree-field input[type='text'],
+.worktree-field select {
+  padding: var(--spacing-sm) var(--spacing-md);
+  background: var(--surface-control);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-card);
+  color: var(--text-primary);
+  font-size: var(--font-size-body-lg);
+}
+
+.worktree-field select {
+  /* Native selects render the OS control — restyle to match text inputs. */
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+  padding-right: var(--spacing-2xl);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23888' stroke-width='1px'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right var(--spacing-md) center;
+}
+
+.worktree-field select option {
+  background: var(--surface-panel);
+  color: var(--text-primary);
+}
+
+.worktree-field input[type='text']:focus,
+.worktree-field select:focus {
+  outline: none;
+  border-color: var(--accent-active);
+}
+
+.worktree-field-hint {
+  color: var(--text-muted);
+  font-size: var(--font-size-body-sm);
+}
+
+.worktree-checkbox {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--spacing-sm);
+  color: var(--text-primary);
+  font-size: var(--font-size-body-lg);
+  cursor: pointer;
+}
+
+.worktree-checkbox input[type='checkbox'] {
+  /* Native checkbox is the OS-blue control — restyle to the app's accent. */
+  appearance: none;
+  -webkit-appearance: none;
+  flex-shrink: 0;
+  width: 15px;
+  height: 15px;
+  margin: 2px 0 0;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--surface-control);
+  cursor: pointer;
+  transition:
+    background-color var(--transition),
+    border-color var(--transition);
+}
+
+.worktree-checkbox input[type='checkbox']:hover {
+  border-color: var(--text-muted);
+}
+
+.worktree-checkbox input[type='checkbox']:checked {
+  background: var(--accent-active);
+  border-color: var(--accent-active);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.worktree-checkbox input[type='checkbox']:checked::after {
+  content: '';
+  width: 4px;
+  height: 8px;
+  border: solid var(--surface-recessed);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+  margin-top: -2px;
+}
+
+.worktree-checkbox-hint {
+  display: block;
+  color: var(--text-muted);
+  font-size: var(--font-size-body-sm);
+}
+
+.worktree-destination {
+  padding: var(--spacing-sm) var(--spacing-md);
+  background: var(--surface-control);
+  border-radius: var(--radius-card);
+  color: var(--text-muted);
+  font-size: var(--font-size-body-sm);
+  word-break: break-all;
+}
+
+.worktree-destination code {
+  color: var(--text-secondary);
+}
+
+.worktree-create-error {
+  padding: var(--spacing-sm) var(--spacing-md);
+  border-radius: var(--radius-card);
+  background: rgba(var(--accent-error-rgb), 0.1);
+  border: 1px solid rgba(var(--accent-error-rgb), 0.3);
+  color: var(--text-primary);
+  font-size: var(--font-size-body-lg);
+  word-break: break-word;
+}
+
+.worktree-create-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--button-gap);
+  margin-top: var(--spacing-xs);
+}

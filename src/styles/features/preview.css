@@ -1,3 +1,8 @@
+:root {
+  /* Readable line-length cap for overlay body copy (blank-iframe watchdog). */
+  --preview-error-copy-max-width: 460px;
+}
+
 /* Preview. Uses grid rather than column-flex because ancestor heights
    in the chain above .preview-pane are indefinite at layout time —
    percentage flex-basis on the logs panel was resolving to auto
@@ -19,10 +24,29 @@
   --handle-size: 8px;
   flex: 1;
   display: grid;
-  grid-template-rows: auto 1fr 0;
+  /* `minmax(0, 1fr)`, never a bare `1fr`: a bare fr track keeps an automatic
+     MINIMUM of its content, so a tall child (the breakpoint canvas's surface)
+     grows the row past the container instead of being clipped by it — and a
+     child that sizes itself from the pane then has a feedback loop. The
+     `[data-logs='open']` variant below already spells it out for the same
+     reason. */
+  grid-template-rows: auto minmax(0, 1fr) 0;
   min-height: 0;
   overflow: hidden;
   position: relative;
+  /* The PANE's width (not the window's) decides toolbar density — same
+     container-query pattern as split-pane's terminal-pane. Safe here:
+     width comes from the flex parent, never from content. */
+  container-type: inline-size;
+  container-name: preview-pane;
+}
+
+/* Narrow pane: Open drops its text and becomes an icon button. Edit and Inspect
+   are icon-only at every width; their little toggle switches carry the state. */
+@container preview-pane (max-width: 800px) {
+  .preview-toolbar-btn-label {
+    display: none;
+  }
 }
 
 /* When inspect is open, insert a handle-sized row for the resize handle
@@ -47,57 +71,32 @@
   grid-template-areas: 'iframe right';
 }
 
-/* Inspect-panel resize handle. Mirrors the visual language of the
-   preview's vertical resize handle, but lives in the outer
-   .preview-container grid (not the .preview-frame-grid). */
-.inspect-resize-handle {
-  background: var(--bg-secondary);
-  border-top: 1px solid var(--border);
-  border-bottom: 1px solid var(--border);
-  cursor: ns-resize;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition:
-    background var(--transition),
-    border-color var(--transition);
+.panel-resize-handle--tree,
+.panel-resize-handle--variables {
+  grid-area: 1 / 1 / -1 / 2;
+  justify-self: end;
+  /* Docked panel surfaces are body-portaled. Keep this separator above both
+     adjacent surfaces, and below toolbar/header menus — the handles span every
+     grid row, including the toolbar band, so a higher tier drew a line across
+     any menu opened near the panel edge. */
+  z-index: var(--z-pane-separator);
 }
 
-.inspect-resize-handle:hover {
-  background: var(--bg-tertiary);
-  border-color: var(--accent);
-}
-
-.inspect-resize-handle-bar {
-  width: 40px;
-  height: 2px;
-  background: var(--text-muted);
-  border-radius: 1px;
-  transition: background var(--transition);
-}
-
-.inspect-resize-handle:hover .inspect-resize-handle-bar {
-  background: var(--accent);
+.ss-tree-panel-dock {
+  grid-area: 1 / 1 / -1 / 2;
 }
 
 /* Full-container overlay during drag — prevents iframes inside the
    viewport or the inspect panel from swallowing mouse events. */
-.inspect-resize-overlay {
+.panel-resize-overlay {
   position: absolute;
   inset: 0;
   z-index: var(--z-dropdown);
   cursor: ns-resize;
 }
 
-.preview-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  height: var(--preview-toolbar-h);
-  padding: 9px 12px;
-  background: var(--bg-secondary);
-  border-bottom: 1px solid var(--border);
-  overflow: visible;
+.panel-resize-overlay--vertical {
+  cursor: ew-resize;
 }
 
 /* Page Switcher */
@@ -105,37 +104,34 @@
   position: relative;
 }
 
-.page-switcher-btn {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
-  background: var(--bg-tertiary);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  color: var(--text-primary);
-  font-family: monospace;
-  font-size: var(--font-size-md);
-  cursor: pointer;
-  transition:
-    background-color var(--transition),
-    color var(--transition),
-    border-color var(--transition);
+.page-switcher-trigger {
+  font-family: var(--font-code);
+  /* Lets the trigger follow its shrinking flex parent instead of forcing the
+     toolbar wider than its column. */
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 
-.page-switcher-btn:hover {
-  border-color: var(--accent);
-}
-
-.page-switcher-btn svg {
+.page-switcher-trigger svg {
   color: var(--text-muted);
 }
 
 .page-route {
   max-width: 200px;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.page-route-context {
+  padding-left: var(--space-02);
+  border-left: var(--stroke-1) solid var(--border-default);
+  color: var(--text-muted);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-11);
+  font-weight: var(--font-weight-medium);
 }
 
 .page-dropdown {
@@ -145,9 +141,9 @@
   margin-top: 4px;
   min-width: 220px;
   max-width: 300px;
-  background: var(--bg-secondary);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  background: var(--surface-panel);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-card);
   box-shadow: var(--shadow-md);
   z-index: var(--z-dropdown);
   overflow: hidden;
@@ -156,11 +152,11 @@
 .page-search {
   width: 100%;
   padding: 10px 12px;
-  background: var(--bg-tertiary);
+  background: var(--surface-control);
   border: none;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border-default);
   color: var(--text-primary);
-  font-size: var(--font-size-md);
+  font-size: var(--font-size-body-lg);
   outline: none;
 }
 
@@ -171,67 +167,47 @@
 .page-list {
   max-height: 240px;
   overflow-y: auto;
+  /* Custom, theme-matched scrollbar — never the device's white default. */
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-default) transparent;
+}
+.page-list::-webkit-scrollbar {
+  width: 10px;
+}
+.page-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+.page-list::-webkit-scrollbar-thumb {
+  background: var(--border-default);
+  border-radius: 999px;
+  border: 2px solid var(--surface-panel);
+}
+.page-list::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
 }
 
 .page-list-empty {
   padding: 16px;
   text-align: center;
   color: var(--text-muted);
-  font-size: var(--font-size-md);
+  font-size: var(--font-size-body-lg);
 }
 
-.page-item {
-  position: relative;
-  display: flex;
+.page-dropdown .ss-dropdown__item {
   align-items: baseline;
-  gap: var(--spacing-sm);
-  width: 100%;
-  padding: 10px 12px;
-  background: transparent;
-  border: none;
-  border-radius: 0;
-  color: var(--text-secondary);
-  font-family: monospace;
-  font-size: var(--font-size-md);
-  text-align: left;
-  cursor: pointer;
-  transition:
-    background-color var(--transition-fast),
-    color var(--transition-fast),
-    border-color var(--transition-fast);
-}
-
-.page-item:hover {
-  background: var(--bg-tertiary);
-  color: var(--text-primary);
-}
-
-.page-item.active {
-  background: var(--tint);
-  color: var(--text-primary);
-}
-
-.page-item.active::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 0;
-  bottom: 0;
-  width: 3px;
-  background: var(--accent);
-  border-radius: 0 2px 2px 0;
+  font-family: var(--font-code);
 }
 
 .page-item-hint {
   font-family: inherit;
-  font-size: var(--font-size-sm);
+  font-size: var(--font-size-body-sm);
   color: var(--text-muted);
   font-style: italic;
 }
 
 .preview-url {
-  font-family: monospace;
-  font-size: var(--font-size-base);
+  font-family: var(--font-code);
+  font-size: var(--font-size-body-md);
   color: var(--text-muted);
 }
 
@@ -254,15 +230,24 @@
     color var(--transition);
 }
 
-.preview-refresh:hover,
-.preview-fullscreen-btn:hover,
-.preview-tree-btn:hover {
-  background: var(--bg-tertiary);
+.preview-refresh:hover:not(:disabled),
+.preview-fullscreen-btn:hover:not(:disabled),
+.preview-tree-btn:hover:not(:disabled) {
+  background: var(--surface-control);
   color: var(--text-primary);
 }
 
+/* Disabled (e.g. undo/redo with nothing to restore, or no git repo) — grayed
+   and non-interactive, matching the docked toolbar's icon buttons. */
+.preview-refresh:disabled,
+.preview-fullscreen-btn:disabled,
+.preview-tree-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 .preview-tree-btn.active {
-  color: var(--accent);
+  color: var(--text-primary);
 }
 
 /* Fullscreen: the container covers the window below the workspace header
@@ -273,19 +258,19 @@
   position: fixed;
   inset: 0;
   z-index: var(--z-preview-fullscreen);
-  background: var(--bg-primary);
+  background: var(--surface-app);
 }
 
 /* ===== Visual editor pin-as-sidebar =====
-   The container grows a second grid column that hosts the panel in-tree. The
-   toolbar keeps the full width (row 1 spans both columns); the panel sits
-   below it, spanning the canvas + inspect rows, so it matches the preview's
-   height and can never overlap any bar. Works unchanged in fullscreen mode. */
+   The container grows side columns for docked panels. Each side panel spans
+   the complete preview height, including the toolbar row; the toolbar stays
+   with the canvas column so its width always matches the preview it controls.
+   Works unchanged in fullscreen mode. */
 .preview-container--editor-pinned {
-  grid-template-columns: minmax(0, 1fr) var(--editor-panel-w);
+  grid-template-columns: minmax(0, 1fr) var(--editor-panel-visual-w);
 }
 
-/* Element tree (navigator) on the left in fullscreen edit mode. Composes with
+/* Element tree (navigator) on the left in visual edit mode. Composes with
    the pinned editor: tree | canvas | editor. Panels use negative column lines
    so each works with or without the other. */
 .preview-container--tree {
@@ -293,21 +278,132 @@
 }
 
 .preview-container--tree.preview-container--editor-pinned {
-  grid-template-columns: var(--tree-panel-w) minmax(0, 1fr) var(--editor-panel-w);
+  grid-template-columns: var(--tree-panel-w) minmax(0, 1fr) var(--editor-panel-visual-w);
 }
 
-.preview-container--editor-pinned .preview-toolbar,
+/* Code (markup-edit) view of the Elements panel: widen the left track so the
+   HTML editor has room and lines don't wrap after every few characters. */
+.preview-container--tree.preview-container--tree-code {
+  grid-template-columns: var(--tree-code-w) minmax(0, 1fr);
+}
+.preview-container--tree.preview-container--tree-code.preview-container--editor-pinned {
+  grid-template-columns: var(--tree-code-w) minmax(0, 1fr) var(--editor-panel-visual-w);
+}
+
+/* Variables is the optional outer-left dock. When Elements is also pinned it
+   sits between the Agent dock and Elements: variables | tree | canvas. */
+.preview-container--variables-pinned {
+  grid-template-columns: var(--tree-panel-w) minmax(0, 1fr);
+}
+
+.preview-container--variables-pinned.preview-container--editor-pinned {
+  grid-template-columns: var(--tree-panel-w) minmax(0, 1fr) var(--editor-panel-visual-w);
+}
+
+.preview-container--variables-pinned.preview-container--tree {
+  grid-template-columns: var(--tree-panel-w) var(--tree-panel-w) minmax(0, 1fr);
+}
+
+.preview-container--variables-pinned.preview-container--tree.preview-container--tree-code {
+  grid-template-columns: var(--tree-panel-w) var(--tree-code-w) minmax(0, 1fr);
+}
+
+.preview-container--variables-pinned.preview-container--tree.preview-container--editor-pinned {
+  grid-template-columns:
+    var(--tree-panel-w) var(--tree-panel-w) minmax(0, 1fr)
+    var(--editor-panel-visual-w);
+}
+
+.preview-container--variables-pinned.preview-container--tree.preview-container--tree-code.preview-container--editor-pinned {
+  grid-template-columns:
+    var(--tree-panel-w) var(--tree-code-w) minmax(0, 1fr)
+    var(--editor-panel-visual-w);
+}
+
+.preview-container--editor-pinned .preview-toolbar {
+  grid-column: 1 / -2;
+}
+
 .preview-container--tree .preview-toolbar {
-  grid-column: 1 / -1;
+  grid-column: 2 / -1;
+}
+
+.preview-container--tree.preview-container--editor-pinned .preview-toolbar {
+  grid-column: 2 / -2;
+}
+
+.preview-container--variables-pinned .preview-toolbar {
+  grid-column: 2 / -1;
+}
+
+.preview-container--variables-pinned.preview-container--editor-pinned .preview-toolbar {
+  grid-column: 2 / -2;
+}
+
+.preview-container--variables-pinned.preview-container--tree .preview-toolbar {
+  grid-column: 3 / -1;
+}
+
+.preview-container--variables-pinned.preview-container--tree.preview-container--editor-pinned
+  .preview-toolbar {
+  grid-column: 3 / -2;
 }
 
 /* Compound selector: this file loads before visual-editor.css, so the pinned
    overrides need higher specificity than the base .ss-edit-panel rules. */
+/* The pinned panel's grid cell. The panel inside is absolutely positioned, so it
+   contributes nothing to grid track sizing — the cell is sized purely by the
+   canvas column, which is bounded. This is what finally lets the panel body
+   scroll: an in-flow panel was growing its own row past the viewport in WebKit. */
+.ss-edit-panel-dock {
+  grid-area: 1 / -2 / -1 / -1;
+  position: relative;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.ss-edit-panel-dock-host--floating {
+  display: contents;
+}
+
+.ss-edit-panel-dock__slot {
+  width: 100%;
+  height: 100%;
+}
+
+.ss-variables-panel-dock {
+  grid-area: 1 / 1 / -1 / 2;
+}
+
+.ss-tree-panel-dock--after-variables {
+  grid-area: 1 / 2 / -1 / 3;
+}
+
+.panel-resize-handle--tree-after-variables {
+  grid-area: 1 / 2 / -1 / 3;
+}
+
+.ss-edit-panel-dock__resize {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  z-index: var(--z-pane-separator);
+}
+
+/* Fullscreen docks the panel at the floating tier, so the separator has to
+   climb with it to stay grabbable. */
+.preview-container--fullscreen .ss-edit-panel-dock__resize {
+  z-index: calc(var(--z-floating-panel) + 1);
+}
+
 .ss-edit-panel.ss-edit-panel--pinned {
-  position: static;
-  grid-area: 2 / -2 / -1 / -1;
+  position: absolute;
+  inset: 0;
   width: auto;
   min-width: 0;
+  min-height: 0;
   max-height: none;
   border-radius: 0;
   border-top: none;
@@ -321,7 +417,7 @@
 .ss-edit-panel.ss-edit-panel--pinned .ss-edit-panel__header {
   height: var(--preview-toolbar-h);
   flex-shrink: 0;
-  background: var(--bg-secondary);
+  background: var(--surface-panel);
 }
 .ss-edit-panel.ss-edit-panel--pinned .ss-edit-panel__header,
 .ss-edit-panel.ss-edit-panel--pinned .ss-edit-panel__header:active {
@@ -331,123 +427,64 @@
 .ss-edit-panel__header-actions {
   display: flex;
   align-items: center;
-  gap: var(--spacing-xs);
-}
-
-.ss-edit-panel__pin {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: var(--spacing-xs);
-  background: none;
-  border: none;
-  color: var(--text-muted);
-  cursor: pointer;
-  border-radius: var(--radius-sm);
-  transition:
-    background-color var(--transition),
-    color var(--transition);
-}
-.ss-edit-panel__pin:hover {
-  background: var(--bg-secondary);
-  color: var(--text-primary);
-}
-.ss-edit-panel__pin.is-pinned {
-  color: var(--accent);
-}
-
-.preview-dimensions {
-  margin-left: auto;
-  padding: 2px 6px;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  font: inherit;
-  font-size: var(--font-size-sm);
-  font-variant-numeric: tabular-nums;
-  color: var(--text-muted);
-  user-select: none;
-  white-space: nowrap;
-  cursor: pointer;
-  transition:
-    background-color var(--transition),
-    color var(--transition),
-    border-color var(--transition);
-}
-
-.preview-dimensions:hover:not(:disabled) {
-  background: var(--bg-tertiary);
-  border-color: var(--border);
-  color: var(--text-primary);
-}
-
-.preview-dimensions:active:not(:disabled) {
-  background: var(--border);
-}
-
-.preview-dimensions:disabled {
-  cursor: default;
+  gap: var(--button-gap);
 }
 
 .preview-breakpoints {
   display: flex;
-  align-self: stretch;
-  align-items: stretch;
-  gap: 0;
-  /* Cancel the parent .preview-toolbar's 9px top/bottom padding so the
-     tabs span the full toolbar height — lets the active underline sit
-     flush with the toolbar's bottom border. */
-  margin-top: -9px;
-  margin-bottom: -9px;
-  margin-left: auto;
-  margin-right: 0;
+  gap: var(--spacing-3xs);
+  /* Fixed-size chrome: shrinking this group below its content used to push
+     the tabs and the dimensions readout out of their own box and over the
+     neighbouring controls. Density is handled by the tiers above instead. */
+  flex: 0 0 auto;
+  min-width: max-content;
+  align-items: center;
+  height: calc(var(--control-height-standard) + var(--spacing-xs) + var(--stroke-2));
+  box-sizing: border-box;
+  padding: var(--spacing-2xs);
+  border: var(--stroke-1) solid var(--border-subtle);
+  border-radius: var(--radius-card);
+  background: var(--surface-panel);
 }
 
-/* When the dimensions readout precedes the breakpoints, it owns the
-   auto-margin push so the two sit together on the right edge. */
-.preview-dimensions + .preview-breakpoints {
-  margin-left: var(--spacing-xs);
-}
-
-.breakpoint-btn {
-  position: relative;
-  padding: 0 var(--spacing-md);
-  background: transparent;
-  border: none;
-  border-radius: 0;
-  color: var(--text-muted);
+.preview-breakpoint-tabs {
   display: flex;
   align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  transition: color var(--transition);
-  outline: none;
 }
 
-.breakpoint-btn svg {
-  display: block;
-}
-
-.breakpoint-btn:hover,
-.breakpoint-btn:focus-visible {
+.preview-breakpoint-tabs .tabs__list {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-3xs);
+  padding: 0;
+  border: none;
+  border-radius: 0;
   background: transparent;
-  color: var(--text-secondary);
+  box-shadow: none;
 }
 
-.breakpoint-btn.active {
-  background: transparent;
-  color: var(--text-primary);
+.preview-breakpoint-tabs .preview-breakpoint-tab.button.button--icon-only {
+  width: var(--space-32);
+  min-width: var(--space-32);
+  height: var(--control-height-standard);
+  min-height: var(--control-height-standard);
+  padding: 0 var(--spacing-sm);
+  border-radius: var(--radius-control);
 }
 
-.breakpoint-btn.active::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: -1px;
-  height: 2px;
-  background: var(--accent);
-  border-radius: 2px 2px 0 0;
+.preview-breakpoint-tabs .tabs__indicator {
+  border-radius: var(--radius-control);
+  background: var(--surface-control);
+  box-shadow: var(--shadow-button);
+}
+
+/* "Every breakpoint" is the last tab in the same control as the devices, but it
+   is not a device — a hairline says so without making it look like a mode
+   toggle sitting on top of whichever device is selected. */
+.preview-breakpoint-tab--canvas {
+  margin-left: var(--spacing-2xs);
+  border-left: 1px solid var(--border-subtle);
+  padding-left: var(--spacing-2xs);
 }
 
 .preview-zoom {
@@ -456,7 +493,7 @@
   gap: 6px;
   margin-left: 8px;
   padding-left: 8px;
-  border-left: 1px solid var(--border);
+  border-left: 1px solid var(--border-default);
 }
 
 .preview-zoom button {
@@ -466,31 +503,31 @@
   background: transparent;
   border-radius: var(--radius-sm);
   color: var(--text-muted);
-  font-size: var(--font-size-lg);
+  font-size: var(--font-size-subhead);
   display: flex;
   align-items: center;
   justify-content: center;
 }
 
 .preview-zoom button:hover {
-  background: var(--bg-tertiary);
+  background: var(--surface-control);
   color: var(--text-primary);
 }
 
 .preview-zoom input {
   width: 48px;
   padding: 4px 6px;
-  background: var(--bg-tertiary);
-  border: 1px solid var(--border);
+  background: var(--surface-control);
+  border: 1px solid var(--border-default);
   border-radius: var(--radius-sm);
   color: var(--text-primary);
-  font-size: var(--font-size-base);
+  font-size: var(--font-size-body-md);
   text-align: center;
 }
 
 .preview-zoom input:focus {
   outline: none;
-  border-color: var(--accent);
+  border-color: var(--accent-active);
 }
 
 /* Branch Switching Overlay */
@@ -500,7 +537,7 @@
   left: 0;
   right: 0;
   bottom: 0;
-  background: var(--bg-primary);
+  background: var(--surface-app);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -508,7 +545,48 @@
   gap: 16px;
   z-index: var(--z-dropdown);
   color: var(--text-muted);
-  font-size: var(--font-size-lg);
+  font-size: var(--font-size-subhead);
+}
+
+/* Blank-iframe watchdog overlay — the dev server is healthy but the page never
+   proved it rendered inside the embedded iframe (GitHub issue 179: e.g. an auth
+   redirect loop aborts the subframe load and WebKit renders it empty). */
+.preview-iframe-error-overlay {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: var(--surface-app);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--spacing-md);
+  z-index: var(--z-dropdown);
+  padding: var(--spacing-xl);
+  text-align: center;
+}
+
+.preview-iframe-error-overlay h3 {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: var(--font-size-subhead);
+  font-weight: 600;
+}
+
+.preview-iframe-error-overlay p {
+  margin: 0;
+  max-width: var(--preview-error-copy-max-width);
+  color: var(--text-muted);
+  font-size: var(--font-size-body-lg);
+  line-height: 1.6;
+}
+
+.preview-iframe-error-actions {
+  display: flex;
+  gap: var(--button-gap);
+  margin-top: var(--spacing-sm);
 }
 
 /* Preview Viewport */
@@ -517,10 +595,28 @@
   display: flex;
   justify-content: center;
   align-items: center;
-  background: var(--bg-tertiary);
+  background: var(--surface-control);
   overflow: hidden;
   padding: 0;
   position: relative;
+}
+
+/* Keep the breadcrumb in the viewport layout rather than floating it over the
+   preview frame. The frame remains centered in the space above the footer. */
+.preview-viewport--with-breadcrumb {
+  display: grid;
+  grid-template: minmax(0, 1fr) auto / minmax(0, 1fr);
+  justify-items: center;
+}
+
+.preview-viewport--with-breadcrumb .preview-frame-grid {
+  grid-row: 1;
+}
+
+.preview-viewport--with-breadcrumb .preview-breadcrumb {
+  position: static;
+  grid-row: 2;
+  justify-self: stretch;
 }
 
 /* Grid layout that pairs the iframe with its right + bottom resize handles.
@@ -531,6 +627,13 @@
   /* Handle thickness — must match `RESIZE_HANDLE_PX` in usePreviewResize.ts.
      JS uses it for drag math, CSS uses it for grid track sizing. */
   --handle-size: 8px;
+  /* The grid never exceeds the pane: a selected width wider than the pane
+     renders at true size inside the iframe and is scaled down visually
+     (previewScale), so the grid itself stays within the visible area. The 4px
+     leaves the pane's own edge visible. JS supplies the width; these ceilings
+     are unconditional, so they live here. */
+  max-width: calc(100% - 4px);
+  max-height: 100%;
   display: grid;
   grid-template-columns: minmax(0, 1fr) var(--handle-size);
   grid-template-rows: minmax(0, 1fr) var(--handle-size);
@@ -546,10 +649,10 @@
    bottom-right cell. The handles drop their own outer borders so the grid's
    border is the single outer line. */
 .preview-frame-grid--floating {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-card);
   overflow: hidden;
-  background: var(--bg-secondary);
+  background: var(--surface-panel);
 }
 
 .preview-frame-grid--floating .preview-resize-handle {
@@ -572,7 +675,7 @@
   width: 100%;
   height: 100%;
   border: none;
-  background: var(--bg-primary);
+  background: var(--surface-app);
 }
 
 /* Preview resize overlay (captures mouse during drag) */
@@ -593,9 +696,9 @@
 /* Preview resize handle (right edge by default; placed by grid). */
 .preview-resize-handle {
   grid-area: right;
-  background: var(--bg-secondary);
-  border-left: 1px solid var(--border);
-  border-right: 1px solid var(--border);
+  background: var(--surface-panel);
+  border-left: 1px solid var(--border-default);
+  border-right: 1px solid var(--border-default);
   cursor: ew-resize;
   display: flex;
   align-items: center;
@@ -606,8 +709,8 @@
 }
 
 .preview-resize-handle:hover {
-  background: var(--bg-tertiary);
-  border-color: var(--accent);
+  background: var(--surface-control);
+  border-color: var(--border-strong);
 }
 
 .preview-resize-handle-bar {
@@ -618,7 +721,29 @@
 }
 
 .preview-resize-handle:hover .preview-resize-handle-bar {
-  background: var(--accent);
+  background: var(--accent-active);
+}
+
+/* At full width the handle sits directly against the pane's right border. Its
+   own surface + two borders read as extra vertical lines stacked beside the
+   scrollbar, so it drops them and keeps only the grab bar, toned down to the
+   border colour; hover brings the full affordance back. */
+.preview-frame-grid--full-width .preview-resize-handle {
+  background: transparent;
+  border-left: none;
+  border-right: none;
+}
+
+.preview-frame-grid--full-width .preview-resize-handle-bar {
+  background: var(--border-default);
+}
+
+.preview-frame-grid--full-width .preview-resize-handle:hover {
+  background: var(--surface-control);
+}
+
+.preview-frame-grid--full-width .preview-resize-handle:hover .preview-resize-handle-bar {
+  background: var(--accent-active);
 }
 
 /* Vertical (bottom) resize handle — flips the right-handle layout */
@@ -626,36 +751,14 @@
   grid-area: bottom;
   border-left: none;
   border-right: none;
-  border-top: 1px solid var(--border);
-  border-bottom: 1px solid var(--border);
+  border-top: 1px solid var(--border-default);
+  border-bottom: 1px solid var(--border-default);
   cursor: ns-resize;
 }
 
 .preview-resize-handle-bar--vertical {
   width: 40px;
   height: 2px;
-}
-
-/* Dev server logs toggle (toolbar button) */
-.preview-logs-toggle {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-xs);
-  padding: 6px 10px;
-  background: var(--bg-tertiary);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  color: var(--text-secondary);
-  font-size: var(--font-size-base);
-  cursor: pointer;
-  transition:
-    background var(--transition),
-    color var(--transition),
-    border-color var(--transition);
-}
-
-.preview-logs-toggle:hover {
-  color: var(--text-primary);
 }
 
 /* iOS-style toggle pill next to the Inspect label. Reflects the open
@@ -667,8 +770,8 @@
   width: 22px;
   height: 12px;
   margin-left: 2px;
-  background: var(--bg-primary);
-  border: 1px solid var(--border);
+  background: var(--surface-app);
+  border: 1px solid var(--border-default);
   border-radius: 999px;
   transition:
     background var(--transition),
@@ -690,13 +793,13 @@
 }
 
 .preview-logs-toggle-switch.is-on {
-  background: var(--success-light);
-  border-color: var(--success-light);
+  background: var(--accent-success);
+  border-color: var(--accent-success);
 }
 
 .preview-logs-toggle-switch.is-on::after {
   transform: translateX(10px);
-  background: var(--text-bright);
+  background: var(--text-inverse);
 }
 
 /* Collapsible dev server logs panel (bottom of preview) */
@@ -705,90 +808,55 @@
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
-  background: #1a1a1a; /* css-ok: must match xterm theme bg */
-  border-top: 1px solid var(--border);
+  background: var(--surface-recessed);
+  border-top: 1px solid var(--border-default);
   /* Isolate the panel's internal layout from ancestors: any Network
      row / DOM tree / console line change inside the panel won't
      trigger re-layout upward. */
   contain: layout size;
 }
 
-.preview-logs-header {
-  display: flex;
-  align-items: stretch;
-  justify-content: space-between;
-  background: var(--bg-secondary);
-  border-bottom: 1px solid var(--border);
-  flex-shrink: 0;
-  padding-right: var(--spacing-md);
+.preview-logs-panel > .tabs {
+  display: contents;
 }
 
-.preview-logs-tabs {
+.preview-logs-header {
   display: flex;
-  align-items: stretch;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-sm);
+  /* Same band height and inline gutter as the preview toolbar above the
+     canvas, so the two rows of chrome line up instead of each inventing its
+     own padding. */
+  height: var(--preview-toolbar-h);
+  padding-inline: var(--spacing-md);
+  background: var(--surface-panel);
+  border-bottom: var(--border-width-default) solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-default);
+  flex-shrink: 0;
+}
+
+/* Layout only — height, radius, colours and the active indicator all come
+   from the Tabs primitive (`variant="stretch" appearance="underline"`). */
+.preview-logs-tabs {
+  min-width: 0;
+  /* Fill the header band so the underline indicator lands on the band's
+     bottom edge instead of floating mid-band (the primitive defaults to
+     fit-content height). */
+  align-self: stretch;
+  height: auto;
+}
+
+.preview-logs-tabs .tabs__tab.button {
+  height: 100%;
 }
 
 .preview-logs-tab {
-  position: relative;
-  padding: var(--spacing-sm) var(--spacing-md);
-  background: transparent;
-  border: none;
-  border-radius: 0;
-  color: var(--text-muted);
-  font-family: inherit;
-  font-size: var(--font-size-md);
-  font-weight: 500;
-  cursor: pointer;
-  transition: color var(--transition);
-  outline: none;
-}
-
-.preview-logs-tab:hover,
-.preview-logs-tab:focus-visible {
-  color: var(--text-secondary);
-  outline: none;
-}
-
-.preview-logs-tab.is-active {
-  color: var(--text-primary);
-}
-
-.preview-logs-tab.is-active::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: -1px;
-  height: 2px;
-  background: var(--accent);
-  border-radius: 2px 2px 0 0;
+  flex: 0 0 auto;
 }
 
 .preview-logs-close {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  /* Center within the header row — the header is `align-items: stretch`
-     for the tabs (so their `::after` underline spans the full height),
-     so the close button needs align-self:center to vertical-center its
-     fixed 22px box in the taller stretched row. */
   align-self: center;
-  width: 22px;
-  height: 22px;
-  padding: 0;
-  background: transparent;
-  border: none;
-  border-radius: var(--radius-sm);
-  color: var(--text-muted);
-  cursor: pointer;
-  transition:
-    background var(--transition),
-    color var(--transition);
-}
-
-.preview-logs-close:hover {
-  background: var(--bg-tertiary);
-  color: var(--text-primary);
 }
 
 /* Body stacks both tab contents in a single grid cell. The active
@@ -802,6 +870,8 @@
   display: grid;
   grid-template-rows: 1fr;
   grid-template-columns: 1fr;
+  /* Any slack renders as the log surface, never a panel-colored void. */
+  background: var(--surface-recessed);
 }
 
 /* Hide via opacity (not visibility): the BrowserTools slot has its
@@ -837,64 +907,52 @@
 }
 
 /* DevServerLogs layout: optional toolbar above the xterm container.
-   The terminal area keeps its hard-coded 1a1a1a to match xterm's
-   theme background exactly — tokenizing this pulls in a theme-aware
-   value that won't match the renderer. */
+   The terminal area uses the same recessed semantic role as xterm's
+   dark theme background. */
 .dev-server-logs {
   display: flex;
   flex-direction: column;
   width: 100%;
   height: 100%;
   min-height: 0;
-  background: #1a1a1a; /* css-ok: must match xterm theme bg */
+  background: var(--surface-recessed);
 }
 
 .dev-server-logs-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--spacing-sm);
-  padding: var(--spacing-xs) var(--spacing-md);
-  background: var(--bg-secondary);
-  border-bottom: 1px solid var(--border);
+  gap: var(--button-gap);
+  /* Belongs to the log body, not to the tab strip above it: same recessed
+     surface as the terminal and the same inline gutter as the panel header,
+     so it reads as a caption over the output instead of a second toolbar
+     competing with the tabs. */
+  /* Tall enough for a compact button plus its breathing room, deliberately
+     shorter than the panel header band above it. */
+  height: calc(var(--control-height-compact) + var(--spacing-md));
+  padding-inline: var(--spacing-md);
+  background: var(--surface-recessed);
+  border-bottom: var(--border-width-default) solid var(--border-subtle);
   flex-shrink: 0;
 }
 
 .dev-server-logs-hint {
+  min-width: 0;
   color: var(--text-muted);
-  font-size: var(--font-size-sm);
+  font-size: var(--font-size-body-sm);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.dev-server-logs-send {
-  padding: 4px 10px;
-  background: transparent;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  color: var(--text-muted);
-  font-size: var(--font-size-sm);
-  cursor: pointer;
-  transition:
-    color var(--transition),
-    border-color var(--transition);
-}
-
-.dev-server-logs-send:hover:not(:disabled) {
-  color: var(--text-primary);
-  border-color: var(--accent);
-}
-
-.dev-server-logs-send:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
 .dev-server-logs-terminal {
   flex: 1;
   min-height: 0;
-  background: #1a1a1a; /* css-ok: must match xterm theme bg */
+  background: var(--surface-recessed);
+  /* Same inline gutter as the hint bar above — log text must not touch the
+     panel edges. */
+  padding-inline: var(--spacing-md);
+  padding-block: var(--space-08);
 }
 
 /* Crop selection overlay */
@@ -910,7 +968,7 @@
 
 .crop-selection {
   position: absolute;
-  border: 1px solid rgba(var(--white-rgb), 0.8);
+  border: 1px solid color-mix(in srgb, var(--text-white) 80%, transparent);
   background: transparent;
   box-shadow: 0 0 0 9999px var(--overlay-50);
   pointer-events: none;
@@ -922,10 +980,10 @@
   left: 50%;
   transform: translate(-50%, -50%);
   background: var(--overlay-80);
-  color: var(--text-bright);
+  color: var(--text-inverse);
   padding: 16px 24px;
-  border-radius: var(--radius-md);
-  font-size: var(--font-size-lg);
+  border-radius: var(--radius-card);
+  font-size: var(--font-size-subhead);
   text-align: center;
   pointer-events: none;
   display: flex;
@@ -934,8 +992,8 @@
 }
 
 .crop-hint {
-  font-size: var(--font-size-base);
-  color: rgba(var(--white-rgb), 0.6);
+  font-size: var(--font-size-body-md);
+  color: color-mix(in srgb, var(--text-white) 60%, transparent);
 }
 
 /* Preview loading and error states */
@@ -947,13 +1005,13 @@
   align-items: center;
   justify-content: center;
   gap: 16px;
-  background: var(--bg-secondary);
+  background: var(--surface-panel);
 }
 
-.preview-loading .hint,
-.preview-error .hint {
+.preview-loading .text-style-hint,
+.preview-error .text-style-hint {
   color: var(--text-muted);
-  font-size: var(--font-size-lg);
+  font-size: var(--font-size-subhead);
 }
 
 .preview-install-prompt {
@@ -964,29 +1022,29 @@
   justify-content: center;
   gap: var(--spacing-sm);
   padding: var(--spacing-xl);
-  background: var(--bg-secondary);
+  background: var(--surface-panel);
   text-align: center;
 }
 
 .preview-install-prompt h3 {
-  font-size: var(--font-size-xl);
+  font-size: var(--font-size-h4);
   font-weight: 600;
   color: var(--text-primary);
   margin: var(--spacing-xs) 0 0;
 }
 
-.preview-install-prompt .hint {
-  font-size: var(--font-size-md);
+.preview-install-prompt .text-style-hint {
+  font-size: var(--font-size-body-lg);
   color: var(--text-muted);
   margin: 0 0 var(--spacing-md);
 }
 
 .preview-install-prompt code {
-  font-family: var(--font-mono, ui-monospace, monospace);
-  background: var(--bg-tertiary);
+  font-family: var(--font-code);
+  background: var(--surface-control);
   padding: 1px 5px;
   border-radius: var(--radius-sm);
-  font-size: var(--font-size-base);
+  font-size: var(--font-size-body-md);
   color: var(--text-secondary);
 }
 
@@ -1004,12 +1062,12 @@
   justify-content: center;
   gap: var(--spacing-sm);
   padding: var(--spacing-xl);
-  background: var(--bg-secondary);
+  background: var(--surface-panel);
   text-align: center;
 }
-.preview-status .hint {
+.preview-status .text-style-hint {
   color: var(--text-muted);
-  font-size: var(--font-size-md);
+  font-size: var(--font-size-body-lg);
   margin: 0;
   max-width: 420px;
 }
@@ -1019,20 +1077,23 @@
   color: var(--text-primary);
   margin: var(--spacing-xs) 0 0;
 }
+.preview-status__loader {
+  margin-bottom: var(--spacing-sm);
+}
 .preview-status__icon {
   color: var(--text-muted);
 }
 .preview-status--error .preview-status__icon {
-  color: var(--warning);
+  color: var(--accent-warning);
 }
 .preview-status__attempt {
-  font-size: var(--font-size-sm);
+  font-size: var(--font-size-body-sm);
   color: var(--text-muted);
   margin: 0;
 }
 .preview-status__actions {
   display: flex;
-  gap: var(--spacing-sm);
+  gap: var(--button-gap);
   margin-top: var(--spacing-xs);
 }
 .preview-status__logs {
@@ -1046,13 +1107,13 @@
   align-items: center;
   gap: 5px;
   cursor: pointer;
-  font-size: var(--font-size-sm);
+  font-size: var(--font-size-body-sm);
   font-weight: 600;
   color: var(--text-secondary);
   padding: 2px 0;
 }
 .preview-status__logs-toggle:hover {
-  /* Only brighten the label — override the global button:hover background. */
+  /* Only brighten the label; this compact control has no surface state. */
   background: none;
   color: var(--text-primary);
 }
@@ -1068,11 +1129,11 @@
   padding: var(--spacing-sm);
   max-height: 160px;
   overflow: auto;
-  background: var(--bg-primary);
-  border: 1px solid var(--border);
+  background: var(--surface-app);
+  border: 1px solid var(--border-default);
   border-radius: var(--radius-sm);
-  font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: var(--font-size-sm);
+  font-family: var(--font-code);
+  font-size: var(--font-size-body-sm);
   line-height: 1.5;
   color: var(--text-secondary);
   white-space: pre-wrap;
@@ -1086,12 +1147,12 @@
 }
 .preview-status__logs-body--interactive:focus {
   outline: none;
-  border-color: var(--accent);
+  border-color: var(--accent-active);
 }
 
 .preview-status__logs-hint {
   margin: var(--spacing-xs) 0 0;
-  font-size: var(--font-size-sm);
+  font-size: var(--font-size-body-sm);
   color: var(--text-muted);
 }
 
@@ -1105,18 +1166,18 @@
   align-items: center;
   gap: var(--spacing-xs);
   padding: 6px 10px;
-  background: var(--bg-tertiary);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
+  background: var(--surface-control);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
   color: var(--text-primary);
-  font-family: var(--font-mono);
-  font-size: var(--font-size-base);
+  font-family: var(--font-code);
+  font-size: var(--font-size-body-md);
   cursor: pointer;
   transition: border-color var(--transition);
 }
 
 .locale-switcher-btn:hover {
-  border-color: var(--accent);
+  border-color: var(--accent-active);
 }
 
 .locale-switcher-btn svg {
@@ -1129,9 +1190,9 @@
   left: 0;
   margin-top: 4px;
   min-width: 180px;
-  background: var(--bg-secondary);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  background: var(--surface-panel);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-card);
   box-shadow: var(--shadow-md);
   z-index: var(--z-dropdown);
   overflow: hidden;
@@ -1147,22 +1208,22 @@
   background: none;
   border: none;
   color: var(--text-primary);
-  font-size: var(--font-size-md);
+  font-size: var(--font-size-body-lg);
   text-align: left;
   cursor: pointer;
   transition: background var(--transition);
 }
 
 .locale-item:hover {
-  background: var(--bg-tertiary);
+  background: var(--surface-control);
 }
 
 .locale-item.active {
-  color: var(--action);
+  color: var(--accent-active);
 }
 
 .locale-item-code {
-  font-family: var(--font-mono);
-  font-size: var(--font-size-sm);
+  font-family: var(--font-code);
+  font-size: var(--font-size-body-sm);
   color: var(--text-muted);
 }

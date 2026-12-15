@@ -22,9 +22,11 @@ import { createWebLinksAddon } from '../../lib/terminalLinks';
 import { loadNerdFonts } from '../../lib/fonts';
 import { useClickOutside } from '../../hooks/useClickOutside';
 import { useOptionalToast } from '../../contexts/ToastContext';
-import { CopyIcon } from '../icons';
+import { CopyIcon } from '@/components/icons';
+import { Button } from '../primitives/Button';
 import { trackEvent } from '../../lib/analytics';
 import { stripAnsi } from '../../lib/ansi';
+import { createTerminalOptions } from './terminalTheme';
 import '@xterm/xterm/css/xterm.css';
 
 /* Tail-limit the full-buffer send so we don't fire 3k+ lines of HMR
@@ -42,6 +44,24 @@ const ALT_SCREEN_SEQUENCES = /\x1b\[\?(?:1049|1047|1048|47)[hl]/g;
 
 function sanitizeLogChunk(chunk: string): string {
   return chunk.replace(ALT_SCREEN_SEQUENCES, '');
+}
+
+/**
+ * Follow-the-tail guard for xterm `write()` completion callbacks.
+ *
+ * `write()` completes asynchronously, so its callback can fire after the
+ * component unmounted (or the isReady effect re-ran) and disposed the
+ * terminal it closed over. Calling `scrollToBottom()` on a disposed
+ * instance walks into xterm's torn-down RenderService and throws
+ * "undefined is not an object (evaluating 'this._renderer.value.dimensions')"
+ * (issue #676). Only scroll when `term` is still the live instance held in
+ * the ref — the cleanup effect nulls the ref in the same tick it disposes.
+ */
+export function scrollToBottomIfLive(
+  liveRef: { current: Pick<XTerm, 'scrollToBottom'> | null },
+  term: Pick<XTerm, 'scrollToBottom'>
+): void {
+  if (liveRef.current === term) term.scrollToBottom();
 }
 
 /** Props for the DevServerLogs component */
@@ -126,39 +146,12 @@ export function DevServerLogs({
 
     const container = containerRef.current;
 
-    // Create terminal with same styling as Claude terminal
+    // Create terminal with the dedicated non-blinking log-surface variant.
     const term = new XTerm({
-      fontFamily: '"JetBrainsMono NF", Menlo, Monaco, "Courier New", monospace',
-      fontSize: 13,
-      lineHeight: 1.2,
-      cursorBlink: false,
-      cursorStyle: 'block',
-      scrollback: 10000,
+      ...createTerminalOptions('logs'),
       // Stdin stays enabled so interactive CLI prompts (Shopify password,
       // y/n confirms) can be answered here; keys flow to the PTY via onInput.
       disableStdin: false,
-      theme: {
-        background: '#1a1a1a',
-        foreground: '#cccccc',
-        cursor: '#ffffff',
-        selectionBackground: '#3a3d41',
-        black: '#000000',
-        red: '#cd3131',
-        green: '#0dbc79',
-        yellow: '#e5e510',
-        blue: '#2472c8',
-        magenta: '#bc3fbc',
-        cyan: '#11a8cd',
-        white: '#e5e5e5',
-        brightBlack: '#666666',
-        brightRed: '#f14c4c',
-        brightGreen: '#23d18b',
-        brightYellow: '#f5f543',
-        brightBlue: '#3b8eea',
-        brightMagenta: '#d670d6',
-        brightCyan: '#29b8db',
-        brightWhite: '#ffffff',
-      },
     });
 
     const fitAddon = new FitAddon();
@@ -168,8 +161,9 @@ export function DevServerLogs({
     term.open(container);
 
     // Initial fit + sync the PTY to the visible size so interactive prompts
-    // render at the width the user actually sees.
-    setTimeout(() => {
+    // render at the width the user actually sees. Cleared on cleanup so it
+    // can't run fit() against a just-disposed terminal.
+    const initialFitTimer = window.setTimeout(() => {
       fitAddon.fit();
       onResizeRef.current?.(term.cols, term.rows);
     }, 0);
@@ -197,7 +191,7 @@ export function DevServerLogs({
 
     // Write current output
     if (output) {
-      term.write(sanitizeLogChunk(output), () => term.scrollToBottom());
+      term.write(sanitizeLogChunk(output), () => scrollToBottomIfLive(terminalRef, term));
       lastWrittenLengthRef.current = output.length;
     }
 
@@ -228,6 +222,7 @@ export function DevServerLogs({
     resizeObserver.observe(container);
 
     return () => {
+      window.clearTimeout(initialFitTimer);
       if (resizeTimer !== null) window.clearTimeout(resizeTimer);
       resizeObserver.disconnect();
       selectionDisposable.dispose();
@@ -253,7 +248,7 @@ export function DevServerLogs({
       const wasAtBottom = buf.viewportY >= buf.baseY;
       const newContent = output.slice(lastWrittenLengthRef.current);
       term.write(sanitizeLogChunk(newContent), () => {
-        if (wasAtBottom) term.scrollToBottom();
+        if (wasAtBottom) scrollToBottomIfLive(terminalRef, term);
       });
       lastWrittenLengthRef.current = output.length;
     } else if (output.length < lastWrittenLengthRef.current) {
@@ -262,7 +257,8 @@ export function DevServerLogs({
       // until the new run's output outgrows the old one.
       term.reset();
       term.write('\x1b[90m$ dev server\x1b[0m\r\n\r\n');
-      if (output) term.write(sanitizeLogChunk(output), () => term.scrollToBottom());
+      if (output)
+        term.write(sanitizeLogChunk(output), () => scrollToBottomIfLive(terminalRef, term));
       lastWrittenLengthRef.current = output.length;
     }
   }, [output, outputVersion, isReady]);
@@ -340,15 +336,15 @@ export function DevServerLogs({
       {onSendToAgent && (
         <div className="dev-server-logs-toolbar">
           <span className="dev-server-logs-hint">Select text to send a specific snippet</span>
-          <button
-            type="button"
-            className="dev-server-logs-send"
+          <Button
+            variant="secondary"
+            size="compact"
             onClick={handleSendFullBuffer}
             disabled={output.length === 0}
             title={`Send the last ${MAX_LOG_LINES_ON_SEND} lines to the active agent`}
           >
             Send to agent
-          </button>
+          </Button>
         </div>
       )}
       <div
@@ -374,13 +370,17 @@ export function DevServerLogs({
               autoFocus
             />
             <div className="code-selection-actions">
-              <button className="code-selection-cancel" onClick={dismissPopover}>
+              <Button variant="ghost" size="compact" onClick={dismissPopover}>
                 Cancel
-              </button>
-              <button className="code-selection-copy" onClick={handleSendSelection}>
-                <CopyIcon size={12} />
+              </Button>
+              <Button
+                variant="primary"
+                size="compact"
+                onClick={handleSendSelection}
+                leftIcon={<CopyIcon size={12} />}
+              >
                 Copy to agent
-              </button>
+              </Button>
             </div>
           </div>,
           document.body

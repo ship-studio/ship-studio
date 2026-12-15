@@ -4,7 +4,7 @@
  * Tests the in-memory cache, lookups, and constant declarations.
  */
 
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   getAgentById,
   initDefaultAgent,
@@ -99,25 +99,26 @@ describe('getActiveAgent', () => {
 // ============ ALL_AGENTS / ALL_TAB_OPTIONS ============
 
 describe('ALL_AGENTS', () => {
-  it('has exactly 3 entries', () => {
-    expect(ALL_AGENTS).toHaveLength(3);
+  it('has exactly 4 entries', () => {
+    expect(ALL_AGENTS).toHaveLength(4);
   });
 
-  it('contains CLAUDE_CODE, CODEX, and OPENCODE', () => {
-    expect(ALL_AGENTS.map((a) => a.id)).toEqual(['claude-code', 'codex', 'opencode']);
+  it('contains CLAUDE_CODE, CODEX, OPENCODE, and CURSOR', () => {
+    expect(ALL_AGENTS.map((a) => a.id)).toEqual(['claude-code', 'codex', 'opencode', 'cursor']);
   });
 });
 
 describe('ALL_TAB_OPTIONS', () => {
-  it('has exactly 4 entries (agents + terminal)', () => {
-    expect(ALL_TAB_OPTIONS).toHaveLength(4);
+  it('has exactly 5 entries (agents + terminal)', () => {
+    expect(ALL_TAB_OPTIONS).toHaveLength(5);
   });
 
-  it('contains CLAUDE_CODE, CODEX, OPENCODE, and TERMINAL', () => {
+  it('contains CLAUDE_CODE, CODEX, OPENCODE, CURSOR, and TERMINAL', () => {
     expect(ALL_TAB_OPTIONS.map((a) => a.id)).toEqual([
       'claude-code',
       'codex',
       'opencode',
+      'cursor',
       'terminal',
     ]);
   });
@@ -130,8 +131,17 @@ describe('AgentConfig fields', () => {
     expect(CLAUDE_CODE.binaryName).toBe('claude');
     expect(CLAUDE_CODE.processName).toBe('claude');
     expect(CLAUDE_CODE.autoAcceptFlag).toBe('--dangerously-skip-permissions');
+    expect(CLAUDE_CODE.additionalDirFlag).toBe('--add-dir');
     expect(CLAUDE_CODE.supportsSkills).toBe(true);
     expect(CLAUDE_CODE.supportsStatusDetection).toBe(true);
+  });
+
+  it('only Claude Code exposes an additional-directory flag (others null)', () => {
+    // Attached libraries ride in via this flag; agents without an equivalent
+    // must be null so the launch wiring treats them as a no-op.
+    expect(CODEX.additionalDirFlag).toBeNull();
+    expect(OPENCODE.additionalDirFlag).toBeNull();
+    expect(TERMINAL.additionalDirFlag).toBeNull();
   });
 
   it('CODEX has correct specific values', () => {
@@ -151,10 +161,36 @@ describe('AgentConfig fields', () => {
   });
 
   it('TERMINAL has correct specific values', () => {
+    // The suite pins a macOS userAgent in src/test/setup.ts, so the Unix
+    // branch is what this file's top-level import resolved.
     expect(TERMINAL.binaryName).toBe('/bin/zsh');
+    expect(TERMINAL.processName).toBe('zsh');
     expect(TERMINAL.autoAcceptFlag).toBeNull();
     expect(TERMINAL.supportsSkills).toBe(false);
     expect(TERMINAL.supportsStatusDetection).toBe(false);
+  });
+
+  it('TERMINAL uses PowerShell on Windows', async () => {
+    // TERMINAL is a module-level const and lib/setup caches its platform()
+    // read, so exercising the Windows branch needs a fresh module graph
+    // under a Windows userAgent — not just a flipped mock.
+    const originalUserAgent = navigator.userAgent;
+    vi.resetModules();
+    Object.defineProperty(globalThis.navigator, 'userAgent', {
+      value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+      configurable: true,
+    });
+    try {
+      const { TERMINAL: winTerminal } = await import('./agent');
+      expect(winTerminal.binaryName).toBe('powershell.exe');
+      expect(winTerminal.processName).toBe('powershell');
+    } finally {
+      Object.defineProperty(globalThis.navigator, 'userAgent', {
+        value: originalUserAgent,
+        configurable: true,
+      });
+      vi.resetModules();
+    }
   });
 
   it('each agent config has required fields', () => {

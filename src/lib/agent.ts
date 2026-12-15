@@ -10,6 +10,8 @@
  * @module lib/agent
  */
 
+import { isWindows } from './setup';
+
 /** Configuration for an AI coding agent integrated with Ship Studio. */
 export interface AgentConfig {
   /** Unique identifier (e.g., "claude-code") */
@@ -22,6 +24,14 @@ export interface AgentConfig {
   processName: string;
   /** Flag to skip permission prompts, or null if not supported */
   autoAcceptFlag: string | null;
+  /**
+   * Flag this agent uses to attach an additional working directory (read
+   * access + skills), or null if the agent has no equivalent. Ship Studio
+   * appends `<flag> <path>` per attached library at launch so the user's
+   * cross-project library rides along. Claude Code: `--add-dir` (its skills
+   * load and files are readable, but the directory's CLAUDE.md is not loaded).
+   */
+  additionalDirFlag: string | null;
   /** Whether this agent supports the skills system */
   supportsSkills: boolean;
   /** Whether this agent supports MCP (Model Context Protocol) servers */
@@ -43,6 +53,7 @@ export const CLAUDE_CODE: AgentConfig = {
   binaryName: 'claude',
   processName: 'claude',
   autoAcceptFlag: '--dangerously-skip-permissions',
+  additionalDirFlag: '--add-dir',
   supportsSkills: true,
   supportsMcp: true,
   supportsStatusDetection: true,
@@ -58,6 +69,8 @@ export const CODEX: AgentConfig = {
   binaryName: 'codex',
   processName: 'codex',
   autoAcceptFlag: '--yolo',
+  // Codex has no `--add-dir` equivalent yet; attached libraries are a no-op.
+  additionalDirFlag: null,
   supportsSkills: true,
   supportsMcp: true,
   supportsStatusDetection: false,
@@ -73,6 +86,7 @@ export const OPENCODE: AgentConfig = {
   binaryName: 'opencode',
   processName: 'opencode',
   autoAcceptFlag: null,
+  additionalDirFlag: null,
   supportsSkills: false,
   supportsMcp: true,
   supportsStatusDetection: false,
@@ -81,13 +95,30 @@ export const OPENCODE: AgentConfig = {
   installHint: 'Make sure Opencode is installed: curl -fsSL https://opencode.ai/install | bash',
 };
 
+/** Cursor CLI (`cursor-agent`) agent configuration. */
+export const CURSOR: AgentConfig = {
+  id: 'cursor',
+  displayName: 'Cursor',
+  binaryName: 'cursor-agent',
+  processName: 'cursor-agent',
+  autoAcceptFlag: '--force',
+  additionalDirFlag: null,
+  supportsSkills: false,
+  supportsMcp: false,
+  supportsStatusDetection: false,
+  loadingMessage: 'Starting Cursor...',
+  notFoundMessage: 'Error starting Cursor',
+  installHint: 'Make sure Cursor CLI is installed: curl https://cursor.com/install -fsS | bash',
+};
+
 /** Raw terminal (shell) configuration — not an AI agent. */
 export const TERMINAL: AgentConfig = {
   id: 'terminal',
   displayName: 'Terminal',
-  binaryName: '/bin/zsh',
-  processName: 'zsh',
+  binaryName: isWindows() ? 'powershell.exe' : '/bin/zsh',
+  processName: isWindows() ? 'powershell' : 'zsh',
   autoAcceptFlag: null,
+  additionalDirFlag: null,
   supportsSkills: false,
   supportsMcp: false,
   supportsStatusDetection: false,
@@ -97,10 +128,10 @@ export const TERMINAL: AgentConfig = {
 };
 
 /** All available agents (AI coding assistants). */
-export const ALL_AGENTS: AgentConfig[] = [CLAUDE_CODE, CODEX, OPENCODE];
+export const ALL_AGENTS: AgentConfig[] = [CLAUDE_CODE, CODEX, OPENCODE, CURSOR];
 
 /** All options available in the tab dropdown (agents + terminal). */
-export const ALL_TAB_OPTIONS: AgentConfig[] = [CLAUDE_CODE, CODEX, OPENCODE, TERMINAL];
+export const ALL_TAB_OPTIONS: AgentConfig[] = [CLAUDE_CODE, CODEX, OPENCODE, CURSOR, TERMINAL];
 
 /** In-memory cache for the default agent ID. Null means unset (falls back to Claude Code). */
 let defaultAgentId: string | null = null;
@@ -123,6 +154,23 @@ export function getDefaultAgentId(): string {
  * Look up an agent by its unique ID.
  * Falls back to CLAUDE_CODE if the ID is not recognized.
  */
+/**
+ * The argv that makes an agent CLI open with something already asked.
+ *
+ * Every supported CLI takes an opening prompt on the command line, which is
+ * the only delivery that cannot race: the prompt is in the process's argv
+ * before it starts, so there is no window in which the terminal exists but the
+ * agent is not yet listening — and nothing has to press Return afterwards.
+ *
+ * Typing into a live TTY was the previous approach and it lost prompts: the
+ * paste landed while the CLI was still booting, and even when it survived it
+ * sat unsent in the input box.
+ */
+export function agentPromptArgs(agentId: string, prompt: string): string[] {
+  // Opencode wants a flag; the rest take a positional argument.
+  return agentId === 'opencode' ? ['--prompt', prompt] : [prompt];
+}
+
 export function getAgentById(id: string): AgentConfig {
   return ALL_TAB_OPTIONS.find((a) => a.id === id) ?? CLAUDE_CODE;
 }

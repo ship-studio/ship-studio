@@ -14,16 +14,25 @@ import {
   mergePullRequest,
   switchBranch,
   deleteBranch,
+  getDefaultBaseBranch,
 } from '../../lib/branches';
 import { generatePRDescription } from '../../lib/ai';
+import { getActiveAgent } from '../../lib/agent';
 import { commitChanges } from '../../lib/git';
 import { trackEvent, trackError } from '../../lib/analytics';
-import { asCommandError, formatCommandError, isMergeConflictError } from '../../lib/errors';
+import {
+  asCommandError,
+  formatCommandError,
+  humanizeGitError,
+  isMergeConflictError,
+  isRecognizedGitFailure,
+} from '../../lib/errors';
 import { logger } from '../../lib/logger';
 import { ModalFrame } from '../primitives/ModalFrame';
 import { Button } from '../primitives/Button';
+import { TextButton } from '../primitives/TextButton';
 import { Spinner } from '../primitives/Spinner';
-import { GitHubIcon, WarningIcon } from '../icons';
+import { GitHubIcon, WarningIcon } from '@/components/icons';
 import { useOptionalToast } from '../../contexts/ToastContext';
 
 interface SubmitReviewModalProps {
@@ -83,15 +92,28 @@ export function SubmitReviewModal({
   onClose,
 }: SubmitReviewModalProps) {
   const { showToast } = useOptionalToast();
-  const onToast = (message: string, type?: 'success' | 'error') => showToast(message, type);
-  const [title, setTitle] = useState(formatBranchAsTitle(branchName));
-  const [description, setDescription] = useState('');
+  const onToast = (message: string, type?: 'success' | 'error' | 'info') =>
+    showToast(message, type);
   const [baseBranch, setBaseBranch] = useState(baseBranches[0] || 'main');
+
+  // Default the merge target to the project's configured default base branch
+  // (e.g. "develop") when it's an available target, so teams merging into
+  // develop rather than main don't have to re-pick every time.
+  useEffect(() => {
+    void getDefaultBaseBranch(projectPath)
+      .then((configured) => {
+        if (configured && baseBranches.includes(configured)) {
+          setBaseBranch(configured);
+        }
+      })
+      .catch(() => {}); // Ignore; falls back to baseBranches[0]
+    // Only re-run when the target list identity changes for this project.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectPath, baseBranches.join(',')]);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [isGenerating, setIsGenerating] = useState(false);
-  const [needsCommit, setNeedsCommit] = useState(false);
+  // Progress label shown on the submit button as it works through its steps.
+  const [progressLabel, setProgressLabel] = useState('Create Pull Request');
   const [error, setError] = useState<string | null>(null);
-  const [usedAiGeneration, setUsedAiGeneration] = useState(false);
   const [phase, setPhase] = useState<Phase>('edit');
   const [createdPr, setCreatedPr] = useState<{ url: string; number: number } | null>(null);
   const [isMerging, setIsMerging] = useState(false);
@@ -100,89 +122,61 @@ export function SubmitReviewModal({
   // Track modal open
   useEffect(() => {
     // Branch name omitted on purpose — see PublishBranchDropdown for rationale.
-    void trackEvent('submit_review_opened', { $screen_name: 'Workspace' });
   }, [branchName]);
 
-  const handleGenerate = async () => {
-    setIsGenerating(true);
-    setError(null);
-    setNeedsCommit(false);
-
-    try {
-      const result = await generatePRDescription(projectPath, baseBranch);
-      setTitle(result.title);
-      setDescription(result.description);
-      setUsedAiGeneration(true);
-      void trackEvent('ai_pr_description_generated', { $screen_name: 'Submit Review' });
-    } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
-      if (message.includes('No changes found')) {
-        setNeedsCommit(true);
-      } else {
-        trackError('ai_pr_generation', e, 'Submit Review');
-        setError(`AI generation failed: ${message}`);
-        onToast?.('Failed to generate PR description', 'error');
-      }
-    } finally {
-      setIsGenerating(false);
-    }
-  };
-
-  const handleCommitAndGenerate = async () => {
-    setIsGenerating(true);
-    setError(null);
-    setNeedsCommit(false);
-
-    try {
-      const committed = await commitChanges(projectPath, 'Updates from Ship Studio');
-      if (!committed) {
-        setError('No changes to commit.');
-        setIsGenerating(false);
-        return;
-      }
-
-      const result = await generatePRDescription(projectPath, baseBranch);
-      setTitle(result.title);
-      setDescription(result.description);
-      setUsedAiGeneration(true);
-      void trackEvent('ai_pr_description_generated', {
-        committed_first: true,
-        $screen_name: 'Submit Review',
-      });
-    } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
-      trackError('ai_pr_commit_and_generate', e, 'Submit Review');
-      setError(`Failed: ${message}`);
-      onToast?.('Failed to generate PR description', 'error');
-    } finally {
-      setIsGenerating(false);
-    }
-  };
-
   const handleSubmit = async () => {
-    if (!title.trim()) {
-      setError('Title is required');
-      return;
-    }
-
     setIsSubmitting(true);
     setError(null);
 
-    const trimmedTitle = title.trim();
-    const trimmedDescription = description.trim();
+    let usedAi = false;
+    let prTitle = formatBranchAsTitle(branchName);
+    let prDescription = '';
 
     try {
+      // 1. Commit any pending changes so they land in the PR (a clean tree
+      //    just returns false). A FAILED commit must stop the flow: continuing
+      //    would open a PR that silently lacks the user's latest changes while
+      //    the UI reports success — the worst failure mode for this audience.
+      setProgressLabel('Saving your changes...');
+      try {
+        await commitChanges(projectPath, 'Updates from Ship Studio');
+      } catch (e) {
+        trackError('submit_review_autocommit', e, 'Submit Review');
+        setError(humanizeGitError(e, { branch: branchName, base: baseBranch }));
+        onToast?.("Couldn't save your latest changes — the pull request wasn't created", 'error');
+        return;
+      }
+
+      // 2. Read the diff and write a title + summary. Falls back to a
+      //    branch-name title if AI isn't available or fails; never blocks the PR.
+      if (aiAvailable) {
+        setProgressLabel('Writing a summary of your changes...');
+        try {
+          const result = await generatePRDescription(projectPath, baseBranch);
+          if (result.title?.trim()) prTitle = result.title.trim();
+          prDescription = result.description ?? '';
+          usedAi = true;
+        } catch (e) {
+          logger.warn('[SubmitReview] AI summary failed; using branch-name title', { error: e });
+        }
+      }
+
+      // 3. Open the pull request.
+      setProgressLabel('Opening pull request...');
       const prUrl = await createPullRequest(
         projectPath,
-        trimmedTitle,
-        trimmedDescription || null,
-        baseBranch
+        prTitle,
+        prDescription || null,
+        baseBranch,
+        // Only when the agent actually wrote the description. The fallback
+        // above is a branch-name title, and the attribution footer must not
+        // credit an agent for a sentence it never saw.
+        usedAi ? getActiveAgent().displayName : null
       );
       void trackEvent('pr_created', {
-        base_branch: baseBranch,
-        used_ai: usedAiGeneration,
-        title_length: trimmedTitle.length,
-        description_length: trimmedDescription.length,
+        used_ai: usedAi,
+        title_length: prTitle.length,
+        description_length: prDescription.length,
         $screen_name: 'Workspace',
       });
       onSuccess(prUrl);
@@ -201,12 +195,25 @@ export function SubmitReviewModal({
         onClose();
       }
     } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
       trackError('pr_create', e, 'Submit Review');
-      setError(message);
-      onToast?.('Failed to create pull request', 'error');
+      const humanized = humanizeGitError(e, { branch: branchName, base: baseBranch });
+      setError(humanized);
+      if (isRecognizedGitFailure(e)) {
+        // A known, by-design refusal (nothing to review, PR already exists,
+        // auth, network, …) — the backend already classified these Expected
+        // and skipped its report; an unconditional 'error' toast here would
+        // re-report the same incident through the toast telemetry pipeline
+        // (issue #538). Surface the humanized cause as info + warn log.
+        logger.warn('[SubmitReview] PR creation refused for a recognized reason', {
+          error: formatCommandError(asCommandError(e)),
+        });
+        onToast?.(humanized, 'info');
+      } else {
+        onToast?.('Failed to create pull request', 'error');
+      }
     } finally {
       setIsSubmitting(false);
+      setProgressLabel('Create Pull Request');
     }
   };
 
@@ -217,8 +224,6 @@ export function SubmitReviewModal({
     try {
       await mergePullRequest(projectPath, createdPr.number);
       void trackEvent('pr_merged', {
-        head_ref: branchName,
-        base_ref: baseBranch,
         from_submit_modal: true,
         $screen_name: 'Submit Review',
       });
@@ -230,9 +235,20 @@ export function SubmitReviewModal({
         setPhase('conflict');
         setError(null);
       } else {
-        const message = formatCommandError(asCommandError(e));
+        const message = humanizeGitError(e, { branch: branchName, base: baseBranch });
         setError(message);
-        onToast?.(`Failed to merge: ${message}`, 'error');
+        if (isRecognizedGitFailure(e, { branch: branchName, base: baseBranch })) {
+          // Same reasoning as handleSubmit above: a known refusal (the head
+          // branch gone, auth, network, GitHub 5xx) is already Expected on the
+          // backend, so an 'error' toast here re-reports it through the toast
+          // telemetry pipeline (issue #730).
+          logger.warn('[SubmitReview] Merge refused for a recognized reason', {
+            error: formatCommandError(asCommandError(e)),
+          });
+          onToast?.(message, 'info');
+        } else {
+          onToast?.(message, 'error');
+        }
       }
     } finally {
       setIsMerging(false);
@@ -242,11 +258,7 @@ export function SubmitReviewModal({
   const handleAskAgentToResolve = () => {
     if (!onSendToAgent) return;
     onSendToAgent(buildConflictPrompt(branchName, baseBranch));
-    void trackEvent('pr_conflict_sent_to_agent', {
-      head_ref: branchName,
-      base_ref: baseBranch,
-      $screen_name: 'Submit Review',
-    });
+    void trackEvent('pr_conflict_sent_to_agent', { $screen_name: 'Submit Review' });
     onToast?.('Asked the agent to resolve conflicts', 'success');
     onClose();
   };
@@ -254,11 +266,7 @@ export function SubmitReviewModal({
   const handleResolveMyself = () => {
     if (!onResolveConflicts) return;
     onResolveConflicts(branchName, baseBranch);
-    void trackEvent('pr_conflict_resolve_in_app', {
-      head_ref: branchName,
-      base_ref: baseBranch,
-      $screen_name: 'Submit Review',
-    });
+    void trackEvent('pr_conflict_resolve_in_app', { $screen_name: 'Submit Review' });
     onClose();
   };
 
@@ -275,10 +283,7 @@ export function SubmitReviewModal({
       }
       onBranchSwitch?.(baseBranch);
       await deleteBranch(projectPath, branchName, true);
-      void trackEvent('post_merge_cleanup', {
-        deleted_branch: branchName,
-        $screen_name: 'Submit Review',
-      });
+      void trackEvent('post_merge_cleanup', { $screen_name: 'Submit Review' });
       onToast?.(`Switched to ${baseBranch} and deleted ${branchName}`, 'success');
       onClose();
     } catch (e) {
@@ -291,7 +296,7 @@ export function SubmitReviewModal({
     }
   };
 
-  const isBusy = isSubmitting || isGenerating || isMerging || isCleaningUp;
+  const isBusy = isSubmitting || isMerging || isCleaningUp;
 
   if (phase === 'created' && createdPr) {
     return (
@@ -307,17 +312,13 @@ export function SubmitReviewModal({
             Your pull request was created. Want to merge <strong>{branchName}</strong> into{' '}
             <strong>{baseBranch}</strong> now?
           </p>
-          <a
+          <TextButton
             className="post-merge-link"
-            href={createdPr.url}
-            onClick={(e) => {
-              e.preventDefault();
-              void openUrl(createdPr.url);
-            }}
+            onClick={() => void openUrl(createdPr.url)}
+            leftIcon={<GitHubIcon size={14} />}
           >
-            <GitHubIcon size={14} />
             View on GitHub
-          </a>
+          </TextButton>
           {error && <div className="submit-review-error">{error}</div>}
         </div>
         <div className="post-merge-footer">
@@ -350,8 +351,8 @@ export function SubmitReviewModal({
       >
         <div className="post-merge-body">
           <p>
-            <strong>{branchName}</strong> can't be cleanly merged into <strong>{baseBranch}</strong>{' '}
-            — the base branch has changes that conflict with yours.
+            <strong>{branchName}</strong> can't be cleanly merged into <strong>{baseBranch}</strong>
+            . The base branch has changes that conflict with yours.
           </p>
           <p className="submit-review-conflict-question">
             {canAskAgent
@@ -413,65 +414,10 @@ export function SubmitReviewModal({
       onClose={onClose}
       dismissable={!isBusy}
       className="submit-review-content"
-      title={
-        <div className="submit-review-title-row submit-review-title-row-spread">
-          <span>Submit for Review</span>
-          {aiAvailable && (
-            <button
-              className="submit-review-generate-btn"
-              onClick={() => void handleGenerate()}
-              disabled={isBusy}
-              title="Generate title and description from your code changes using AI"
-            >
-              {isGenerating ? (
-                <>
-                  <Spinner size="sm" />
-                  Generating with AI...
-                </>
-              ) : (
-                <>
-                  <svg
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
-                    <path d="M12 2a4 4 0 0 1 4 4c0 1.5-.8 2.8-2 3.4V11h3a4 4 0 0 1 4 4v1a2 2 0 0 1-2 2h-1v2a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2v-2H5a2 2 0 0 1-2-2v-1a4 4 0 0 1 4-4h3V9.4A4 4 0 0 1 8 6a4 4 0 0 1 4-4z" />
-                  </svg>
-                  Generate with AI
-                </>
-              )}
-            </button>
-          )}
-        </div>
-      }
+      title="Submit for Review"
     >
       <>
         <div className="submit-review-body">
-          {needsCommit && (
-            <div className="submit-review-commit-prompt">
-              <p>Your changes need to be committed before AI can analyze them.</p>
-              <button
-                className="submit-review-commit-btn"
-                onClick={() => void handleCommitAndGenerate()}
-                disabled={isBusy}
-              >
-                {isGenerating ? (
-                  <>
-                    <Spinner size="sm" />
-                    Committing & generating...
-                  </>
-                ) : (
-                  'Commit & Generate'
-                )}
-              </button>
-            </div>
-          )}
-
           <div className="submit-review-field">
             <label className="submit-review-label">Branch</label>
             <div className="publish-branch-info">
@@ -495,51 +441,30 @@ export function SubmitReviewModal({
             </select>
           </div>
 
-          <div className="submit-review-field">
-            <label className="submit-review-label">Title</label>
-            <input
-              type="text"
-              className="submit-review-input"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="What did you change?"
-              autoFocus
-              autoComplete="off"
-              autoCorrect="off"
-              autoCapitalize="off"
-              spellCheck={false}
-              disabled={isGenerating}
-            />
-          </div>
-
-          <div className="submit-review-field">
-            <label className="submit-review-label">Description (optional)</label>
-            <textarea
-              className="submit-review-textarea"
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-              placeholder="Add any additional context..."
-              autoComplete="off"
-              autoCorrect="off"
-              autoCapitalize="off"
-              spellCheck={false}
-              disabled={isGenerating}
-            />
-          </div>
-
-          {error && <div className="submit-review-error">{error}</div>}
+          {error ? (
+            <div className="submit-review-error">{error}</div>
+          ) : (
+            <p className="submit-review-explainer">
+              When you create this, Ship Studio saves your changes, writes a short summary of them,
+              and opens a pull request into <strong>{baseBranch}</strong> for your team to review
+              and merge.
+            </p>
+          )}
         </div>
 
         <div className="submit-review-footer">
           <Button variant="secondary" onClick={onClose} disabled={isBusy}>
             Cancel
           </Button>
-          <Button
-            variant="primary"
-            onClick={() => void handleSubmit()}
-            disabled={isBusy || !title.trim()}
-          >
-            {isSubmitting ? 'Creating...' : 'Create Pull Request'}
+          <Button variant="primary" onClick={() => void handleSubmit()} disabled={isBusy}>
+            {isSubmitting ? (
+              <>
+                <Spinner size="sm" />
+                {progressLabel}
+              </>
+            ) : (
+              'Create Pull Request'
+            )}
           </Button>
         </div>
       </>

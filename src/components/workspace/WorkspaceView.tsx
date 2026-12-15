@@ -1,3 +1,4 @@
+import { commentAgents } from '../../lib/commentAgents';
 /**
  * Workspace view component.
  *
@@ -22,63 +23,49 @@ import {
 import { listen } from '@tauri-apps/api/event';
 import { logger } from '../../lib/logger';
 import { setTerminalState } from '../../lib/project';
-import { Terminal } from '../terminal/Terminal';
-import { DevServerLogs } from '../terminal/DevServerLogs';
-import { Preview } from '../preview/Preview';
 import type { PreviewHandle, InspectTab } from '../preview/Preview';
-import { DeviceMirror } from '../preview/DeviceMirror';
+import { TREE_PANEL_MIN_WIDTH_PX } from '../preview/panelSizing';
 import { SplitPane } from './SplitPane';
-import { BranchIndicator } from '../branches/BranchIndicator';
-import { CodeTab } from '../code/CodeTab';
-import { BranchPRTabContainer } from './BranchPRTabContainer';
 import { CompactWorkspace } from './CompactWorkspace';
 import { MainBranchBanner } from '../branches/MainBranchBanner';
 import type { HealthTabPanelRef } from '../code/HealthTabPanel';
+import type { DevServerUnexpectedExit } from '../../hooks/useDevServer';
 import { useIsCompact } from '../../hooks/useIsCompact';
-import { WorkspaceModals } from './WorkspaceModals';
-import { WorkspaceHeader, HOSTING_PLUGIN_IDS } from './WorkspaceHeader';
+import { useLocalStorageFlag } from '../../hooks/useLocalStorageFlag';
+import { WorkspaceModalHost } from './WorkspaceModalHost';
+import { WorkspaceModes } from './WorkspaceModes';
+import { WorkspacePreviewPane } from './WorkspacePreviewPane';
+import { WorkspaceTerminalPane } from './WorkspaceTerminalPane';
+import { WorkspaceHeader } from './WorkspaceHeader';
 import { WorkspaceSidebar } from './WorkspaceSidebar';
-import { PluginSlot } from '../plugins/PluginSlot';
-import { UpdateBanner } from '../UpdateBanner';
 import { trackEvent } from '../../lib/analytics';
 import { useWorkspaceCommands } from '../../commands/useWorkspaceCommands';
-import {
-  CameraIcon,
-  CodeIcon,
-  CropIcon,
-  BranchIcon,
-  PullRequestIcon,
-  EyeIcon,
-  EyeOffIcon,
-  UndoIcon,
-  RedoIcon,
-} from '../icons';
 import { useSnapshots } from '../../hooks/useSnapshots';
-import { ToolbarDropdown } from './ToolbarDropdown';
-import { TerminalSplitHeaders } from './TerminalSplitHeaders';
-import { TerminalSplitDividers } from './TerminalSplitDividers';
-import { PluginsDropdown } from '../plugins/PluginsDropdown';
-import { getAgentById } from '../../lib/agent';
+import { useWorktreeWorkflow } from '../../hooks/useWorktreeWorkflow';
+import { WorkspacePluginsSlot } from '../plugins/WorkspacePluginsSlot';
 import type { AgentConfig } from '../../lib/agent';
 import type { Project } from '../../lib/project';
-import { isMobileProjectType, type ProjectType } from '../../lib/static-server';
-import { ShopifySetup } from '../shopify/ShopifySetup';
+import { type ProjectType } from '../../lib/static-server';
 import { useShopifyTheme } from '../../hooks/useShopifyTheme';
 import { isMac } from '../../lib/setup';
+import { kbd } from '../../lib/shortcuts';
 import type { TerminalTab } from '../../hooks/useTerminalManagement';
-import type { TerminalHandle } from '../terminal/Terminal';
+import type { AgentStatus, TerminalHandle } from '../terminal/Terminal';
 import type { Toast, ToastType } from '../../hooks/useToasts';
 import type { NotificationSettings } from '../../lib/sounds';
-import type { AgentStatus } from '../terminal/Terminal';
 import type { IntegrationState, AuthTerminalConfig } from '../../hooks/useIntegrationStatus';
 import type { BranchInfo, PullRequestInfo } from '../../lib/branches';
 import type { ChangedFile } from '../../lib/git';
-import type { LoadedPlugin } from '../../hooks/usePlugins';
+import type { LoadedPlugin, PluginFailure } from '../../hooks/usePlugins';
 import type { PluginThemeData } from '../../contexts/PluginContext';
 import type { PinnedProjectRow } from '../../hooks/usePinnedProjects';
 import { useModal } from '../../contexts/ModalContext';
 import { sessionRegistry } from '../../lib/sessionRegistry';
-import { Spinner } from '../primitives/Spinner';
+import { defaultWorkspaceTab, workspacePreviewCapabilities } from './workspaceViewState';
+import { useWorkspaceShortcutControls } from '../../hooks/useWorkspaceShortcutControls';
+import { useWorkspacePanelCommands } from '../../hooks/useWorkspacePanelCommands';
+import { useWorkspaceComments } from '../../hooks/useWorkspaceComments';
+import { useWorkspaceVariablesPanel } from '../../hooks/useWorkspaceVariablesPanel';
 import '../../styles/features/notifications.css';
 
 // ---------------------------------------------------------------------------
@@ -106,6 +93,9 @@ interface TerminalProps {
   closeTerminalTab: (id: number) => void;
   focusActiveTerminal: () => void;
   switchTabAgent: (tabId: number, agentId: string) => void;
+  restartTerminalTab: (tabId: number, projectPath?: string) => void;
+  /** Forget a tab's opening prompt once its agent has spawned with it. */
+  clearInitialPrompt: (tabId: number, projectPath?: string) => void;
   getActiveTabAgent: () => AgentConfig;
   /** Side-by-side view: tab ids visible in panes, or null when off. */
   splitPaneTabIds: number[] | null;
@@ -121,9 +111,11 @@ interface TerminalProps {
 
 interface DevServerProps {
   hasDevServer: boolean;
+  knownDevServerPort: number | null;
   healthPanelRef: RefObject<HealthTabPanelRef | null>;
   devServerPort: number;
   projectType: ProjectType;
+  projectTypeResolved: boolean;
   isRestartingDevServer: boolean;
   customDevCommand: string | null;
   devServerOutput: string;
@@ -132,7 +124,13 @@ interface DevServerProps {
   healthOutputVersion: number;
   handleHealthOutput: (data: string) => void;
   needsInstall: { packageManager: string } | null;
+  /** Set when the dev-server process died without Ship Studio stopping it
+   *  (crash / external kill). Lets the Preview offer a real process restart. */
+  devServerUnexpectedExit: DevServerUnexpectedExit | null;
   onRunInstall: () => void;
+  /** Path-scoped install trigger — used to auto-install a fresh worktree's
+   *  dependencies without waiting for the Preview CTA click. */
+  onRunInstallFor: (projectPath: string, packageManager: string) => void;
   /** Type into the dev-server PTY (interactive CLI prompts in the logs pane). */
   onDevServerInput: (data: string) => void;
   /** Sync the dev-server PTY size to the logs terminal. */
@@ -166,7 +164,7 @@ interface IntegrationProps {
   } | null;
   installTerminalExited: boolean;
   onCloseInstallTerminal: () => void;
-  onInstallTerminalExit: (exitCode: number | null) => void;
+  onInstallTerminalExit: (exitCode: number | null, outputTail: string) => void;
 }
 
 interface ScreenshotProps {
@@ -236,6 +234,7 @@ interface BranchProps {
   showSubmitReview: string | null;
   setShowSubmitReview: (branch: string | null) => void;
   isBranchSwitching: boolean;
+  isPulling: boolean;
   gitError: {
     errorType: 'push_rejected' | 'auth_error' | 'merge_conflict' | 'generic';
     message: string;
@@ -250,9 +249,13 @@ interface BranchProps {
   ) => void;
   showConflictResolution: boolean;
   setShowConflictResolution: (show: boolean) => void;
+  /** Whether the repository is mid-merge, as opposed to whether the resolution
+   *  panel is on screen. Polled, so a merge started in a terminal counts. */
+  repoHasConflicts: boolean;
   fetchBranchInfo: (projectPath: string) => Promise<void>;
   checkGitStatus: (projectPath: string) => Promise<void>;
   handleBranchSwitch: (branchName: string) => Promise<void>;
+  handlePullLatest: () => Promise<void>;
   handlePublishError: (
     error: string,
     errorType: 'push_rejected' | 'auth_error' | 'merge_conflict' | 'generic'
@@ -263,6 +266,7 @@ interface BranchProps {
 
 interface PluginProps {
   loadedPlugins: LoadedPlugin[];
+  pluginFailures: PluginFailure[];
   getSlotPlugins: (slotName: string) => LoadedPlugin[];
   reloadPlugins: () => Promise<void>;
 }
@@ -278,9 +282,12 @@ interface LifecycleProps {
   setShowAutoAcceptWarning: (show: boolean) => void;
   handleBackToProjects: () => void;
   handleRestartDevServer: () => Promise<void>;
+  /** Start the dev server on demand — fired when the Preview tab is selected
+   *  while nothing is running, so picking Preview always yields a preview. */
+  handleStartDevServer: () => Promise<void>;
   handleGitHubStatusChange: () => void;
   handlePreviewReady: () => void;
-  sendToClaude: (text: string) => void;
+  sendToClaude: (text: string) => unknown;
   handleTerminalExit: (code: number | null) => void;
   handleToolbarAutoAcceptToggle: () => void;
   handleAutoAcceptWarningAccept: () => void;
@@ -339,15 +346,38 @@ export interface WorkspaceViewProps {
   onSelectProject: (projectPath: string) => void;
   /** Close an active project session from the sidebar. */
   onCloseProject: (projectPath: string) => void;
+  /** Rename a project folder from the sidebar context menu. */
+  onRenameProject?: (projectPath: string, newName: string) => Promise<void>;
+  /** Toggle a project's pin state from the sidebar context menu. */
+  onTogglePinProject?: (projectPath: string, shouldPin: boolean) => void | Promise<void>;
+  /** Stop a project's dev server from the sidebar context menu. */
+  onStopDevServer?: (projectPath: string) => void | Promise<void>;
   /** Switch to another project and focus a specific tab (by session id). */
   onSelectProjectTab: (projectPath: string, tabSessionId: string) => void;
   /** Navigate to the Home (projects) view. */
   onGoHome: () => void;
+  /** Home-level destinations, kept reachable from inside a project. */
+  homeNav?: {
+    onGoWorkflows: () => void;
+    onGoInbox: () => void;
+    inboxUnreadCount: number;
+  };
   /** Open the project picker modal. */
   onOpenProjectPicker: () => void;
+  /** Open the "Switch Workspace" picker from the sidebar footer. */
+  onSwitchAccount: () => void;
+  /** Unpin a project from the sidebar (used for rows without a live session,
+   *  including pins whose folder no longer exists — issue #366). */
+  onUnpinProject?: (projectPath: string) => void;
   /** Predicate: is a dev server currently tracked for the given project path?
    *  Used by the sidebar to populate background projects' Commands section. */
   isProjectDevServerRunning: (projectPath: string) => boolean;
+  /** Whether the shared project sidebar is in its compact state. */
+  isSidebarHidden: boolean;
+  /** Toggle the shared project sidebar between full and compact states. */
+  onToggleSidebar: () => void;
+  /** Whether workspace controls are consolidated into the window titlebar. */
+  compactWorkspaceToolbarEnabled: boolean;
 }
 
 export const WorkspaceView = memo(function WorkspaceView({
@@ -371,10 +401,19 @@ export const WorkspaceView = memo(function WorkspaceView({
   projectRows,
   onSelectProject,
   onCloseProject,
+  onRenameProject,
+  onTogglePinProject,
+  onStopDevServer,
   onSelectProjectTab,
   onGoHome,
+  homeNav,
+  onSwitchAccount,
+  onUnpinProject,
   onOpenProjectPicker,
   isProjectDevServerRunning,
+  isSidebarHidden,
+  onToggleSidebar,
+  compactWorkspaceToolbarEnabled,
 }: WorkspaceViewProps) {
   // Window-width gate for the compact layout. Purely reactive — no Tauri
   // resize calls, no pinning. See src/hooks/useIsCompact.ts for the threshold.
@@ -391,6 +430,8 @@ export const WorkspaceView = memo(function WorkspaceView({
     addTerminalTab,
     closeTerminalTab,
     focusActiveTerminal,
+    restartTerminalTab,
+    clearInitialPrompt,
     getActiveTabAgent,
     splitPaneTabIds,
     splitPaneSizes,
@@ -412,7 +453,6 @@ export const WorkspaceView = memo(function WorkspaceView({
   const mcpModal = useModal('mcp');
   const devCommandModal = useModal('devCommand');
   const projectSettingsModal = useModal('projectSettings');
-  const pluginManagerModal = useModal('pluginManager');
   useEffect(() => {
     const cleanups = [
       envEditorModal.registerOnClose(focusActiveTerminal),
@@ -433,9 +473,11 @@ export const WorkspaceView = memo(function WorkspaceView({
 
   const {
     hasDevServer,
+    knownDevServerPort,
     healthPanelRef,
     devServerPort,
     projectType,
+    projectTypeResolved,
     isRestartingDevServer,
     customDevCommand,
     devServerOutput,
@@ -444,7 +486,9 @@ export const WorkspaceView = memo(function WorkspaceView({
     healthOutputVersion,
     handleHealthOutput,
     needsInstall,
+    devServerUnexpectedExit,
     onRunInstall,
+    onRunInstallFor,
     onDevServerInput,
     onDevServerResize,
   } = devServer;
@@ -535,6 +579,16 @@ export const WorkspaceView = memo(function WorkspaceView({
 
   const { toasts: toastList, showToast, dismissToast } = toasts;
 
+  // Worktrees of the current project's repository (state, create-modal
+  // trigger, post-create open + auto-install). Logic lives in the hook.
+  const worktree = useWorktreeWorkflow({
+    projectPath: currentProject.path,
+    showToast,
+    onSelectProject,
+    onCloseProject,
+    onRunInstallFor,
+  });
+
   const {
     currentBranch,
     branches,
@@ -544,13 +598,16 @@ export const WorkspaceView = memo(function WorkspaceView({
     showSubmitReview,
     setShowSubmitReview,
     isBranchSwitching,
+    isPulling,
     gitError,
     setGitError,
     showConflictResolution,
     setShowConflictResolution,
+    repoHasConflicts,
     fetchBranchInfo,
     checkGitStatus,
     handleBranchSwitch,
+    handlePullLatest,
     handlePublishError,
     handleResolveConflicts,
     handleConflictsResolved,
@@ -568,6 +625,7 @@ export const WorkspaceView = memo(function WorkspaceView({
     showAutoAcceptWarning,
     setShowAutoAcceptWarning,
     handleRestartDevServer,
+    handleStartDevServer,
     handleGitHubStatusChange,
     handlePreviewReady,
     sendToClaude,
@@ -577,16 +635,20 @@ export const WorkspaceView = memo(function WorkspaceView({
     handleSaveDevCommand,
   } = lifecycle;
 
+  // Web frameworks always receive the iframe preview. Generic projects only
+  // receive it when they have a configured dev command (#691); native mobile
+  // projects use the device mirror when the platform supports it.
+  const { mobilePreviewAvailable, isWebProject, hasPreview } = workspacePreviewCapabilities(
+    projectType,
+    isMac(),
+    customDevCommand
+  );
+
   // Cmd+Shift+S — capture viewport screenshot, Cmd+Shift+C — toggle crop mode
   // Screenshot accelerators only make sense over the web iframe preview, not
-  // the device mirror (which captures a simulator, not localhost) or generic/
-  // unknown projects with no preview at all.
-  const previewVisible =
-    projectType !== 'generic' &&
-    projectType !== 'unknown' &&
-    !isMobileProjectType(projectType) &&
-    workspaceTab === 'preview' &&
-    !isPreviewHidden;
+  // the device mirror (which captures a simulator, not localhost) or projects
+  // with no preview at all.
+  const previewVisible = isWebProject && workspaceTab === 'preview' && !isPreviewHidden;
 
   // Listen for native menu accelerators (Cmd+Shift+S / Cmd+Shift+C).
   // Native accelerators work even when the cross-origin preview iframe has focus,
@@ -616,26 +678,19 @@ export const WorkspaceView = memo(function WorkspaceView({
     setIsCropMode,
   ]);
 
-  // Generic/unknown (Tauri, CLI) projects have no preview pane at all. Web
-  // projects get the iframe Preview; native mobile (RN/Expo, Flutter) gets the
-  // device mirror — but only on macOS, where the simulator/emulator toolchains are
-  // validated (mobile preview is untested on Windows, so we don't offer it there).
-  const isMobileProject = isMobileProjectType(projectType);
-  const mobilePreviewAvailable = isMobileProject && isMac();
-  const isWebProject = projectType !== 'generic' && projectType !== 'unknown' && !isMobileProject;
-  const hasPreview = isWebProject || mobilePreviewAvailable;
-
   // Reset the preview-side tab to its default whenever the user switches
-  // projects. Web projects land on Preview; generic/unknown projects land
-  // on Code (no preview available). Without this, switching from a web
-  // project while on Branches/PRs would land you on Branches/PRs in the
-  // next project too, which reads as "sticky state from the wrong place".
+  // projects. While detection is pending, stay on Preview so the workspace
+  // does not flash Code before the dev server capability is known. Once
+  // resolved, generic/unknown projects land on Code (no preview available).
+  // Without this, switching from a web project while on Branches/PRs would
+  // land you on Branches/PRs in the next project too, which reads as "sticky
+  // state from the wrong place".
   useEffect(() => {
-    setWorkspaceTab(hasPreview ? 'preview' : 'code');
+    setWorkspaceTab(defaultWorkspaceTab(hasPreview, projectTypeResolved));
     // Only re-fire on project path change. We deliberately *don't* depend
     // on `workspaceTab` here — that would force-revert every user click.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentProject.path, hasPreview]);
+  }, [currentProject.path, hasPreview, projectTypeResolved]);
 
   // Track terminal tab titles from PTY title changes. Titles live in the
   // session registry so (a) they're scoped per-project (tab ids are
@@ -679,42 +734,114 @@ export const WorkspaceView = memo(function WorkspaceView({
     },
     [currentProject.path, terminalTabs, activeTerminalTab]
   );
-  // Sidebar visibility is workspace-local (not persisted). The home / projects
-  // view renders its own sidebar instance unconditionally, so this state does
-  // not affect it. Compact mode never renders the full sidebar — the narrow
-  // layout owns its own chrome (see `CompactWorkspace`).
-  const [isSidebarHidden, setIsSidebarHidden] = useState(false);
-  const effectiveSidebarHidden = isSidebarHidden;
   // Naming note: `showPreviewLogs` is the legacy state for the inspect panel
   // (which hosts dev-server logs + browser tools). The event keeps the
   // generic name so future inspect-only telemetry doesn't have to migrate.
   const [showPreviewLogs, setShowPreviewLogs] = useState(false);
   const [inspectTab, setInspectTabRaw] = useState<InspectTab>('logs');
-
-  // Wrap setters with click tracking. We read previous state from the closure
-  // (not a functional updater) to avoid double-firing under React StrictMode.
-  const setInspectTab = useCallback(
-    (tab: InspectTab) => {
-      if (inspectTab !== tab) {
-        void trackEvent('inspect_subtab_switched', { from_tab: inspectTab, to_tab: tab });
-      }
-      setInspectTabRaw(tab);
-    },
-    [inspectTab]
+  const [isAgentPanelHidden, setIsAgentPanelHidden] = useState(false);
+  const [forceBranchesOpen, setForceBranchesOpen] = useState(false);
+  const [createBranchRequest, setCreateBranchRequest] = useState(0);
+  const [agentPanelPinned, , toggleAgentPanelPinned] = useLocalStorageFlag(
+    'agentPanelPinned',
+    true
   );
+  const [elementTreePreviewAvailable, setElementTreePreviewAvailable] = useState(false);
+  const [elementTreeVisible, setElementTreeVisible, toggleElementTree] = useLocalStorageFlag(
+    'elementTreeVisible',
+    true
+  );
+  const [elementTreePinned, , toggleElementTreePinned] = useLocalStorageFlag(
+    'elementTreePinned',
+    true
+  );
+  const closeElementTree = useCallback(() => {
+    setElementTreeVisible(false);
+  }, [setElementTreeVisible]);
+  const elementTreeAvailable =
+    workspaceTab === 'preview' && !isPreviewHidden && elementTreePreviewAvailable;
+  const elementTreePanelVisible = elementTreeAvailable && elementTreeVisible;
+  const [variablesPanelPinned, , toggleVariablesPanelPinned] = useLocalStorageFlag(
+    'variablesPanelPinned',
+    false
+  );
+  const variables = useWorkspaceVariablesPanel({
+    isWebProject,
+    workspaceTab,
+    isPreviewHidden,
+    projectPath: currentProject.path,
+    setIsPreviewHidden,
+    setWorkspaceTab,
+    startDevServer: handleStartDevServer,
+  });
+  const toggleAgentPanel = useCallback(() => {
+    if (!isAgentPanelHidden) {
+      setIsPreviewHidden(false);
+    }
+    setIsAgentPanelHidden(!isAgentPanelHidden);
+  }, [isAgentPanelHidden, setIsPreviewHidden]);
+  const handleSelectPreview = useCallback(() => {
+    void handleStartDevServer();
+  }, [handleStartDevServer]);
+
+  // Opening the inspect panel is the adoption signal for browser tools; the
+  // close and the sub-tab switches are not. Read previous state from the
+  // closure (not a functional updater) to avoid double-firing under StrictMode.
   const togglePreviewLogs = useCallback(() => {
-    void trackEvent('inspect_panel_toggled', { is_open: !showPreviewLogs });
+    if (!showPreviewLogs) void trackEvent('inspect_panel_opened');
     setShowPreviewLogs(!showPreviewLogs);
   }, [showPreviewLogs]);
+
+  useWorkspacePanelCommands({
+    isAgentPanelHidden,
+    toggleAgentPanel,
+    agentPanelPinned,
+    toggleAgentPanelPinned,
+    elementTreePinned,
+    toggleElementTreePinned,
+    variablesPanelPinned,
+    toggleVariablesPanelPinned,
+    isWebProject,
+    variablesPanelOpen: variables.open,
+    toggleVariablesPanel: variables.toggle,
+    showPreviewLogs,
+    togglePreviewLogs,
+  });
+
+  useWorkspaceShortcutControls({
+    previewRef,
+    hasPreview,
+    projectTypeResolved,
+    setIsPreviewHidden,
+    setIsAgentPanelHidden,
+    setWorkspaceTab,
+    togglePreviewLogs,
+    onSelectPreview: handleSelectPreview,
+  });
 
   // Workspace-scoped palette commands (branch + PR flows).
   useWorkspaceCommands({
     currentBranch,
     hasUncommittedChanges,
-    hasConflicts: showConflictResolution,
+    // The repository's actual state, not whether the panel happens to be open.
+    // Gating the palette entry on the panel meant "Resolve merge conflicts"
+    // only appeared once you had already found your way to the resolution UI,
+    // which is precisely when you no longer need a shortcut to it.
+    hasConflicts: repoHasConflicts,
     setWorkspaceTab,
     setShowSubmitReview,
     handleResolveConflicts: () => void handleResolveConflicts(),
+    openPushDropdown: () => setForcePublishOpen(true),
+    openBranchesMenu: () => setForceBranchesOpen(true),
+    openCreateBranch: () => {
+      setIsPreviewHidden(false);
+      setWorkspaceTab('branches');
+      setCreateBranchRequest((request) => request + 1);
+    },
+    handlePullLatest: () => void handlePullLatest(),
+    projectStatus: integrations.projectGithub ?? null,
+    openWorktreeCreate: worktree.openCreate,
+    hasWorktreeData: worktree.worktrees.length > 0,
   });
 
   // Shopify themes: preview gate state + palette commands.
@@ -730,9 +857,22 @@ export const WorkspaceView = memo(function WorkspaceView({
   const {
     canUndo,
     canRedo,
+    isGitRepo,
     undo: undoSnapshot,
     redo: redoSnapshot,
   } = useSnapshots(currentProject.path, showToast);
+  // Snapshots use `git stash`, so undo/redo need a git repo — say so in the tooltip
+  // when disabled, instead of the usual shortcut hint.
+  const snapTitle = (verb: string, enabled: boolean, hint: string, idle: string) =>
+    !isGitRepo
+      ? `${verb} unavailable — snapshots use git, so this project needs to be a git repo`
+      : enabled
+        ? hint
+        : idle;
+  const undoHint = `Undo last change (${kbd('mod', 'Z')})`;
+  const redoHint = `Redo (${kbd('mod', 'shift', 'Z')})`;
+  const undoTitle = snapTitle('Undo', canUndo, undoHint, 'Nothing to undo yet');
+  const redoTitle = snapTitle('Redo', canRedo, redoHint, 'Nothing to redo');
 
   // Cmd+Z / Cmd+Shift+Z. We let native text-undo handle inputs and
   // contentEditable so a user editing a PR title still gets character-level
@@ -779,13 +919,40 @@ export const WorkspaceView = memo(function WorkspaceView({
     return map;
   }, [currentProject.path, registryVersion]);
 
-  // Cmd/Ctrl+1-5 to switch terminal tabs, Cmd/Ctrl+T to add new tab, Cmd/Ctrl+W to close tab
-  useEffect(() => {
-    function handleKeyDown(e: KeyboardEvent) {
-      if (!(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey) return;
+  // One agent list for both the Team panel's handoff and the preview's pins.
+  const agentsForComments = commentAgents(currentProject.path, terminal, tabTitles, setIsAgentPanelHidden); // prettier-ignore
+  const team = useWorkspaceComments({
+    project: currentProject,
+    agents: agentsForComments,
+    activeAgentId: activeTerminalTab,
+    isWebProject,
+    previewRunning: knownDevServerPort !== null,
+    setIsPreviewHidden,
+    setWorkspaceTab,
+    startDevServer: handleStartDevServer,
+  });
 
+  // Cmd/Ctrl+T to add a new tab and Cmd/Ctrl+W to close the active tab.
+  // Control+1-9 switches terminal/agent tabs; the F1-F10 range remains
+  // available to the operating system and existing app controls.
+  useEffect(() => {
+    const switchTerminalTab = (number: number) => {
+      if (!Number.isInteger(number) || number < 1 || number > 9) return;
+
+      const index = number - 1;
+      const tab = terminalTabs[index];
+      if (!tab) {
+        // Guidance about a keystroke, not a malfunction — 'info' skips the
+        // error-report pipeline (issue #437).
+        showToast(`No terminal tab ${number} — you have ${terminalTabs.length} open`, 'info');
+        return;
+      }
+      setActiveTerminalTab(tab.id);
+    };
+
+    function handleKeyDown(e: KeyboardEvent) {
       // Cmd+W — close active terminal tab (instead of closing the window)
-      if (e.key === 'w') {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === 'w') {
         e.preventDefault();
         if (terminalTabs.length > 1) {
           closeTerminalTab(activeTerminalTab);
@@ -794,32 +961,39 @@ export const WorkspaceView = memo(function WorkspaceView({
       }
 
       // Cmd+T — new tab
-      if (e.key === 't') {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === 't') {
         e.preventDefault();
         addTerminalTab();
         return;
       }
 
-      const num = parseInt(e.key, 10);
-      if (isNaN(num) || num < 1 || num > 5) return;
+      // Control+1-9 is intentionally distinct from Cmd+Control+1-3, which
+      // belongs to workspace modes. On non-macOS, add Alt because Ctrl+1-9
+      // is the platform's primary-modifier equivalent used for projects.
+      const isTerminalNumberShortcut = isMac()
+        ? e.ctrlKey && !e.metaKey && !e.altKey
+        : e.ctrlKey && e.altKey && !e.metaKey;
+      if (!isTerminalNumberShortcut || e.shiftKey) return;
+      const num = Number(e.key);
+      if (!Number.isInteger(num) || num < 1 || num > 9) return;
       e.preventDefault();
-      const index = num - 1;
-      const tab = terminalTabs[index];
-      if (!tab) {
-        showToast(`No terminal tab ${num} — you have ${terminalTabs.length} open`, 'error');
-        return;
-      }
-      setActiveTerminalTab(tab.id);
+      switchTerminalTab(num);
     }
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    const unlisten = listen<number>('switch-terminal-shortcut', ({ payload }) => {
+      switchTerminalTab(payload);
+    });
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      void unlisten.then((fn) => fn());
+    };
   }, [
     terminalTabs,
     activeTerminalTab,
-    setActiveTerminalTab,
-    showToast,
     addTerminalTab,
     closeTerminalTab,
+    setActiveTerminalTab,
+    showToast,
   ]);
 
   // Listen for native menu "Close Tab" (Cmd+W) event from Tauri
@@ -856,40 +1030,90 @@ export const WorkspaceView = memo(function WorkspaceView({
     sessionRegistry.setTerminalTabAttention(currentProject.path, activeTerminalTab, false);
   }, [currentProject.path, activeTerminalTab, setAttentionTabs]);
 
+  const modesNode = (
+    <WorkspaceModes
+      hasPreview={hasPreview}
+      projectTypeResolved={projectTypeResolved}
+      isPreviewHidden={isPreviewHidden}
+      workspaceTab={workspaceTab}
+      setIsPreviewHidden={setIsPreviewHidden}
+      setIsAgentPanelHidden={setIsAgentPanelHidden}
+      setWorkspaceTab={setWorkspaceTab}
+      onSelectPreview={handleSelectPreview}
+    />
+  );
+
   const header = WorkspaceHeader({
     projectPath: currentProject.path,
     projectName: currentProject.name,
+    onGoHome,
+    onGoWorkflows: homeNav?.onGoWorkflows,
+    onGoInbox: homeNav?.onGoInbox,
+    inboxUnreadCount: homeNav?.inboxUnreadCount,
+    isSidebarHidden,
+    onToggleSidebar,
+    compactWorkspaceToolbarEnabled,
     onOpenAssetsPanel: assetsPanelModal.open,
+    assetsPanelVisible: assetsPanelModal.isOpen,
+    elementTreeVisible: elementTreePanelVisible,
+    elementTreeAvailable,
+    onToggleElementTree: toggleElementTree,
+    agentPanelVisible: !isAgentPanelHidden,
+    onToggleAgentPanel: toggleAgentPanel,
+    variablesPanelVisible: variables.open,
+    variablesPanelAvailable: isWebProject,
+    onToggleVariablesPanel: variables.toggle,
+    teamPresence: team.presence,
+    modes: modesNode,
     headerExtras: (
-      <PluginsDropdown
-        plugins={loadedPlugins.filter((p) => !HOSTING_PLUGIN_IDS.includes(p.info.manifest.id))}
+      <WorkspacePluginsSlot
+        plugins={plugins}
         pluginProject={pluginProject}
         pluginActions={pluginActions}
         pluginTheme={pluginTheme}
-        onOpenPluginManager={pluginManagerModal.open}
       />
     ),
-    isSidebarHidden: effectiveSidebarHidden,
-    onToggleSidebar: () => {
-      void trackEvent('sidebar_toggled', { is_hidden: !isSidebarHidden });
-      setIsSidebarHidden(!isSidebarHidden);
-    },
     integrations,
     onGitHubStatusChange: handleGitHubStatusChange,
     onGitHubConnect: handleGitHubConnect,
     focusActiveTerminal,
     currentBranch,
+    branches,
+    openPRs,
     hasUncommittedChanges,
+    changedFiles,
+    isPulling,
+    isBranchSwitching,
+    isRepositoryViewActive: workspaceTab === 'branches' || workspaceTab === 'prs',
+    onPullLatest: () => void handlePullLatest(),
+    onBranchSwitch: (branch) => void handleBranchSwitch(branch),
+    onViewBranches: () => {
+      setIsPreviewHidden(false);
+      setWorkspaceTab('branches');
+    },
+    onCreateBranch: () => {
+      setIsPreviewHidden(false);
+      setWorkspaceTab('branches');
+      setCreateBranchRequest((request) => request + 1);
+    },
+    onViewPRs: () => {
+      setIsPreviewHidden(false);
+      setWorkspaceTab('prs');
+    },
+    onDiscardChanges: () => void checkGitStatus(currentProject.path),
     isPublishing,
     setIsPublishing,
     onPublishError: handlePublishError,
     onPublishStatusChange: () => {
       void handleGitHubStatusChange();
       void fetchBranchInfo(currentProject.path);
+      void worktree.refresh();
     },
-    onCreatePR: () => setShowSubmitReview(currentBranch || 'main'),
+    onCreatePR: (branch) => setShowSubmitReview(branch ?? currentBranch ?? 'main'),
     forcePublishOpen,
     onForcePublishOpenHandled: () => setForcePublishOpen(false),
+    forceBranchesOpen,
+    onForceBranchesOpenHandled: () => setForceBranchesOpen(false),
     getSlotPlugins,
     pluginProject,
     pluginActions,
@@ -898,8 +1122,11 @@ export const WorkspaceView = memo(function WorkspaceView({
 
   return (
     <>
-      <div className="app workspace">
-        <UpdateBanner />
+      <div
+        className={`app workspace${
+          compactWorkspaceToolbarEnabled ? ' workspace--compact-toolbar' : ''
+        }`}
+      >
         {!isCompact && header.titlebar}
 
         {isCompact ? (
@@ -929,17 +1156,26 @@ export const WorkspaceView = memo(function WorkspaceView({
             onGoHome={onGoHome}
             autoAcceptMode={autoAcceptMode}
             handleTerminalExit={handleTerminalExit}
+            restartTerminalTab={restartTerminalTab}
+            clearInitialPrompt={clearInitialPrompt}
             createTabStatusHandler={createTabStatusHandler}
             handleTabTitleChange={handleTabTitleChange}
           />
         ) : (
-          <div className={`workspace-body${effectiveSidebarHidden ? ' is-sidebar-hidden' : ''}`}>
+          <div className="workspace-body">
             <WorkspaceSidebar
               isHomeActive={false}
               onGoHome={onGoHome}
               onOpenProjectPicker={onOpenProjectPicker}
+              isSidebarHidden={isSidebarHidden}
+              onToggleSidebar={onToggleSidebar}
+              showNavigationControls={false}
               projects={projectRows}
               onCloseProject={onCloseProject}
+              onUnpinProject={onUnpinProject}
+              onRenameProject={onRenameProject}
+              onTogglePinProject={onTogglePinProject}
+              onStopDevServer={onStopDevServer}
               currentProjectPath={currentProject.path}
               currentProjectName={currentProject.name}
               onSelectProject={onSelectProject}
@@ -970,7 +1206,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                   ? () => {
                       setWorkspaceTab('preview');
                       setShowPreviewLogs(true);
-                      setInspectTab('logs');
+                      setInspectTabRaw('logs');
                     }
                   : undefined
               }
@@ -981,6 +1217,9 @@ export const WorkspaceView = memo(function WorkspaceView({
                 isWebProject && devServerPort > 0 ? `http://localhost:${devServerPort}` : undefined
               }
               isProjectDevServerRunning={isProjectDevServerRunning}
+              worktrees={worktree.worktrees}
+              onAddWorktree={worktree.openCreate}
+              onSwitchAccount={onSwitchAccount}
             />
             <div className="workspace-main">
               {header.toolbar}
@@ -988,480 +1227,161 @@ export const WorkspaceView = memo(function WorkspaceView({
               {(currentBranch === 'main' || currentBranch === 'master') && (
                 <MainBranchBanner
                   projectPath={currentProject.path}
-                  onCreateBranch={() => setWorkspaceTab('branches')}
+                  onCreateBranch={() => {
+                    setIsPreviewHidden(false);
+                    setWorkspaceTab('branches');
+                  }}
+                  isGitHubConnected={integrations.projectGithub?.status === 'connected'}
                 />
               )}
 
-              {/* Full-width branch + tabs bar. Historically this lived inside
-                the right pane of the SplitPane, but it was lifted up here
-                so the branch chip + workspace tabs span the full workspace
-                width and stay visible even when the preview pane is
-                hidden. The tabs still only control what's rendered in the
-                right pane — clicking "Code" / "Branches" / "PRs" swaps
-                that content, identical to before. */}
-              <div className="preview-tabs-bar">
-                {integrations.projectGithub?.status === 'connected' && currentBranch && (
-                  <BranchIndicator
-                    currentBranch={currentBranch}
-                    hasUncommittedChanges={hasUncommittedChanges}
-                    changedFiles={changedFiles}
-                    projectPath={currentProject.path}
-                    isOnBranchesTab={workspaceTab === 'branches' || workspaceTab === 'prs'}
-                    hasPreview={hasPreview}
-                    onClick={() => {
-                      if (workspaceTab === 'branches' || workspaceTab === 'prs') {
-                        setWorkspaceTab(hasPreview ? 'preview' : 'code');
-                      } else {
-                        setWorkspaceTab('branches');
-                      }
-                    }}
-                    onDiscard={() => {
-                      void checkGitStatus(currentProject.path);
-                    }}
-                    onSave={() => setForcePublishOpen(true)}
-                  />
-                )}
-                <div style={{ flex: 1 }} />
-                <div className="workspace-tabs">
-                  {hasPreview && (
-                    <button
-                      className={`workspace-tab ${workspaceTab === 'preview' && !isPreviewHidden ? 'active' : ''}`}
-                      onClick={() => {
-                        setIsPreviewHidden(false);
-                        setWorkspaceTab('preview');
-                      }}
-                    >
-                      <EyeIcon size={14} />
-                      <span>Preview</span>
-                    </button>
-                  )}
-                  {/* Focus mode — collapses the preview pane so the agent
-                    terminal takes the full workspace. Useful when the user
-                    is running their own browser as the preview. Active
-                    whenever the preview is hidden, regardless of which
-                    tab underlies it. */}
-                  <button
-                    className={`workspace-tab ${isPreviewHidden ? 'active' : ''}`}
-                    onClick={() => setIsPreviewHidden(!isPreviewHidden)}
-                    title={isPreviewHidden ? 'Exit focus mode' : 'Hide preview — agent only'}
-                  >
-                    <EyeOffIcon size={14} />
-                    <span>Focus</span>
-                  </button>
-                  <button
-                    className={`workspace-tab ${workspaceTab === 'code' && !isPreviewHidden ? 'active' : ''}`}
-                    onClick={() => {
-                      setIsPreviewHidden(false);
-                      setWorkspaceTab('code');
-                    }}
-                  >
-                    <CodeIcon size={14} />
-                    <span>Code</span>
-                  </button>
-                  {integrations.projectGithub?.status === 'connected' && (
-                    <>
-                      <button
-                        className={`workspace-tab ${workspaceTab === 'branches' && !isPreviewHidden ? 'active' : ''}`}
-                        onClick={() => {
-                          setIsPreviewHidden(false);
-                          setWorkspaceTab('branches');
-                        }}
-                        data-education-id="branches-tab"
-                      >
-                        <BranchIcon size={14} />
-                        <span>Branches</span>
-                      </button>
-                      <button
-                        className={`workspace-tab ${workspaceTab === 'prs' && !isPreviewHidden ? 'active' : ''}`}
-                        onClick={() => {
-                          setIsPreviewHidden(false);
-                          setWorkspaceTab('prs');
-                        }}
-                        data-education-id="prs-tab"
-                      >
-                        <PullRequestIcon size={14} />
-                        <span>PRs</span>
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
-
               <div className="workspace-content">
+                {/* In the row, so pinning gives it a column the preview
+                    reflows beside; floating, its placeholder is display:none. */}
+                {team.panel}
                 <SplitPane
                   defaultSplit={29}
                   minLeft={20}
+                  minLeftWidthPx={TREE_PANEL_MIN_WIDTH_PX}
                   minRight={35}
+                  persistenceKey="agentPanelDockedSplit"
                   rightCollapsed={isPreviewHidden}
+                  leftCollapsed={isAgentPanelHidden || (!agentPanelPinned && !isPreviewHidden)}
                   left={
-                    <div className="terminal-pane">
-                      <div className="workspace-terminal-view">
-                        <div className="terminal-tabs-bar">
-                          {/* Restart-dev-server moved to the sidebar row
-                            (Commands → Dev server). "Edit dev command" and
-                            "Project settings" moved to the ⌘K palette. */}
-                          <div style={{ display: 'flex', gap: 6 }}>
-                            <button
-                              className="toolbar-icon-btn"
-                              onClick={() => void undoSnapshot()}
-                              disabled={!canUndo}
-                              title="Undo last change (⌘Z)"
-                              aria-label="Undo"
-                            >
-                              <UndoIcon size={12} />
-                            </button>
-                            <button
-                              className="toolbar-icon-btn"
-                              onClick={() => void redoSnapshot()}
-                              disabled={!canRedo}
-                              title="Redo (⌘⇧Z)"
-                              aria-label="Redo"
-                            >
-                              <RedoIcon size={12} />
-                            </button>
-                          </div>
-                          <div style={{ flex: 1 }} />
-                          <div className="terminal-tabs-bar-right">
-                            {canSplit && (
-                              <button
-                                type="button"
-                                className="toggle-pill-btn"
-                                onClick={() =>
-                                  isSplitActive ? disableSplitView() : enableSplitView()
-                                }
-                                title={
-                                  isSplitActive
-                                    ? 'Exit side-by-side view'
-                                    : 'View agents side by side'
-                                }
-                                aria-label="Toggle side-by-side view"
-                                aria-pressed={isSplitActive}
-                              >
-                                <svg
-                                  width="14"
-                                  height="14"
-                                  viewBox="0 0 16 16"
-                                  fill="none"
-                                  stroke="currentColor"
-                                  strokeWidth="1.6"
-                                  strokeLinecap="round"
-                                  strokeLinejoin="round"
-                                  aria-hidden="true"
-                                >
-                                  <rect x="2" y="3" width="12" height="10" rx="1.2" />
-                                  <line x1="8" y1="3" x2="8" y2="13" />
-                                </svg>
-                                <span>Split</span>
-                                <span
-                                  className={`toggle-pill-switch ${isSplitActive ? 'is-on' : ''}`}
-                                  aria-hidden
-                                />
-                              </button>
-                            )}
-                            <ToolbarDropdown
-                              agent={getActiveTabAgent()}
-                              autoAcceptMode={autoAcceptMode}
-                              onNotificationSettings={() => setShowNotificationSettings(true)}
-                              onSkills={skillsModal.open}
-                              onMcp={mcpModal.open}
-                              onAutoAcceptToggle={handleToolbarAutoAcceptToggle}
-                              onHelp={helpModal.open}
-                              terminalPlugins={getSlotPlugins('terminal')}
-                              pluginProject={pluginProject}
-                              pluginActions={pluginActions}
-                              pluginTheme={pluginTheme}
-                            />
-                          </div>
-                        </div>
-                        <div
-                          className={`terminal-content${isSplitActive ? ' split' : ''}`}
-                          data-education-id="claude-terminal"
-                        >
-                          {isSplitActive && currentProject && splitPaneTabIds && splitPaneSizes && (
-                            <>
-                              <TerminalSplitHeaders
-                                panes={splitPaneTabIds}
-                                sizes={splitPaneSizes}
-                                tabs={terminalTabs}
-                                tabTitles={tabTitles}
-                                onSelectTab={setSplitPaneTab}
-                                onRemovePane={removeSplitPane}
-                                onAddPane={() => addSplitPane()}
-                                canAddPane={splitPaneTabIds.length < terminalTabs.length}
-                              />
-                              <TerminalSplitDividers
-                                sizes={splitPaneSizes}
-                                onResize={setSplitPaneSizes}
-                              />
-                            </>
-                          )}
-                          {allSessions.flatMap((session) =>
-                            session.tabs.map((tab) => {
-                              const isCurrentProject = session.projectPath === currentProject.path;
-                              const paneIdx =
-                                isSplitActive && isCurrentProject && splitPaneTabIds
-                                  ? splitPaneTabIds.indexOf(tab.id)
-                                  : -1;
-                              const inSplitPane = paneIdx >= 0;
-                              const isVisible =
-                                isCurrentProject &&
-                                !showHealthLogs &&
-                                (isSplitActive ? inSplitPane : activeTerminalTab === tab.id);
-                              const refKey = `${session.projectPath}::${tab.id}`;
-                              // Anchor both edges to percentages computed from
-                              // splitPaneSizes — guarantees the last pane's
-                              // right edge hits exactly 100% (no rounding
-                              // drift). Reserve 4px next to each drag handle
-                              // so the 8px handle sits in clean space. Then
-                              // add a 12px content gutter on every edge so
-                              // xterm has the same breathing room from the
-                              // pane chrome that single-pane mode gives it
-                              // from the sidebar. Opencode is full-bleed by
-                              // design (its TUI fills the viewport) — skip
-                              // the content gutter for it.
-                              let paneStyle: React.CSSProperties | undefined;
-                              if (inSplitPane && splitPaneSizes) {
-                                const leftPct = splitPaneSizes
-                                  .slice(0, paneIdx)
-                                  .reduce((a, b) => a + b, 0);
-                                const rightPct = splitPaneSizes
-                                  .slice(paneIdx + 1)
-                                  .reduce((a, b) => a + b, 0);
-                                const leftAbutsHandle = paneIdx > 0;
-                                const rightAbutsHandle = paneIdx < splitPaneSizes.length - 1;
-                                const gutter = tab.agentId === 'opencode' ? 0 : 12;
-                                const leftOffset = (leftAbutsHandle ? 4 : 0) + gutter;
-                                const rightOffset = (rightAbutsHandle ? 4 : 0) + gutter;
-                                paneStyle = {
-                                  left: `calc(${leftPct}% + ${leftOffset}px)`,
-                                  right: `calc(${rightPct}% + ${rightOffset}px)`,
-                                  top: 'var(--split-pane-header-height)',
-                                };
-                              }
-                              // Background projects use the same `.terminal-tab-content`
-                              // visibility-based hide (position: absolute + visibility: hidden).
-                              // `display: none` would zero out xterm's container dims and leave
-                              // the renderer desynced when the tab became visible again.
-                              return (
-                                <div
-                                  key={`session-${session.sessionEpoch}-${refKey}`}
-                                  className={`terminal-tab-content ${isVisible ? 'active' : ''}${
-                                    inSplitPane ? ' in-pane' : ''
-                                  }`}
-                                  data-agent-id={tab.agentId}
-                                  data-pane-idx={inSplitPane ? paneIdx : undefined}
-                                  style={paneStyle}
-                                  onMouseDownCapture={
-                                    inSplitPane && tab.id !== activeTerminalTab
-                                      ? () => setActiveTerminalTab(tab.id)
-                                      : undefined
-                                  }
-                                >
-                                  <Terminal
-                                    ref={(ref) => {
-                                      if (ref) {
-                                        terminalRefsMap.current.set(refKey, ref);
-                                      } else {
-                                        terminalRefsMap.current.delete(refKey);
-                                      }
-                                    }}
-                                    agent={getAgentById(tab.agentId)}
-                                    projectPath={session.projectPath}
-                                    onSpawn={(pid) => {
-                                      sessionRegistry.patchTerminalTab(
-                                        session.projectPath,
-                                        tab.id,
-                                        {
-                                          status: 'running',
-                                          pid,
-                                          exitCode: null,
-                                        }
-                                      );
-                                    }}
-                                    onExit={(code) => {
-                                      handleTerminalExit(code);
-                                      sessionRegistry.patchTerminalTab(
-                                        session.projectPath,
-                                        tab.id,
-                                        {
-                                          status:
-                                            code === 0 || code === null ? 'exited' : 'crashed',
-                                          pid: null,
-                                          exitCode: code,
-                                        }
-                                      );
-                                    }}
-                                    autoAcceptMode={autoAcceptMode}
-                                    onStatusChange={createTabStatusHandler(
-                                      session.projectPath,
-                                      tab.id
-                                    )}
-                                    onTitleChange={handleTabTitleChange(
-                                      session.projectPath,
-                                      tab.id
-                                    )}
-                                    sessionName={tab.sessionId}
-                                    isActive={isVisible}
-                                    shouldResume={tab.shouldResume}
-                                  />
-                                </div>
-                              );
-                            })
-                          )}
-                          {showHealthLogs && (
-                            <div className="terminal-tab-content active">
-                              <DevServerLogs
-                                output={healthOutput}
-                                outputVersion={healthOutputVersion}
-                                onSendToAgent={sendToClaude}
-                              />
-                            </div>
-                          )}
-                        </div>
-                      </div>
-
-                      {/* Screenshot cluster. Only rendered when the
-                        Preview tab is the active workspace tab and the
-                        project is a web project (same gate as the
-                        Preview iframe itself) — the shortcuts these
-                        buttons trigger only make sense when there's
-                        something to screenshot. */}
-                      {workspaceTab === 'preview' && isWebProject && (
-                        <div className="terminal-pane-footer">
-                          <button
-                            className="toolbar-icon-btn"
-                            onClick={() => void handleCaptureScreenshot()}
-                            disabled={isCapturing || isCropMode}
-                            title="Screenshot preview for Claude (⌘⇧S)"
-                            data-education-id="screenshot-button"
-                          >
-                            {isCapturing ? (
-                              <Spinner size="sm" style={{ color: 'var(--accent)' }} />
-                            ) : (
-                              <CameraIcon size={14} />
-                            )}
-                            <span className="capture-label-full">Full Screenshot</span>
-                            <span className="capture-label-short">Full</span>
-                            <span className="capture-shortcut">&#8984;&#8679;S</span>
-                          </button>
-                          <button
-                            className={`toolbar-icon-btn ${isCropMode ? 'is-open' : ''}`}
-                            onClick={() => setIsCropMode(!isCropMode)}
-                            disabled={isCapturing || isCropCapturing}
-                            title="Crop screenshot for Claude (⌘⇧C)"
-                            data-education-id="crop-button"
-                          >
-                            {isCropCapturing ? (
-                              <Spinner size="sm" style={{ color: 'var(--accent)' }} />
-                            ) : (
-                              <CropIcon size={14} />
-                            )}
-                            <span className="capture-label-full">Crop Screenshot</span>
-                            <span className="capture-label-short">Crop</span>
-                            <span className="capture-shortcut">&#8984;&#8679;C</span>
-                          </button>
-                        </div>
-                      )}
-                    </div>
+                    <WorkspaceTerminalPane
+                      currentProject={currentProject}
+                      allSessions={allSessions}
+                      terminalTabs={terminalTabs}
+                      activeTerminalTab={activeTerminalTab}
+                      setActiveTerminalTab={setActiveTerminalTab}
+                      terminalRefsMap={terminalRefsMap}
+                      tabTitles={tabTitles}
+                      autoAcceptMode={autoAcceptMode}
+                      getActiveTabAgent={getActiveTabAgent}
+                      handleTerminalExit={handleTerminalExit}
+                      createTabStatusHandler={createTabStatusHandler}
+                      handleTabTitleChange={handleTabTitleChange}
+                      restartTerminalTab={restartTerminalTab}
+                      clearInitialPrompt={clearInitialPrompt}
+                      showHealthLogs={showHealthLogs}
+                      healthOutput={healthOutput}
+                      healthOutputVersion={healthOutputVersion}
+                      sendToClaude={sendToClaude}
+                      isPreviewHidden={isPreviewHidden}
+                      isAgentPanelHidden={isAgentPanelHidden}
+                      agentPanelPinned={agentPanelPinned}
+                      toggleAgentPanelPinned={toggleAgentPanelPinned}
+                      toggleAgentPanel={toggleAgentPanel}
+                      splitPaneTabIds={splitPaneTabIds}
+                      splitPaneSizes={splitPaneSizes}
+                      isSplitActive={isSplitActive}
+                      canSplit={canSplit}
+                      enableSplitView={enableSplitView}
+                      disableSplitView={disableSplitView}
+                      setSplitPaneTab={setSplitPaneTab}
+                      addSplitPane={addSplitPane}
+                      removeSplitPane={removeSplitPane}
+                      setSplitPaneSizes={setSplitPaneSizes}
+                      canUndo={canUndo}
+                      canRedo={canRedo}
+                      undoSnapshot={undoSnapshot}
+                      redoSnapshot={redoSnapshot}
+                      undoTitle={undoTitle}
+                      redoTitle={redoTitle}
+                      isWebProject={isWebProject}
+                      isPreviewCaptureAvailable={previewVisible}
+                      isCapturing={isCapturing}
+                      isCropMode={isCropMode}
+                      isCropCapturing={isCropCapturing}
+                      setIsCropMode={setIsCropMode}
+                      handleCaptureScreenshot={handleCaptureScreenshot}
+                      onNotificationSettings={() => setShowNotificationSettings(true)}
+                      onSkills={skillsModal.open}
+                      onMcp={mcpModal.open}
+                      onAutoAcceptToggle={handleToolbarAutoAcceptToggle}
+                      onHelp={helpModal.open}
+                      terminalPlugins={getSlotPlugins('terminal')}
+                      pluginProject={pluginProject}
+                      pluginActions={pluginActions}
+                      pluginTheme={pluginTheme}
+                    />
                   }
                   right={
-                    <div className="preview-pane">
-                      {/* The .preview-tabs-bar that used to live here was
-                        lifted up to the workspace-main level so it spans
-                        the full workspace width. Tab switching behavior
-                        is unchanged — the content below still swaps
-                        based on `workspaceTab`. */}
-
-                      {/* Tab content */}
-                      {workspaceTab === 'preview' && isWebProject && shopify.showGate && (
-                        <ShopifySetup
-                          key={currentProject.path}
-                          projectPath={currentProject.path}
-                          onSendToAgent={sendToClaude}
-                          onReady={shopify.markReady}
-                          onConnected={shopify.connect}
-                        />
-                      )}
-                      {workspaceTab === 'preview' && isWebProject && !shopify.showGate && (
-                        <div style={{ flex: 1, display: 'flex' }}>
-                          <Preview
-                            key={`${currentProject.path}-${devServerPort}`}
-                            ref={previewRef}
-                            port={devServerPort}
-                            projectPath={currentProject.path}
-                            isStaticProject={projectType === 'statichtml'}
-                            projectType={projectType}
-                            onServerReady={handlePreviewReady}
-                            onPageChange={setCurrentPreviewPage}
-                            isCropMode={isCropMode}
-                            onCropStart={handleCropStart}
-                            onCropComplete={handleCropComplete}
-                            onCropCancel={handleCropCancel}
-                            isBranchSwitching={isBranchSwitching}
-                            isDevServerRestarting={isRestartingDevServer}
-                            onSendToClaude={sendToClaude}
-                            showLogs={showPreviewLogs}
-                            onToggleLogs={hasDevServer ? togglePreviewLogs : undefined}
-                            devServerOutput={devServerOutput}
-                            devServerOutputVersion={devServerOutputVersion}
-                            onDevServerInput={onDevServerInput}
-                            onDevServerResize={onDevServerResize}
-                            inspectTab={inspectTab}
-                            onInspectTabChange={setInspectTab}
-                            healthPanelRef={healthPanelRef}
-                            onHealthOutput={handleHealthOutput}
-                            needsInstall={needsInstall}
-                            onRunInstall={onRunInstall}
-                            onOpenInCode={openInCode}
-                            previewPlugins={
-                              <PluginSlot
-                                name="preview"
-                                plugins={getSlotPlugins('preview')}
-                                project={pluginProject}
-                                actions={pluginActions}
-                                theme={pluginTheme}
-                              />
-                            }
-                          />
-                        </div>
-                      )}
-                      {workspaceTab === 'preview' && mobilePreviewAvailable && (
-                        <div style={{ flex: 1, display: 'flex', minHeight: 0 }}>
-                          <DeviceMirror
-                            key={currentProject.path}
-                            projectName={currentProject.name}
-                            projectPath={currentProject.path}
-                            onSendToAgent={sendToClaude}
-                          />
-                        </div>
-                      )}
-                      {workspaceTab === 'code' && (
-                        <div style={{ flex: 1, display: 'flex', minHeight: 0, overflow: 'hidden' }}>
-                          <CodeTab
-                            projectPath={currentProject.path}
-                            onSendToAgent={sendToClaude}
-                            revealTarget={codeTarget}
-                          />
-                        </div>
-                      )}
-                      <BranchPRTabContainer
-                        workspaceTab={workspaceTab}
-                        setWorkspaceTab={setWorkspaceTab}
-                        hasPreview={hasPreview}
-                        projectTypeResolved={projectType !== 'unknown'}
-                        integrations={integrations}
-                        branches={branches}
-                        openPRs={openPRs}
-                        currentBranch={currentBranch}
-                        projectPath={currentProject.path}
-                        handleBranchSwitch={handleBranchSwitch}
-                        handleRestartDevServer={handleRestartDevServer}
-                        setShowSubmitReview={setShowSubmitReview}
-                        fetchBranchInfo={fetchBranchInfo}
-                        handleResolveConflicts={handleResolveConflicts}
-                        handleGitHubConnect={handleGitHubConnect}
-                      />
-                    </div>
+                    <WorkspacePreviewPane
+                      activeCommentAgentId={activeTerminalTab}
+                      commentsOpen={team.commentsActive}
+                      commentAgents={agentsForComments}
+                      currentProject={currentProject}
+                      previewRef={previewRef}
+                      workspaceTab={workspaceTab}
+                      setWorkspaceTab={setWorkspaceTab}
+                      hasPreview={hasPreview}
+                      projectTypeResolved={projectTypeResolved}
+                      previewConnectionEnabled={knownDevServerPort !== null}
+                      projectType={projectType}
+                      isWebProject={isWebProject}
+                      mobilePreviewAvailable={mobilePreviewAvailable}
+                      setCurrentPreviewPage={setCurrentPreviewPage}
+                      devServerPort={devServerPort}
+                      handlePreviewReady={handlePreviewReady}
+                      isCropMode={isCropMode}
+                      handleCropStart={handleCropStart}
+                      handleCropComplete={handleCropComplete}
+                      handleCropCancel={handleCropCancel}
+                      isBranchSwitching={isBranchSwitching}
+                      isRestartingDevServer={isRestartingDevServer}
+                      sendToClaude={sendToClaude}
+                      showPreviewLogs={showPreviewLogs}
+                      togglePreviewLogs={togglePreviewLogs}
+                      devServerOutput={devServerOutput}
+                      devServerOutputVersion={devServerOutputVersion}
+                      onDevServerInput={onDevServerInput}
+                      onDevServerResize={onDevServerResize}
+                      inspectTab={inspectTab}
+                      setInspectTab={setInspectTabRaw}
+                      healthPanelRef={healthPanelRef}
+                      handleHealthOutput={handleHealthOutput}
+                      needsInstall={needsInstall}
+                      devServerUnexpectedExit={devServerUnexpectedExit}
+                      handleRestartDevServer={handleRestartDevServer}
+                      onRunInstall={onRunInstall}
+                      openInCode={openInCode}
+                      codeTarget={codeTarget}
+                      canUndo={canUndo}
+                      canRedo={canRedo}
+                      undoTitle={undoTitle}
+                      redoTitle={redoTitle}
+                      undoSnapshot={undoSnapshot}
+                      redoSnapshot={redoSnapshot}
+                      elementTreeVisible={elementTreeVisible}
+                      elementTreePinned={elementTreePinned}
+                      toggleElementTreePinned={toggleElementTreePinned}
+                      closeElementTree={closeElementTree}
+                      setElementTreePreviewAvailable={setElementTreePreviewAvailable}
+                      variablesPanelVisible={variables.open}
+                      variablesPanelPinned={variablesPanelPinned}
+                      toggleVariablesPanelPinned={toggleVariablesPanelPinned}
+                      closeVariablesPanel={() => variables.setVisible(false)}
+                      pluginProject={pluginProject}
+                      pluginActions={pluginActions}
+                      pluginTheme={pluginTheme}
+                      getSlotPlugins={getSlotPlugins}
+                      shopify={shopify}
+                      branchTabs={{
+                        integrations,
+                        branches,
+                        openPRs,
+                        currentBranch,
+                        handleBranchSwitch,
+                        handleRestartDevServer,
+                        setShowSubmitReview,
+                        fetchBranchInfo,
+                        handleResolveConflicts,
+                        handleGitHubConnect,
+                        createBranchRequest,
+                        ...worktree.tabProps,
+                      }}
+                    />
                   }
                 />
               </div>
@@ -1470,99 +1390,125 @@ export const WorkspaceView = memo(function WorkspaceView({
           </div>
         )}
 
-        {!isCompact && header.supportPanel}
-        <WorkspaceModals
+        <WorkspaceModalHost
           projectPath={currentProject.path}
           currentProjectPath={currentProject.path}
-          onBackupRestore={() => {
-            void fetchBranchInfo(currentProject.path);
-            void handleGitHubStatusChange();
+          backups={{
+            onBackupRestore: () => {
+              void fetchBranchInfo(currentProject.path);
+              void handleGitHubStatusChange();
+            },
+            onBackupCreatePR: (branchName) => setShowSubmitReview(branchName),
           }}
-          onBackupCreatePR={(branchName) => setShowSubmitReview(branchName)}
-          isEducationMode={isEducationMode}
-          onCloseEducation={closeEducation}
-          toasts={toastList}
-          dismissToast={dismissToast}
-          screenshotPreviewPath={screenshotPreviewPath}
-          showScreenshotModal={showScreenshotModal}
-          onDismissScreenshotPreview={() => setScreenshotPreviewPath(null)}
-          onViewScreenshotFull={() => setShowScreenshotModal(true)}
-          onCloseScreenshotModal={() => {
-            setShowScreenshotModal(false);
-            setScreenshotPreviewPath(null);
+          education={{ isEducationMode, onCloseEducation: closeEducation }}
+          toasts={{ toasts: toastList, dismissToast }}
+          screenshots={{
+            screenshotPreviewPath,
+            showScreenshotModal,
+            onDismissScreenshotPreview: () => setScreenshotPreviewPath(null),
+            onViewScreenshotFull: () => setShowScreenshotModal(true),
+            onCloseScreenshotModal: () => {
+              setShowScreenshotModal(false);
+              setScreenshotPreviewPath(null);
+            },
           }}
-          showNotificationSettings={showNotificationSettings}
-          notificationSettings={notificationSettings}
-          onSaveNotificationSettings={handleSaveNotificationSettings}
-          onCloseNotificationSettings={() => setShowNotificationSettings(false)}
-          agentDisplayName={getActiveTabAgent().displayName}
-          agentId={getActiveTabAgent().id}
-          activeAgent={getActiveTabAgent()}
-          onPluginsChanged={() => void reloadPlugins()}
-          loadedPlugins={loadedPlugins}
-          pluginSuggestion={pluginSuggestion}
-          pluginSuggestionInstalling={pluginSuggestionInstalling}
-          onDismissPluginSuggestion={() => setPluginSuggestion(null)}
-          onInstallSuggestedPlugin={() => {
-            void installSuggestedPlugin(
-              (msg) => showToast(msg, 'success'),
-              (msg) => showToast(msg, 'error'),
-              reloadPlugins
-            );
+          notification={{
+            showNotificationSettings,
+            notificationSettings,
+            onSaveNotificationSettings: handleSaveNotificationSettings,
+            onCloseNotificationSettings: () => setShowNotificationSettings(false),
+            agentDisplayName: getActiveTabAgent().displayName,
           }}
-          showAutoAcceptWarning={showAutoAcceptWarning}
-          onCloseAutoAcceptWarning={() => setShowAutoAcceptWarning(false)}
-          onAcceptAutoAcceptWarning={handleAutoAcceptWarningAccept}
-          showSubmitReview={showSubmitReview}
-          branches={branches}
-          integrations={integrations}
-          onSubmitReviewSuccess={() => {
-            showToast('Pull request created', 'success');
-            void fetchBranchInfo(currentProject.path);
+          extensions={{
+            agentId: getActiveTabAgent().id,
+            activeAgent: getActiveTabAgent(),
+            onPluginsChanged: () => void reloadPlugins(),
+            loadedPlugins,
           }}
-          onSubmitReviewBranchSwitch={(branch) => {
-            void handleBranchSwitch(branch);
-            setTimeout(() => void handleRestartDevServer(), 1500);
+          pluginSuggestion={{
+            pluginSuggestion,
+            pluginSuggestionInstalling,
+            onDismissPluginSuggestion: () => setPluginSuggestion(null),
+            onInstallSuggestedPlugin: () => {
+              void installSuggestedPlugin(
+                (msg) => showToast(msg, 'success'),
+                (msg) => showToast(msg, 'error'),
+                reloadPlugins
+              );
+            },
           }}
-          onSubmitReviewSendToAgent={sendToClaude}
-          onSubmitReviewResolveConflicts={(headBranch, baseBranch) =>
-            void handleResolveConflicts(headBranch, baseBranch)
-          }
-          onCloseSubmitReview={() => {
-            setShowSubmitReview(null);
-            focusActiveTerminal();
+          autoAccept={{
+            showAutoAcceptWarning,
+            onCloseAutoAcceptWarning: () => setShowAutoAcceptWarning(false),
+            onAcceptAutoAcceptWarning: handleAutoAcceptWarningAccept,
           }}
-          gitError={gitError}
-          onCloseGitError={() => setGitError(null)}
-          onSendToClaude={sendToClaude}
-          onResolveConflicts={() => void handleResolveConflicts()}
-          showConflictResolution={showConflictResolution}
-          hasCurrentProject={true}
-          onCloseConflictResolution={() => {
-            setShowConflictResolution(false);
-            focusActiveTerminal();
+          review={{
+            showSubmitReview,
+            branches,
+            integrations,
+            onSubmitReviewSuccess: () => {
+              showToast('Pull request created', 'success');
+              void fetchBranchInfo(currentProject.path);
+            },
+            onSubmitReviewBranchSwitch: (branch) => {
+              void handleBranchSwitch(branch);
+              setTimeout(() => void handleRestartDevServer(), 1500);
+            },
+            onSubmitReviewSendToAgent: sendToClaude,
+            onSubmitReviewResolveConflicts: (headBranch, baseBranch) =>
+              void handleResolveConflicts(headBranch, baseBranch),
+            onCloseSubmitReview: () => {
+              setShowSubmitReview(null);
+              focusActiveTerminal();
+            },
           }}
-          onConflictsResolved={handleConflictsResolved}
-          authTerminalConfig={authTerminalConfig}
-          onCloseAuthTerminal={() => closeAuthTerminal()}
-          onAuthTerminalExit={(exitCode) =>
-            void handleAuthTerminalExit(exitCode, currentProject.path)
-          }
-          installTerminalConfig={installTerminalConfig}
-          installTerminalExited={installTerminalExited}
-          onCloseInstallTerminal={onCloseInstallTerminal}
-          onInstallTerminalExit={onInstallTerminalExit}
-          customDevCommand={customDevCommand}
-          onSaveDevCommand={handleSaveDevCommand}
-          devServerPort={devServerPort}
-          onSavePort={lifecycle.handleSavePort}
-          isWebProject={isWebProject}
-          isShopifyTheme={shopify.isShopifyTheme}
-          onShopifyStoreSaved={shopify.connect}
-          pluginTerminal={pluginTerminal}
-          pluginTerminalExited={pluginTerminalExited}
-          onClosePluginTerminal={closePluginTerminal}
-          onPluginTerminalExit={handlePluginTerminalExit}
+          git={{
+            gitError,
+            onCloseGitError: () => setGitError(null),
+            onSendToClaude: sendToClaude,
+            onResolveConflicts: () => void handleResolveConflicts(),
+          }}
+          conflicts={{
+            showConflictResolution,
+            onCloseConflictResolution: () => {
+              setShowConflictResolution(false);
+              focusActiveTerminal();
+            },
+            onConflictsResolved: handleConflictsResolved,
+          }}
+          authTerminal={{
+            authTerminalConfig,
+            onCloseAuthTerminal: () => closeAuthTerminal(),
+            onAuthTerminalExit: (exitCode) =>
+              void handleAuthTerminalExit(exitCode, currentProject.path),
+          }}
+          installTerminal={{
+            installTerminalConfig,
+            installTerminalExited,
+            onCloseInstallTerminal,
+            onInstallTerminalExit,
+          }}
+          devCommand={{ customDevCommand, onSaveDevCommand: handleSaveDevCommand }}
+          projectSettings={{
+            devServerPort,
+            onSavePort: lifecycle.handleSavePort,
+            isWebProject,
+          }}
+          shopify={{
+            isShopifyTheme: shopify.isShopifyTheme,
+            onShopifyStoreSaved: shopify.connect,
+          }}
+          worktree={{
+            currentBranch: currentBranch || 'main',
+            worktrees: worktree.worktrees,
+            onWorktreeCreated: worktree.handleCreated,
+          }}
+          pluginTerminal={{
+            pluginTerminal,
+            pluginTerminalExited,
+            onClosePluginTerminal: closePluginTerminal,
+            onPluginTerminalExit: handlePluginTerminalExit,
+          }}
         />
       </div>
     </>
