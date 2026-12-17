@@ -861,6 +861,7 @@ pub fn run() {
             commands::pty::kill_pty,
             commands::pty::kill_port,
             commands::pty::find_and_reserve_port,
+            commands::pty::find_and_reserve_port_with_ownership,
             commands::pty::get_reserved_port_for_window,
             commands::pty::release_reserved_port,
             commands::pty::get_shell_path,

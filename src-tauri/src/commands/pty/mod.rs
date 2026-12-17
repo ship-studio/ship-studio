@@ -160,6 +160,37 @@ pub fn find_and_reserve_port(
     project_path: String,
     preferred_port: u16,
 ) -> Result<u16, CommandError> {
+    find_and_reserve_port_inner(&window_label, &project_path, preferred_port).map(|(port, _)| port)
+}
+
+/// Result of reserving a port, including whether this operation created it.
+#[derive(serde::Serialize)]
+pub struct PortReservationResult {
+    port: u16,
+    newly_reserved: bool,
+}
+
+/// Find and reserve a port while returning reservation ownership to callers.
+#[tauri::command]
+#[tracing::instrument]
+pub fn find_and_reserve_port_with_ownership(
+    window_label: String,
+    project_path: String,
+    preferred_port: u16,
+) -> Result<PortReservationResult, CommandError> {
+    let (port, newly_reserved) =
+        find_and_reserve_port_inner(&window_label, &project_path, preferred_port)?;
+    Ok(PortReservationResult {
+        port,
+        newly_reserved,
+    })
+}
+
+fn find_and_reserve_port_inner(
+    window_label: &str,
+    project_path: &str,
+    preferred_port: u16,
+) -> Result<(u16, bool), CommandError> {
     use std::net::TcpListener;
 
     tracing::info!(
@@ -169,37 +200,18 @@ pub fn find_and_reserve_port(
         preferred_port
     );
 
-    // Idempotent: if this pair already has a port, return it.
-    if let Some(existing_port) = crate::state::get_reserved_port(&window_label, &project_path) {
-        tracing::info!(
-            "({}, {}) already has port {} reserved, returning existing",
-            window_label,
-            project_path,
-            existing_port
-        );
-        return Ok(existing_port);
+    if let Some(existing_port) = crate::state::get_reserved_port(window_label, project_path) {
+        return Ok((existing_port, false));
     }
 
-    // Try ports starting from preferred, up to preferred + 100
-    for port in preferred_port..preferred_port.saturating_add(100) {
-        // Check if port is reserved by some other (window, project)
-        if crate::state::is_port_reserved(port) {
-            continue;
-        }
-
-        // Check if port is actually available on the machine
+    // Keep the historical maximum of 100 candidates while including 65535.
+    for port in port_candidates(preferred_port) {
         if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            // Try to reserve this port atomically
-            if crate::state::reserve_port(&window_label, &project_path, port) {
-                tracing::info!(
-                    "Reserved port {} for ({}, {})",
-                    port,
-                    window_label,
-                    project_path
-                );
-                return Ok(port);
+            if let Some((reserved_port, newly_reserved)) =
+                crate::state::reserve_port_if_unclaimed(window_label, project_path, port)
+            {
+                return Ok((reserved_port, newly_reserved));
             }
-            // If reservation failed (race condition), try next port
         }
     }
 
@@ -209,6 +221,22 @@ pub fn find_and_reserve_port(
         preferred_port.saturating_add(99)
     ))
     .into())
+}
+
+fn port_candidates(preferred_port: u16) -> std::ops::RangeInclusive<u16> {
+    preferred_port..=preferred_port.saturating_add(99)
+}
+
+#[cfg(test)]
+mod port_reservation_tests {
+    use super::port_candidates;
+
+    #[test]
+    fn candidate_range_keeps_one_hundred_ports_and_includes_65535() {
+        assert_eq!(port_candidates(3000).count(), 100);
+        assert_eq!(port_candidates(65535).collect::<Vec<_>>(), vec![65535]);
+        assert_eq!(port_candidates(65500).last(), Some(65535));
+    }
 }
 
 /// Release a reserved port for a `(window, project)` pair.

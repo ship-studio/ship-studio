@@ -115,6 +115,19 @@ export async function findAndReservePort(
   });
 }
 
+/** Find a port and report whether this call created the reservation. */
+export async function findAndReservePortWithOwnership(
+  projectPath: string,
+  preferredPort: number
+): Promise<{ port: number; newly_reserved: boolean }> {
+  const windowLabel = getWindowLabel();
+  return invoke<{ port: number; newly_reserved: boolean }>('find_and_reserve_port_with_ownership', {
+    windowLabel,
+    projectPath,
+    preferredPort,
+  });
+}
+
 /**
  * Release the reserved port for a specific project in this window.
  * Use this when a project's dev server is deliberately stopped or the

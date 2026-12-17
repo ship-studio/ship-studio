@@ -303,6 +303,32 @@ pub fn reserve_port(window_label: &str, project_path: &str, port: u16) -> bool {
     }
 }
 
+/// Claim a candidate port only if this project has no reservation yet.
+/// Returns the effective port and whether this call created the reservation.
+/// The lookup and insert share the same locks so callers can safely clean up
+/// only reservations they actually created.
+pub fn reserve_port_if_unclaimed(
+    window_label: &str,
+    project_path: &str,
+    candidate_port: u16,
+) -> Option<(u16, bool)> {
+    let (Ok(mut ports), Ok(mut port_set)) = (RESERVED_PORTS.lock(), RESERVED_PORT_SET.lock())
+    else {
+        tracing::error!("reserve_port_if_unclaimed: failed to acquire locks");
+        return None;
+    };
+    let key = (window_label.to_string(), project_path.to_string());
+    if let Some(&existing_port) = ports.get(&key) {
+        return Some((existing_port, false));
+    }
+    if port_set.contains(&candidate_port) {
+        return None;
+    }
+    port_set.insert(candidate_port);
+    ports.insert(key, candidate_port);
+    Some((candidate_port, true))
+}
+
 /// Reserve `port` for `(window, project)`, evicting any other holder of that port.
 ///
 /// Used when serve-sim has *physically bound* a port we didn't reserve (it stepped

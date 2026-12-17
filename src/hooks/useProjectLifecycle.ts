@@ -607,32 +607,16 @@ export function useProjectLifecycle({
       `[OpenProject] Step 1: Outgoing session preserved (${outgoingProjectPath ?? 'none'}) - ${Math.round(performance.now() - stepStart)}ms`
     );
 
-    // Kill any process on the incoming project's reserved port ONLY when
-    // we don't already have a live server on it — otherwise we'd shoot our
-    // own foot. Note: other active sessions keep their ports (Slice 1's
-    // per-(window, project) reservation makes this safe).
+    // Defer orphan cleanup until after the preferred/reserved port is known.
+    // That keeps navigation from killing a thumbnail server that starts while
+    // the intervening settings and reservation reads are in flight.
     stepStart = performance.now();
-    if (!reuseIncomingServer) {
-      const actualReservedPort = await invoke<number | null>('get_reserved_port_for_window', {
-        windowLabel,
-        projectPath: project.path,
-      });
-      if (actualReservedPort !== null) {
-        try {
-          await Promise.race([
-            invoke('kill_port', { port: actualReservedPort }),
-            new Promise((resolve) => setTimeout(resolve, 3000)),
-          ]);
-        } catch {
-          // Ignore errors - port may already be free
-        }
-      }
-      logger.info(
-        `[OpenProject] Step 2: Kill reserved port ${actualReservedPort ?? 'none'} - ${Math.round(performance.now() - stepStart)}ms`
-      );
-    } else {
-      logger.info('[OpenProject] Step 2: Reusing live server — skipping port kill');
-    }
+    reuseIncomingServer =
+      isServerRunning(project.path) || Boolean(isServerStarting?.(project.path));
+    if (reuseIncomingServer) adoptServerForProject(project.path);
+    logger.info(
+      `[OpenProject] Step 2: Deferred port cleanup${reuseIncomingServer ? ' (managed server)' : ''} - ${Math.round(performance.now() - stepStart)}ms`
+    );
 
     // NOTE: we intentionally no longer call `kill_window_pty` or
     // `cleanup_orphaned_processes` on switch. Those kill *every* PTY in
@@ -682,6 +666,9 @@ export function useProjectLifecycle({
     // Kill any orphaned process on the newly reserved port — but only when
     // we aren't reusing a live server. Otherwise we'd kill the very
     // server we were about to reuse.
+    reuseIncomingServer =
+      isServerRunning(project.path) || Boolean(isServerStarting?.(project.path));
+    if (reuseIncomingServer) adoptServerForProject(project.path);
     if (!reuseIncomingServer) {
       try {
         await Promise.race([
@@ -692,6 +679,9 @@ export function useProjectLifecycle({
         // Ignore - port may already be free
       }
     }
+    reuseIncomingServer =
+      isServerRunning(project.path) || Boolean(isServerStarting?.(project.path));
+    if (reuseIncomingServer) adoptServerForProject(project.path);
     logger.info(
       `[OpenProject] Step 4: Reserved port ${port}${reuseIncomingServer ? ' (reuse)' : ' (killed orphans)'} - ${Math.round(performance.now() - stepStart)}ms`
     );
@@ -737,6 +727,12 @@ export function useProjectLifecycle({
     // state in useDevServer is authoritative.
     stepStart = performance.now();
     let detectedType: ProjectType = 'unknown';
+    // fetchBranchInfo can take long enough for a reused temporary server to
+    // exit. Re-read liveness at the final decision instead of trusting the
+    // earlier adoption snapshot.
+    reuseIncomingServer =
+      isServerRunning(project.path) || Boolean(isServerStarting?.(project.path));
+    if (reuseIncomingServer) adoptServerForProject(project.path);
     if (reuseIncomingServer) {
       logger.info(`[OpenProject] Step 7: Reusing live pinned server for ${project.name}`);
     } else {

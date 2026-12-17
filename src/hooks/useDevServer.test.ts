@@ -1,6 +1,18 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 import { useDevServer, filterProbeChunk, isProbeLine } from './useDevServer';
+import { startDevServer } from '../lib/project';
+
+function renderDevServerHook<T>(render: () => T) {
+  const implementation = vi.mocked(startDevServer).getMockImplementation();
+  if (implementation) {
+    vi.mocked(startDevServer).mockImplementation((cwd, port, label, onOutput, command) => {
+      onOutput?.(`  ➜  Local: http://localhost:${port}/\n`);
+      return implementation(cwd, port, label, onOutput, command);
+    });
+  }
+  return renderHook(render);
+}
 
 // Mock external dependencies
 vi.mock('../lib/project', () => ({
@@ -42,6 +54,7 @@ vi.mock('../lib/analytics', () => ({
 vi.mock('../lib/window', () => ({
   getWindowLabel: vi.fn().mockReturnValue('main'),
   findAndReservePort: vi.fn().mockResolvedValue(3100),
+  findAndReservePortWithOwnership: vi.fn().mockResolvedValue({ port: 3100, newly_reserved: true }),
   releaseReservedPort: vi.fn().mockResolvedValue(undefined),
 }));
 
@@ -71,10 +84,13 @@ describe('useDevServer', () => {
     vi.clearAllMocks();
     // Clear call history, then re-apply defaults for mocks used by most tests.
     const project = await import('../lib/project');
-    vi.mocked(project.startDevServer).mockResolvedValue({
-      pty: { kill: vi.fn() } as never,
-      stop: vi.fn().mockResolvedValue(undefined),
-    } as never);
+    vi.mocked(project.startDevServer).mockImplementation((_cwd, port, _label, onOutput) => {
+      onOutput?.(`  ➜    ➜  Local: http://localhost:${port}/\n`);
+      return Promise.resolve({
+        pty: { kill: vi.fn() } as never,
+        stop: vi.fn().mockResolvedValue(undefined),
+      } as never);
+    });
     vi.mocked(project.getGenericDevCommand).mockResolvedValue({
       custom: null,
       packageScript: null,
@@ -91,10 +107,19 @@ describe('useDevServer', () => {
     });
     const window = await import('../lib/window');
     vi.mocked(window.findAndReservePort).mockResolvedValue(3100);
+    vi.mocked(window.findAndReservePortWithOwnership).mockResolvedValue({
+      port: 3100,
+      newly_reserved: true,
+    });
+    const { invoke } = await import('@tauri-apps/api/core');
+    vi.mocked(invoke).mockImplementation(
+      (command) =>
+        Promise.resolve(command === 'get_reserved_port_for_window' ? null : undefined) as never
+    );
   });
 
   it('initializes with default state', () => {
-    const { result } = renderHook(() => useDevServer('/path/to/project'));
+    const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
 
     expect(result.current.devServerPort).toBe(3000);
     // No reservation, bind, or announcement yet — 3000 is a placeholder, not
@@ -110,7 +135,7 @@ describe('useDevServer', () => {
   describe('health output buffering', () => {
     it('accumulates health output', () => {
       vi.useFakeTimers();
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
 
       act(() => {
         result.current.handleHealthOutput('line 1\n');
@@ -131,7 +156,7 @@ describe('useDevServer', () => {
     });
 
     it('truncates health output at 100KB', () => {
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
 
       const largeChunk = 'x'.repeat(60000);
 
@@ -148,7 +173,7 @@ describe('useDevServer', () => {
 
   describe('clearOutputBuffers', () => {
     it('clears both output buffers and resets versions', () => {
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
 
       act(() => {
         result.current.handleHealthOutput('data');
@@ -168,7 +193,7 @@ describe('useDevServer', () => {
 
   describe('setDevServerPort', () => {
     it('updates the dev server port', () => {
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
 
       act(() => {
         result.current.setDevServerPort(8080);
@@ -204,7 +229,7 @@ describe('useDevServer', () => {
     }
 
     it('adopts the port the dev server announces in its own output', async () => {
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
       const onOutput = await startWithCapturedOutput(result);
 
       expect(result.current.devServerPort).toBe(3100);
@@ -220,7 +245,7 @@ describe('useDevServer', () => {
     });
 
     it('strips ANSI colors before reading the announcement', async () => {
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
       const onOutput = await startWithCapturedOutput(result);
 
       act(() => {
@@ -233,7 +258,7 @@ describe('useDevServer', () => {
     });
 
     it('does not move the port for incidental localhost mentions', async () => {
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
       const onOutput = await startWithCapturedOutput(result);
 
       act(() => {
@@ -244,7 +269,7 @@ describe('useDevServer', () => {
     });
 
     it('handles announcements split across PTY chunks', async () => {
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
       const onOutput = await startWithCapturedOutput(result);
 
       act(() => {
@@ -260,7 +285,7 @@ describe('useDevServer', () => {
 
   describe('setProjectType', () => {
     it('updates the project type', () => {
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
 
       act(() => {
         result.current.setProjectType('statichtml');
@@ -277,7 +302,7 @@ describe('useDevServer', () => {
       vi.mocked(detectProjectType).mockResolvedValue('statichtml');
       vi.mocked(startStaticServer).mockResolvedValue(9090);
 
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
 
       let detectedType: string | undefined;
       await act(async () => {
@@ -308,7 +333,7 @@ describe('useDevServer', () => {
       vi.mocked(getForceStaticServe).mockResolvedValue(true);
       vi.mocked(startStaticServer).mockResolvedValue(9091);
 
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
 
       let detectedType: string | undefined;
       await act(async () => {
@@ -337,7 +362,7 @@ describe('useDevServer', () => {
       vi.mocked(detectProjectType).mockResolvedValue('generic');
       vi.mocked(getForceStaticServe).mockResolvedValue(false);
 
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
 
       await act(async () => {
         await result.current.startServerForProject('/path/to/project', 'my-project', 3000, 'main');
@@ -358,7 +383,7 @@ describe('useDevServer', () => {
         packageScript: 'pnpm run dev',
       });
 
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
       await act(async () => {
         await result.current.startServerForProject('/path/to/project', 'my-project', 3000, 'main');
       });
@@ -384,7 +409,7 @@ describe('useDevServer', () => {
         packageScript: null,
       });
 
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
       await act(async () => {
         await result.current.startServerForProject('/path/to/project', 'my-project', 3000, 'main');
       });
@@ -405,7 +430,7 @@ describe('useDevServer', () => {
       const { startDevServer } = await import('../lib/project');
       vi.mocked(detectProjectType).mockResolvedValue('generic');
 
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
       await act(async () => {
         await result.current.startServerForProject('/path/to/project', 'my-project', 3000, 'main');
       });
@@ -420,7 +445,7 @@ describe('useDevServer', () => {
       vi.mocked(detectProjectType).mockResolvedValue('generic');
       vi.mocked(getWorkspaceSubpath).mockResolvedValue('packages/server');
 
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
       await act(async () => {
         await result.current.startServerForProject('/path/to/project', 'my-project', 3000, 'main');
       });
@@ -443,7 +468,7 @@ describe('useDevServer', () => {
         expected: true,
       });
 
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
       await act(async () => {
         await result.current.startServerForProject('/path/to/project', 'my-project', 3000, 'main');
       });
@@ -471,7 +496,7 @@ describe('useDevServer', () => {
       });
       vi.mocked(getPackageDevScriptCommand).mockResolvedValue('pnpm run dev');
 
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
       await act(async () => {
         await result.current.startServerForProject('/path/to/project', 'my-project', 3000, 'main');
       });
@@ -494,7 +519,7 @@ describe('useDevServer', () => {
       const { startDevServer } = await import('../lib/project');
       vi.mocked(detectProjectType).mockResolvedValue('nextjs');
 
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
 
       await act(async () => {
         await result.current.startServerForProject('/path/to/project', 'my-project', 3000, 'main');
@@ -519,7 +544,7 @@ describe('useDevServer', () => {
         workspaceHasPackageJson: true,
       });
 
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
       const versionBefore = result.current.serverLifecycleVersion;
 
       await act(async () => {
@@ -546,7 +571,7 @@ describe('useDevServer', () => {
         workspaceHasPackageJson: false,
       });
 
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
 
       await act(async () => {
         await result.current.startServerForProject('/path/to/project', 'my-project', 3000, 'main');
@@ -570,7 +595,7 @@ describe('useDevServer', () => {
         workspaceHasPackageJson: false,
       });
 
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
 
       await act(async () => {
         await result.current.startServerForProject('/path/to/project', 'my-project', 3000, 'main');
@@ -592,7 +617,7 @@ describe('useDevServer', () => {
         workspaceHasPackageJson: true,
       });
 
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
 
       await act(async () => {
         await result.current.startServerForProject('/path/to/project', 'my-project', 3000, 'main');
@@ -618,7 +643,7 @@ describe('useDevServer', () => {
         hasPackageJson: true,
       } as never);
 
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
 
       await act(async () => {
         await result.current.startServerForProject('/path/to/project', 'my-project', 3000, 'main');
@@ -632,7 +657,7 @@ describe('useDevServer', () => {
       const { startDevServer } = await import('../lib/project');
       vi.mocked(detectProjectType).mockResolvedValue('reactnative');
 
-      const { result } = renderHook(() => useDevServer('/path/to/mobile'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/mobile'));
 
       await act(async () => {
         await result.current.startServerForProject('/path/to/mobile', 'mobile', 3000, 'main');
@@ -646,7 +671,7 @@ describe('useDevServer', () => {
       const { detectProjectType } = await import('../lib/static-server');
       vi.mocked(detectProjectType).mockRejectedValue(new Error('fail'));
 
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
 
       let detectedType: string | undefined;
       await act(async () => {
@@ -666,7 +691,7 @@ describe('useDevServer', () => {
   describe('withThumbnailServer', () => {
     it('requires a selected workspace before starting a monorepo thumbnail server', async () => {
       const { detectWorkspaces, getWorkspaceSubpath } = await import('../lib/project');
-      const { findAndReservePort } = await import('../lib/window');
+      const { findAndReservePortWithOwnership } = await import('../lib/window');
       const { startDevServer } = await import('../lib/project');
       vi.mocked(getWorkspaceSubpath).mockResolvedValue(null);
       vi.mocked(detectWorkspaces).mockResolvedValue([
@@ -678,7 +703,7 @@ describe('useDevServer', () => {
           isWeb: true,
         },
       ]);
-      const { result } = renderHook(() => useDevServer(null));
+      const { result } = renderDevServerHook(() => useDevServer(null));
 
       await act(async () => {
         await expect(result.current.withThumbnailServer('/repo', 'repo', vi.fn())).rejects.toThrow(
@@ -686,7 +711,7 @@ describe('useDevServer', () => {
         );
       });
 
-      expect(findAndReservePort).not.toHaveBeenCalled();
+      expect(findAndReservePortWithOwnership).not.toHaveBeenCalled();
       expect(startDevServer).not.toHaveBeenCalled();
     });
 
@@ -698,12 +723,15 @@ describe('useDevServer', () => {
       vi.mocked(getWorkspaceSubpath).mockResolvedValue('apps/web');
       vi.mocked(detectProjectType).mockResolvedValue('nextjs');
       vi.mocked(invoke).mockResolvedValue(null as never);
-      vi.mocked(startDevServer).mockResolvedValue({
-        pty: { kill: vi.fn() } as never,
-        stop: vi.fn().mockResolvedValue(undefined),
-      } as never);
+      vi.mocked(startDevServer).mockImplementation((_cwd, port, _label, onOutput) => {
+        onOutput?.(`  ➜  Local: http://localhost:${port}/\n`);
+        return Promise.resolve({
+          pty: { kill: vi.fn() } as never,
+          stop: vi.fn().mockResolvedValue(undefined),
+        } as never);
+      });
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ type: 'opaque' }));
-      const { result } = renderHook(() => useDevServer(null));
+      const { result } = renderDevServerHook(() => useDevServer(null));
 
       await act(async () => {
         await result.current.withThumbnailServer('/repo', 'repo', vi.fn());
@@ -721,11 +749,11 @@ describe('useDevServer', () => {
 
     it('does not reserve a dev port for a static thumbnail server', async () => {
       const { detectProjectType, startStaticServer } = await import('../lib/static-server');
-      const { findAndReservePort } = await import('../lib/window');
+      const { findAndReservePortWithOwnership } = await import('../lib/window');
       vi.mocked(detectProjectType).mockResolvedValue('statichtml');
       vi.mocked(startStaticServer).mockResolvedValue(9090);
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ type: 'opaque' }));
-      const { result } = renderHook(() => useDevServer(null));
+      const { result } = renderDevServerHook(() => useDevServer(null));
 
       await act(async () => {
         await result.current.withThumbnailServer(
@@ -735,7 +763,7 @@ describe('useDevServer', () => {
         );
       });
 
-      expect(findAndReservePort).not.toHaveBeenCalled();
+      expect(findAndReservePortWithOwnership).not.toHaveBeenCalled();
     });
 
     it('starts a static site, waits for its bound port, captures, then stops its own server', async () => {
@@ -745,7 +773,7 @@ describe('useDevServer', () => {
       vi.mocked(startStaticServer).mockResolvedValue(9090);
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ type: 'opaque' }));
 
-      const { result } = renderHook(() => useDevServer(null));
+      const { result } = renderDevServerHook(() => useDevServer(null));
       const capture = vi.fn().mockResolvedValue(undefined);
 
       await act(async () => {
@@ -762,10 +790,10 @@ describe('useDevServer', () => {
       const { startDevServer } = await import('../lib/project');
       const stop = vi.fn().mockResolvedValue(undefined);
       vi.mocked(detectProjectType).mockResolvedValue('nextjs');
-      vi.mocked(startDevServer).mockResolvedValue({
-        pty: { kill: vi.fn() } as never,
-        stop,
-      } as never);
+      vi.mocked(startDevServer).mockImplementation((_cwd, port, _label, onOutput) => {
+        onOutput?.(`  ➜  Local: http://localhost:${port}/\n`);
+        return Promise.resolve({ pty: { kill: vi.fn() } as never, stop } as never);
+      });
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ type: 'opaque' }));
 
       let finishCapture!: () => void;
@@ -776,7 +804,7 @@ describe('useDevServer', () => {
       const capturePending = new Promise<void>((resolve) => {
         finishCapture = resolve;
       });
-      const { result } = renderHook(() => useDevServer(null));
+      const { result } = renderDevServerHook(() => useDevServer(null));
       let thumbnail!: Promise<void>;
 
       act(() => {
@@ -816,7 +844,7 @@ describe('useDevServer', () => {
       const capturePending = new Promise<void>((resolve) => {
         finishCapture = resolve;
       });
-      const { result } = renderHook(() => useDevServer(null));
+      const { result } = renderDevServerHook(() => useDevServer(null));
       let thumbnail!: Promise<void>;
 
       act(() => {
@@ -849,16 +877,16 @@ describe('useDevServer', () => {
     it('reuses an app-managed server without stopping it', async () => {
       const { detectProjectType } = await import('../lib/static-server');
       const { startDevServer } = await import('../lib/project');
-      const { findAndReservePort } = await import('../lib/window');
+      const { findAndReservePortWithOwnership } = await import('../lib/window');
       const stop = vi.fn().mockResolvedValue(undefined);
       vi.mocked(detectProjectType).mockResolvedValue('nextjs');
-      vi.mocked(startDevServer).mockResolvedValue({
-        pty: { kill: vi.fn() } as never,
-        stop,
-      } as never);
+      vi.mocked(startDevServer).mockImplementation((_cwd, port, _label, onOutput) => {
+        onOutput?.(`  ➜  Local: http://localhost:${port}/\n`);
+        return Promise.resolve({ pty: { kill: vi.fn() } as never, stop } as never);
+      });
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ type: 'opaque' }));
 
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
       await act(async () => {
         await result.current.startServerForProject('/path/to/project', 'project', 3200, 'main');
       });
@@ -870,14 +898,14 @@ describe('useDevServer', () => {
 
       expect(capture).toHaveBeenCalledWith(3200);
       expect(startDevServer).toHaveBeenCalledTimes(1);
-      expect(findAndReservePort).not.toHaveBeenCalled();
+      expect(findAndReservePortWithOwnership).not.toHaveBeenCalled();
       expect(stop).not.toHaveBeenCalled();
     });
 
     it('waits for an app-managed start already in progress', async () => {
       const { detectProjectType } = await import('../lib/static-server');
       const { startDevServer } = await import('../lib/project');
-      const { findAndReservePort } = await import('../lib/window');
+      const { findAndReservePortWithOwnership } = await import('../lib/window');
       let resolveDetection!: (type: 'nextjs') => void;
       const detection = new Promise<'nextjs'>((resolve) => {
         resolveDetection = resolve;
@@ -889,7 +917,7 @@ describe('useDevServer', () => {
       } as never);
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ type: 'opaque' }));
 
-      const { result } = renderHook(() => useDevServer(null));
+      const { result } = renderDevServerHook(() => useDevServer(null));
       const capture = vi.fn().mockResolvedValue(undefined);
 
       await act(async () => {
@@ -908,7 +936,7 @@ describe('useDevServer', () => {
         await Promise.all([existingStart, thumbnail]);
       });
 
-      expect(findAndReservePort).not.toHaveBeenCalled();
+      expect(findAndReservePortWithOwnership).not.toHaveBeenCalled();
       expect(startDevServer).toHaveBeenCalledTimes(1);
       expect(capture).toHaveBeenCalledWith(3200);
     });
@@ -917,7 +945,8 @@ describe('useDevServer', () => {
       const { invoke } = await import('@tauri-apps/api/core');
       const { detectProjectType } = await import('../lib/static-server');
       const { startDevServer } = await import('../lib/project');
-      const { findAndReservePort, releaseReservedPort } = await import('../lib/window');
+      const { findAndReservePortWithOwnership, releaseReservedPort } =
+        await import('../lib/window');
       vi.mocked(invoke).mockResolvedValue(null as never);
       const stop = vi.fn().mockResolvedValue(undefined);
       let finishDetection!: (type: 'nextjs') => void;
@@ -940,7 +969,7 @@ describe('useDevServer', () => {
       } as never);
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ type: 'opaque' }));
 
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
       let operation!: Promise<void>;
 
       act(() => {
@@ -963,7 +992,7 @@ describe('useDevServer', () => {
         windowLabel: 'main',
         projectPath: '/path/to/project',
       });
-      expect(findAndReservePort).toHaveBeenCalledOnce();
+      expect(findAndReservePortWithOwnership).toHaveBeenCalledOnce();
       expect(releaseReservedPort).toHaveBeenCalledOnce();
     });
 
@@ -978,7 +1007,7 @@ describe('useDevServer', () => {
       } as never);
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ type: 'opaque' }));
 
-      const { result } = renderHook(() => useDevServer(null));
+      const { result } = renderDevServerHook(() => useDevServer(null));
 
       await act(async () => {
         await result.current.withThumbnailServer('/path/to/project', 'project', () => {
@@ -1007,7 +1036,7 @@ describe('useDevServer', () => {
         stop: vi.fn().mockResolvedValue(undefined),
       } as never);
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ type: 'opaque' }));
-      const { result } = renderHook(() => useDevServer(null));
+      const { result } = renderDevServerHook(() => useDevServer(null));
 
       await act(async () => {
         await result.current.withThumbnailServer('/temporary', 'temporary', () => {
@@ -1037,7 +1066,7 @@ describe('useDevServer', () => {
       } as never);
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ type: 'opaque' }));
       vi.useFakeTimers();
-      const { result } = renderHook(() => useDevServer(null));
+      const { result } = renderDevServerHook(() => useDevServer(null));
 
       await act(async () => {
         const operation = result.current.withThumbnailServer(
@@ -1067,11 +1096,20 @@ describe('useDevServer', () => {
       const replacementStop = vi.fn().mockResolvedValue(undefined);
       vi.mocked(detectProjectType).mockResolvedValue('nextjs');
       vi.mocked(startDevServer)
-        .mockResolvedValueOnce({ pty: { kill: vi.fn() } as never, stop: originalStop } as never)
-        .mockResolvedValueOnce({ pty: { kill: vi.fn() } as never, stop: replacementStop } as never);
+        .mockImplementationOnce((_cwd, port, _label, onOutput) => {
+          onOutput?.(`  ➜  Local: http://localhost:${port}/\n`);
+          return Promise.resolve({ pty: { kill: vi.fn() } as never, stop: originalStop } as never);
+        })
+        .mockImplementationOnce((_cwd, port, _label, onOutput) => {
+          onOutput?.(`  ➜  Local: http://localhost:${port}/\n`);
+          return Promise.resolve({
+            pty: { kill: vi.fn() } as never,
+            stop: replacementStop,
+          } as never);
+        });
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ type: 'opaque' }));
 
-      const { result } = renderHook(() => useDevServer(null));
+      const { result } = renderDevServerHook(() => useDevServer(null));
 
       await act(async () => {
         await result.current.withThumbnailServer('/path/to/project', 'project', async () => {
@@ -1102,7 +1140,7 @@ describe('useDevServer', () => {
       });
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ type: 'opaque' }));
 
-      const { result } = renderHook(() => useDevServer(null));
+      const { result } = renderDevServerHook(() => useDevServer(null));
       const capture = vi.fn((_port: number) => Promise.reject(new Error('capture failed')));
 
       await act(async () => {
@@ -1122,6 +1160,80 @@ describe('useDevServer', () => {
       expect(stop).toHaveBeenCalledOnce();
     });
 
+    it('does not capture a response from a port the managed server never announced', async () => {
+      const { detectProjectType } = await import('../lib/static-server');
+      const { startDevServer } = await import('../lib/project');
+      vi.mocked(detectProjectType).mockResolvedValue('nextjs');
+      vi.mocked(startDevServer).mockResolvedValue({
+        pty: { kill: vi.fn() } as never,
+        stop: vi.fn().mockResolvedValue(undefined),
+      } as never);
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ type: 'opaque' }));
+      vi.useFakeTimers();
+
+      const { result } = renderHook(() => useDevServer(null));
+      const capture = vi.fn().mockResolvedValue(undefined);
+      let operation!: Promise<void>;
+      act(() => {
+        operation = result.current.withThumbnailServer('/unannounced', 'project', capture);
+      });
+      const rejection = expect(operation).rejects.toThrow('did not become ready');
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(31_000);
+      });
+      await rejection;
+
+      expect(capture).not.toHaveBeenCalled();
+    });
+
+    it('does not release an existing reservation borrowed by thumbnail startup', async () => {
+      const { detectProjectType } = await import('../lib/static-server');
+      const { startDevServer } = await import('../lib/project');
+      const { findAndReservePortWithOwnership, releaseReservedPort } =
+        await import('../lib/window');
+      vi.mocked(detectProjectType).mockResolvedValue('nextjs');
+      vi.mocked(findAndReservePortWithOwnership).mockResolvedValue({
+        port: 3100,
+        newly_reserved: false,
+      });
+      vi.mocked(startDevServer).mockImplementation((_cwd, port, _label, onOutput) => {
+        onOutput?.(`  ➜  Local: http://localhost:${port}/\n`);
+        return Promise.resolve({
+          pty: { kill: vi.fn() } as never,
+          stop: vi.fn().mockResolvedValue(undefined),
+        } as never);
+      });
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ type: 'opaque' }));
+
+      const { result } = renderDevServerHook(() => useDevServer(null));
+      await act(async () => {
+        await result.current.withThumbnailServer('/borrowed', 'project', vi.fn());
+      });
+
+      expect(findAndReservePortWithOwnership).toHaveBeenCalledOnce();
+      expect(releaseReservedPort).not.toHaveBeenCalled();
+    });
+
+    it('stops preflight when force-static metadata lookup exhausts the readiness budget', async () => {
+      const { getForceStaticServe } = await import('../lib/project');
+      const { findAndReservePortWithOwnership } = await import('../lib/window');
+      vi.mocked(getForceStaticServe).mockReturnValue(new Promise<boolean>(() => {}));
+      vi.useFakeTimers();
+
+      const { result } = renderHook(() => useDevServer(null));
+      let operation!: Promise<void>;
+      act(() => {
+        operation = result.current.withThumbnailServer('/slow-metadata', 'project', vi.fn());
+      });
+      const rejection = expect(operation).rejects.toThrow('static-serve lookup timed out');
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(31_000);
+      });
+      await rejection;
+
+      expect(findAndReservePortWithOwnership).not.toHaveBeenCalled();
+    });
+
     it('stops its temporary server when the readiness deadline expires', async () => {
       const { detectProjectType } = await import('../lib/static-server');
       const { startDevServer } = await import('../lib/project');
@@ -1134,7 +1246,7 @@ describe('useDevServer', () => {
       vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('not ready')));
       vi.useFakeTimers();
 
-      const { result } = renderHook(() => useDevServer(null));
+      const { result } = renderDevServerHook(() => useDevServer(null));
       const capture = vi.fn().mockResolvedValue(undefined);
 
       await act(async () => {
@@ -1176,7 +1288,7 @@ describe('useDevServer', () => {
 
     it('records the exit when the process dies externally; a respawn clears it', async () => {
       const captured = await mockDevServerWithExit();
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
 
       await act(async () => {
         await result.current.startServerForProject('/path/to/project', 'p', 3000, 'main');
@@ -1201,7 +1313,7 @@ describe('useDevServer', () => {
 
     it('does not record an exit for a stop Ship Studio initiated', async () => {
       const captured = await mockDevServerWithExit();
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
 
       await act(async () => {
         await result.current.startServerForProject('/path/to/project', 'p', 3000, 'main');
@@ -1218,7 +1330,7 @@ describe('useDevServer', () => {
 
     it('a restart clears the record before respawning', async () => {
       const captured = await mockDevServerWithExit();
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
 
       await act(async () => {
         await result.current.startServerForProject('/path/to/project', 'p', 3000, 'main');
@@ -1248,7 +1360,7 @@ describe('useDevServer', () => {
       );
       const stopLate = vi.fn().mockResolvedValue(undefined);
       const path = '/path/to/project';
-      const { result } = renderHook(() => useDevServer(path));
+      const { result } = renderDevServerHook(() => useDevServer(path));
 
       vi.useFakeTimers();
       try {
@@ -1298,7 +1410,7 @@ describe('useDevServer', () => {
         stop: stopHandle,
       } as never;
       const path = '/path/to/project';
-      const { result } = renderHook(() => useDevServer(path));
+      const { result } = renderDevServerHook(() => useDevServer(path));
 
       let startPromise!: Promise<unknown>;
       await act(async () => {
@@ -1338,7 +1450,7 @@ describe('useDevServer', () => {
       vi.mocked(startStaticServer).mockImplementationOnce(() => pendingStart);
 
       const path = '/path/to/static-project';
-      const { result } = renderHook(() => useDevServer(path));
+      const { result } = renderDevServerHook(() => useDevServer(path));
 
       let startPromise!: Promise<unknown>;
       await act(async () => {
@@ -1367,7 +1479,7 @@ describe('useDevServer', () => {
     });
 
     it('keeps the last-known project type so the Preview tab survives a stop', async () => {
-      const { result } = renderHook(() => useDevServer('/path/to/project'));
+      const { result } = renderDevServerHook(() => useDevServer('/path/to/project'));
 
       act(() => {
         result.current.setProjectType('nextjs');
@@ -1423,7 +1535,7 @@ describe('useDevServer', () => {
       const { detectProjectType } = await import('../lib/static-server');
       vi.mocked(detectProjectType).mockResolvedValue('nextjs');
 
-      const { result } = renderHook(() => useDevServer('/a'));
+      const { result } = renderDevServerHook(() => useDevServer('/a'));
 
       await act(async () => {
         await result.current.startServerForProject('/a', 'a', 3001, 'main');

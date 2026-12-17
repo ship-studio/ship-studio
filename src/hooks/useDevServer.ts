@@ -117,7 +117,11 @@ import {
 import { logger } from '../lib/logger';
 import { withTimeout, withTimeoutFallback } from '../lib/withTimeout';
 import { trackEvent } from '../lib/analytics';
-import { findAndReservePort, getWindowLabel, releaseReservedPort } from '../lib/window';
+import {
+  findAndReservePortWithOwnership,
+  getWindowLabel,
+  releaseReservedPort,
+} from '../lib/window';
 import type { HealthTabPanelRef } from '../components/code/HealthTabPanel';
 import { stripAnsi } from '../lib/ansi';
 import { extractAnnouncedPort, preferredPortForProject } from '../lib/ports';
@@ -179,6 +183,8 @@ interface ProjectServerState {
    *  artifacts (thumbnail capture targets the port and saves under the
    *  project — a guessed port screenshots someone else's server). */
   portKnown: boolean;
+  /** True only when this server process announced the port in its own output. */
+  portAnnounced: boolean;
   type: ProjectType;
   /** True once project-type detection has completed, including a deliberate
    *  `unknown` result. Keeps the Preview surface mounted while detection is
@@ -267,6 +273,7 @@ function makeState(): ProjectServerState {
     staticStarted: false,
     port: DEFAULT_PORT,
     portKnown: false,
+    portAnnounced: false,
     type: 'unknown',
     projectTypeResolved: false,
     customCommand: null,
@@ -495,6 +502,7 @@ export function useDevServer(currentProjectPath: string | null) {
       const s = getOrCreateState(path);
       s.port = port;
       s.portKnown = true;
+      s.portAnnounced = false;
       bump();
     },
     [bump, getOrCreateState]
@@ -636,6 +644,7 @@ export function useDevServer(currentProjectPath: string | null) {
               s.portKnown = true;
               if (projectPath === currentPathRef.current) bump();
             }
+            if (announced !== null) s.portAnnounced = true;
           }
         }
         s.outputBuffer += kept;
@@ -720,6 +729,7 @@ export function useDevServer(currentProjectPath: string | null) {
       s.suppressed = false;
       s.port = port;
       s.portKnown = true;
+      s.portAnnounced = false;
       s.projectTypeResolved = false;
       // A fresh spawn supersedes any prior death — clear the record so the
       // Preview pane doesn't keep reporting a stale "process stopped".
@@ -1252,7 +1262,18 @@ export function useDevServer(currentProjectPath: string | null) {
             remaining(),
             'Thumbnail project type lookup'
           ).catch(() => 'unknown' as ProjectType);
-          const forceStatic = await getForceStaticServe(projectPath).catch(() => false);
+          let forceStatic = false;
+          try {
+            forceStatic = await withTimeout(
+              getForceStaticServe(projectPath),
+              remaining(),
+              'Thumbnail static-serve lookup'
+            );
+          } catch {
+            if (Date.now() >= deadline) {
+              throw new Error('Thumbnail static-serve lookup timed out');
+            }
+          }
           const staticCapture =
             detectedType === 'statichtml' ||
             (forceStatic && (detectedType === 'generic' || detectedType === 'unknown'));
@@ -1269,12 +1290,13 @@ export function useDevServer(currentProjectPath: string | null) {
             if (reservedPort !== null) {
               port = reservedPort;
             } else {
-              port = await withTimeout(
-                findAndReservePort(projectPath, preferredPort),
+              const reservation = await withTimeout(
+                findAndReservePortWithOwnership(projectPath, preferredPort),
                 remaining(),
                 'Thumbnail port reservation'
               );
-              createdReservation = true;
+              port = reservation.port;
+              createdReservation = reservation.newly_reserved;
             }
           }
           const stopAfterReservation = stopPromisesRef.current.get(projectPath);
@@ -1370,7 +1392,8 @@ export function useDevServer(currentProjectPath: string | null) {
             afterProbe.portKnown &&
             afterProbe.port === port &&
             (afterProbe.handle !== null ||
-              (afterProbe.type === 'statichtml' && afterProbe.staticStarted))
+              (afterProbe.type === 'statichtml' && afterProbe.staticStarted)) &&
+            (afterProbe.staticStarted || afterProbe.portAnnounced)
           ) {
             await capture(port);
             return;
@@ -1573,6 +1596,7 @@ export function useDevServer(currentProjectPath: string | null) {
         s.healthBuffer = '';
         s.outputVersion = 0;
         s.healthVersion = 0;
+        s.portAnnounced = false;
         bump();
         await delay(500);
         if (!isCurrentRestart()) return;
