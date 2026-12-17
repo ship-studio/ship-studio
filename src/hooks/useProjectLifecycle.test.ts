@@ -317,7 +317,10 @@ describe('handleSelectProject — dev server adoption', () => {
   });
 
   it('explicitly adopts a tracked server when opening its project', async () => {
-    const params = createParams({ isServerRunning: vi.fn(() => true) });
+    const params = createParams({
+      isServerRunning: vi.fn(() => true),
+      setDevServerPort: vi.fn(),
+    });
     const { result } = renderHook(() => useProjectLifecycle(params));
 
     await act(async () => {
@@ -329,5 +332,71 @@ describe('handleSelectProject — dev server adoption', () => {
 
     expect(params.adoptServerForProject).toHaveBeenCalledWith('/x/tools');
     expect(params.startServerForProject).not.toHaveBeenCalled();
+    expect(params.setDevServerPort).not.toHaveBeenCalled();
+  });
+
+  it('does not adopt a server when navigation is superseded during settings lookup', async () => {
+    let finishSettings!: (value: boolean) => void;
+    const { getAutoAcceptMode } = await import('../lib/project');
+    vi.mocked(getAutoAcceptMode).mockImplementationOnce(
+      () => new Promise((resolve) => (finishSettings = resolve))
+    );
+    const params = createParams({ isServerRunning: vi.fn(() => true) });
+    const { result } = renderHook(() => useProjectLifecycle(params));
+
+    let opening!: Promise<void>;
+    act(() => {
+      opening = result.current.handleSelectProject(
+        { name: 'tools', path: '/x/tools', thumbnail: null },
+        { skipWorkspaceGate: true }
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    act(() => result.current.handleBackToProjects());
+    await act(async () => {
+      finishSettings(true);
+      await opening;
+    });
+
+    expect(params.adoptServerForProject).not.toHaveBeenCalled();
+  });
+
+  it('starts a server when the previously running server exits during settings lookup', async () => {
+    let finishSettings!: (value: boolean) => void;
+    let running = true;
+    const { getAutoAcceptMode } = await import('../lib/project');
+    vi.mocked(getAutoAcceptMode).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishSettings = (value) => {
+            running = false;
+            resolve(value);
+          };
+        })
+    );
+    const params = createParams({ isServerRunning: vi.fn(() => running) });
+    const { result } = renderHook(() => useProjectLifecycle(params));
+
+    let opening!: Promise<void>;
+    act(() => {
+      opening = result.current.handleSelectProject(
+        { name: 'tools', path: '/x/tools', thumbnail: null },
+        { skipWorkspaceGate: true }
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      finishSettings(true);
+      await opening;
+    });
+
+    expect(params.adoptServerForProject).not.toHaveBeenCalled();
+    expect(params.startServerForProject).toHaveBeenCalledWith('/x/tools', 'tools', 3000, 'main');
   });
 });

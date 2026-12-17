@@ -1,12 +1,17 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { EditIcon, TrashIcon, CloseIcon } from '@/components/icons';
 import { useCommands } from '../../commands/useCommands';
+import { asCommandError, formatCommandError } from '../../lib/errors';
 import { logger } from '../../lib/logger';
 import type { FolderDetails, FolderInfo } from '../../lib/folders';
 import type { DashboardProject } from '../../lib/project';
 import { useProjectBulkActions } from '../../hooks/useProjectBulkActions';
 import type { ProjectViewMode } from './ProjectGridView';
-import { describeBulkFolderEditResult, updateFoldersSequentially } from './bulkFolderEdit';
+import {
+  describeBulkFolderEditResult,
+  refreshFolders,
+  updateFoldersSequentially,
+} from './bulkFolderEdit';
 
 interface UseDashboardBulkActionsOptions<T extends DashboardProject> {
   filteredProjects: T[];
@@ -41,6 +46,7 @@ export function useDashboardBulkActions<T extends DashboardProject>({
   const clearProjectSelection = projectActions.handleClearProjectSelection;
   const [selectedFolderIds, setSelectedFolderIds] = useState<Set<string>>(() => new Set());
   const [folderEditTargets, setFolderEditTargets] = useState<FolderInfo[] | null>(null);
+  const folderRefreshPending = useRef<number | null>(null);
   const visibleFolderIds = useMemo(
     () => new Set(filteredFolders.map((folder) => folder.id)),
     [filteredFolders]
@@ -121,13 +127,33 @@ export function useDashboardBulkActions<T extends DashboardProject>({
     if (selectedFolders.length > 0) setFolderEditTargets(selectedFolders);
   }, [filteredFolders, visibleSelectedFolderIds]);
 
-  const closeFolderEdit = useCallback(() => setFolderEditTargets(null), []);
+  const closeFolderEdit = useCallback(() => {
+    folderRefreshPending.current = null;
+    setFolderEditTargets(null);
+  }, []);
 
   const saveFolderEdit = useCallback(
     async (details: FolderDetails) => {
       const targets = folderEditTargets ?? [];
-      const result = await updateFoldersSequentially(targets, details);
-      await loadFolders();
+      const pendingCount = folderRefreshPending.current;
+      const result =
+        pendingCount === null
+          ? await updateFoldersSequentially(targets, details)
+          : { updatedCount: pendingCount };
+      try {
+        await refreshFolders(loadFolders);
+        folderRefreshPending.current = null;
+      } catch (error) {
+        folderRefreshPending.current = result.errorMessage ? null : result.updatedCount;
+        const refreshErrorMessage = formatCommandError(asCommandError(error));
+        const failedResult = {
+          ...result,
+          errorMessage: result.errorMessage ?? refreshErrorMessage,
+          refreshErrorMessage,
+        };
+        showToast(describeBulkFolderEditResult(failedResult, targets.length), 'error');
+        return failedResult;
+      }
 
       const message = describeBulkFolderEditResult(result, targets.length);
       if (result.errorMessage) {

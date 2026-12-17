@@ -6,12 +6,15 @@ import { trackEvent } from '../../lib/analytics';
 import { useOptionalToast } from '../../contexts/ToastContext';
 
 interface Options {
-  loadFolders: () => Promise<void>;
+  refreshFolders: () => Promise<boolean>;
   refreshCurrentFolderMembership: () => void;
 }
 
 /** Moves a folder, refreshes the visible hierarchy, and reports failures. */
-export function useMoveDashboardFolder({ loadFolders, refreshCurrentFolderMembership }: Options) {
+export function useMoveDashboardFolder({
+  refreshFolders,
+  refreshCurrentFolderMembership,
+}: Options) {
   const { showToast } = useOptionalToast();
 
   return useCallback(
@@ -19,8 +22,21 @@ export function useMoveDashboardFolder({ loadFolders, refreshCurrentFolderMember
       try {
         await moveFolder(folderId, parentId);
         void trackEvent('folder_moved', { $screen_name: 'Dashboard' });
-        await loadFolders();
+        const refreshed = await refreshFolders();
         refreshCurrentFolderMembership();
+        if (refreshed === false) {
+          const retry = () =>
+            void refreshFolders().then((loaded) => {
+              if (loaded) refreshCurrentFolderMembership();
+              else showRefreshError();
+            });
+          const showRefreshError = () =>
+            showToast('The folder moved, but the dashboard could not refresh.', 'error', {
+              label: 'Retry refresh',
+              onClick: retry,
+            });
+          showRefreshError();
+        }
       } catch (error) {
         const message = formatCommandError(asCommandError(error));
         logger.error('Failed to move folder', { folderId, parentId, error: message });
@@ -28,6 +44,6 @@ export function useMoveDashboardFolder({ loadFolders, refreshCurrentFolderMember
         throw error;
       }
     },
-    [loadFolders, refreshCurrentFolderMembership, showToast]
+    [refreshFolders, refreshCurrentFolderMembership, showToast]
   );
 }

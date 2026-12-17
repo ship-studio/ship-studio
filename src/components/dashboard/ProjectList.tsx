@@ -33,7 +33,7 @@ import {
 } from '../../lib/errors';
 import { logger } from '../../lib/logger';
 import { trackEvent, trackError } from '../../lib/analytics';
-import { getFiledProjectPaths, getFolderProjects, moveProjectToFolder } from '../../lib/folders';
+import { getFiledProjectPaths, getFolderProjects } from '../../lib/folders';
 import type { FolderDetails, FolderInfo } from '../../lib/folders';
 import { DashboardHeader } from './DashboardHeader';
 import { DashboardSearch } from './DashboardSearch';
@@ -74,6 +74,7 @@ import { useMoveDashboardFolder } from './useMoveDashboardFolder';
 import { useDashboardBulkActions } from './useDashboardBulkActions';
 import { useDeleteDashboardFolder } from './useDeleteDashboardFolder';
 import { useDashboardFolderDetails } from './useDashboardFolderDetails';
+import { useDashboardProjectMoves } from './useDashboardProjectMoves';
 import type { ProjectViewMode } from './ProjectGridView';
 
 /** Basic project info for selection callback */
@@ -145,6 +146,7 @@ export function ProjectList({
    *  freshest path even if the user clicks fast through several cards. */
   const thumbnailInputRef = useRef<HTMLInputElement>(null);
   const thumbnailTargetPathRef = useRef<string | null>(null);
+  const thumbnailUploadVersion = useRef(new Map<string, number>());
   const { showToast } = useOptionalToast();
   // Drives a reload whenever the active workspace changes (see the load effect).
   const { activeAccount, accounts } = useActiveAccount();
@@ -158,6 +160,7 @@ export function ProjectList({
     loadError,
     loadProjects,
     loadFolders,
+    refreshFolders,
     loadAll,
   } = useProjectListData(activeAccountId);
   const hasMultipleWorkspaces = accounts.length > 1;
@@ -177,6 +180,7 @@ export function ProjectList({
     childFolders,
     folderProjectPaths,
     folderContentsLoading,
+    folderContentsError,
     navigateUp,
     refreshCurrentFolderMembership,
   } = useDashboardFolderNavigation(folders);
@@ -236,6 +240,7 @@ export function ProjectList({
   const handleRegenerateThumbnail = useCallback(
     async (projectPath: string, projectName: string) => {
       if (!onRegenerateThumbnail || regeneratingThumbnailProjectPath) return;
+      const uploadVersion = thumbnailUploadVersion.current.get(projectPath) ?? 0;
 
       try {
         const result = await onRegenerateThumbnail(projectPath, projectName);
@@ -243,7 +248,10 @@ export function ProjectList({
           showThumbnailCaptureFeedback(result, showToast);
           return;
         }
-        if (result.thumbnailData) {
+        if (
+          result.thumbnailData &&
+          uploadVersion === (thumbnailUploadVersion.current.get(projectPath) ?? 0)
+        ) {
           setProjects((previous) =>
             previous.map((project) =>
               project.path === projectPath
@@ -391,6 +399,10 @@ export function ProjectList({
       const buf = await file.arrayBuffer();
       const bytes = Array.from(new Uint8Array(buf));
       const dataUrl = await uploadProjectThumbnail(projectPath, bytes);
+      thumbnailUploadVersion.current.set(
+        projectPath,
+        (thumbnailUploadVersion.current.get(projectPath) ?? 0) + 1
+      );
       setProjects((prev) =>
         prev.map((p) =>
           p.path === projectPath
@@ -429,6 +441,12 @@ export function ProjectList({
     currentFolderId,
     loadFolders
   );
+  const { moveProject: moveDashboardProject, dropProject } = useDashboardProjectMoves({
+    loadProjects,
+    refreshFolders,
+    refreshCurrentFolderMembership,
+    showToast,
+  });
 
   const handleSaveFolder = async (name: string, details: FolderDetails) => {
     if (!renamingFolder) return;
@@ -440,51 +458,13 @@ export function ProjectList({
 
   const handleMoveProject = async (folderId: string | null) => {
     if (!moveProject) return;
-    await moveProjectToFolder(moveProject.path, folderId);
-    void trackEvent('project_moved_to_folder', { $screen_name: 'Dashboard' });
+    await moveDashboardProject(moveProject.path, folderId);
     setMoveProject(null);
     setMoveProjectFolderId(null);
-    // Refresh data without showing the full loading spinner
-    await Promise.all([loadProjects(), loadFolders()]);
-    refreshCurrentFolderMembership();
   };
 
-  const handleDropProjectIntoFolder = useCallback(
-    async (projectPath: string, folderId: string) => {
-      try {
-        await moveProjectToFolder(projectPath, folderId);
-        void trackEvent('project_moved_to_folder', { $screen_name: 'Dashboard' });
-        await Promise.all([loadProjects(), loadFolders()]);
-        refreshCurrentFolderMembership();
-      } catch (error) {
-        const message = formatCommandError(asCommandError(error));
-        logger.error('Failed to move project to folder', { projectPath, folderId, error: message });
-        showToast(`Couldn’t move project to folder: ${message}`, 'error');
-        throw error;
-      }
-    },
-    [loadFolders, loadProjects, refreshCurrentFolderMembership, showToast]
-  );
-
-  const handleDropProjectToRoot = useCallback(
-    async (projectPath: string) => {
-      try {
-        await moveProjectToFolder(projectPath, null);
-        void trackEvent('project_moved_to_folder', { $screen_name: 'Dashboard' });
-        await Promise.all([loadProjects(), loadFolders()]);
-        refreshCurrentFolderMembership();
-      } catch (error) {
-        const message = formatCommandError(asCommandError(error));
-        logger.error('Failed to move project to All Projects', { projectPath, error: message });
-        showToast(`Couldn’t move project to All Projects: ${message}`, 'error');
-        throw error;
-      }
-    },
-    [loadFolders, loadProjects, refreshCurrentFolderMembership, showToast]
-  );
-
   const handleMoveFolder = useMoveDashboardFolder({
-    loadFolders,
+    refreshFolders,
     refreshCurrentFolderMembership,
   });
   const handleOpenNewFolderModal = useCallback(() => setShowNewFolderModal(true), []);
@@ -493,10 +473,19 @@ export function ProjectList({
     currentFolderId,
     parentFolderId,
     childFolders,
+    projects: filteredProjects,
+    manualOrder,
+    sortBy,
+    regeneratingThumbnailProjectPath: regeneratingThumbnailProjectPath ?? null,
     onNavigateUp: navigateUp,
     onCreateFolder: handleOpenNewFolderModal,
     onEditFolder: setRenamingFolder,
+    onDeleteFolder: setDeleteFolderConfirm,
+    onOpenFolder: openFolder,
     onMoveFolder: handleMoveFolder,
+    onSetSortBy: setSortBy,
+    onReorderProjects: handleReorderProjects,
+    onRegenerateThumbnail: onRegenerateThumbnail ? handleRegenerateThumbnail : undefined,
   });
 
   const handleMoveProjectToWorkspace = async (accountId: string) => {
@@ -681,6 +670,8 @@ export function ProjectList({
                 currentFolder={currentFolder}
                 parentFolder={parentFolder}
                 folderContentsLoading={folderContentsLoading}
+                folderContentsError={folderContentsError}
+                onRetryFolderContents={refreshCurrentFolderMembership}
                 searchQuery={searchQuery}
                 totalCount={totalCount}
                 filteredFolders={filteredFolders}
@@ -720,8 +711,8 @@ export function ProjectList({
                 onTogglePin={onTogglePin}
                 onCreateProject={onCreateProject}
                 onReorderProjects={handleReorderProjects}
-                onDropProjectIntoFolder={handleDropProjectIntoFolder}
-                onDropProjectToRoot={handleDropProjectToRoot}
+                onDropProjectIntoFolder={(path, folderId) => dropProject(path, folderId)}
+                onDropProjectToRoot={(path) => dropProject(path, null)}
                 manualOrder={sortBy === 'manual' ? manualOrder : undefined}
                 onMoveFolder={handleMoveFolder}
               />

@@ -49,32 +49,39 @@ export function MoveFolderModal({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const newFolderInputRef = useRef<HTMLInputElement>(null);
+  const loadSession = useRef(0);
   const folderOptions = useMemo(() => flattenFolders(folders), [folders]);
+
+  const loadFolderOptions = (session: number) => {
+    setLoading(true);
+    setLoadError(null);
+    listFolders()
+      .then((folderList) => {
+        if (loadSession.current === session) setFolders(folderList);
+      })
+      .catch((err) => {
+        const message = formatCommandError(asCommandError(err));
+        logger.error('Failed to load folders', { error: message });
+        if (loadSession.current === session) setLoadError(message);
+      })
+      .finally(() => {
+        if (loadSession.current === session) setLoading(false);
+      });
+  };
 
   // Load folders when modal opens
   useEffect(() => {
     if (isOpen) {
-      let active = true;
+      const session = ++loadSession.current;
+      const sessionRef = loadSession;
       setCreatingFolder(false);
       setNewFolderName('');
       setLoadError(null);
       setActionError(null);
-      setLoading(true);
-      listFolders()
-        .then((folderList) => {
-          if (active) setFolders(folderList);
-        })
-        .catch((err) => {
-          const message = formatCommandError(asCommandError(err));
-          logger.error('Failed to load folders', { error: message });
-          if (active) setLoadError(message);
-        })
-        .finally(() => {
-          if (active) setLoading(false);
-        });
+      loadFolderOptions(session);
 
       return () => {
-        active = false;
+        if (sessionRef.current === session) sessionRef.current++;
       };
     }
   }, [isOpen]);
@@ -122,16 +129,7 @@ export function MoveFolderModal({
   };
 
   const handleRetryLoad = () => {
-    setLoading(true);
-    setLoadError(null);
-    listFolders()
-      .then(setFolders)
-      .catch((err) => {
-        const message = formatCommandError(asCommandError(err));
-        logger.error('Failed to load folders', { error: message });
-        setLoadError(message);
-      })
-      .finally(() => setLoading(false));
+    loadFolderOptions(loadSession.current);
   };
 
   return (

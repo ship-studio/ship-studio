@@ -35,10 +35,18 @@ describe('useProjectOrder', () => {
     act(() => hook.result.current.setSortBy('name'));
     expect(hook.result.current.sortBy).toBe('name');
 
-    hook.rerender({ workspace: 'workspace-a', folder: 'folder-1' });
-    expect(hook.result.current.sortBy).toBe('last_opened');
-    hook.rerender({ workspace: 'workspace-a', folder: null });
-    expect(hook.result.current.sortBy).toBe('name');
+    hook.unmount();
+    const restored = renderHook(({ workspace, folder }) => useProjectOrder(workspace, folder), {
+      initialProps: { workspace: 'workspace-a', folder: null as string | null },
+    });
+    expect(restored.result.current.sortBy).toBe('name');
+
+    restored.rerender({ workspace: 'workspace-a', folder: 'folder-1' });
+    expect(restored.result.current.sortBy).toBe('last_opened');
+    restored.rerender({ workspace: 'workspace-b', folder: 'folder-1' });
+    expect(restored.result.current.sortBy).toBe('last_opened');
+    restored.rerender({ workspace: 'workspace-a', folder: null });
+    expect(restored.result.current.sortBy).toBe('name');
   });
 
   it('keeps reordering responsive when browser storage writes fail', () => {

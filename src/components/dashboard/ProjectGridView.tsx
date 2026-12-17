@@ -33,6 +33,8 @@ export interface ProjectGridViewProps {
   currentFolder: FolderInfo | null;
   parentFolder: FolderInfo | null;
   folderContentsLoading: boolean;
+  folderContentsError?: string | null;
+  onRetryFolderContents?: () => void;
   searchQuery: string;
   totalCount: number;
   filteredFolders: FolderInfo[];
@@ -94,6 +96,8 @@ export function ProjectGridView({
   currentFolder,
   parentFolder,
   folderContentsLoading,
+  folderContentsError,
+  onRetryFolderContents,
   searchQuery,
   totalCount,
   filteredFolders,
@@ -191,6 +195,17 @@ export function ProjectGridView({
     onNavigateUp,
     onNavigateRoot,
   });
+
+  if (folderContentsError && currentFolder) {
+    return (
+      <div className="project-list-empty" role="alert">
+        <p>Couldn’t refresh this folder: {folderContentsError}</p>
+        <Button variant="secondary" onClick={onRetryFolderContents}>
+          Try again
+        </Button>
+      </div>
+    );
+  }
 
   if (
     totalCount === 0 &&
@@ -378,12 +393,12 @@ export function ProjectGridView({
                       : undefined
                   }
                   backLabel={parentFolder?.name ?? 'All Projects'}
-                  backDisabled={isNavigatingFolder}
+                  backDisabled={isNavigatingFolder && folderNavigationPhase !== 'waiting'}
                   onRename={() => onRenameFolder(folder)}
                   onDelete={() => onDeleteFolder(folder)}
                   onMoveUp={
                     !isCurrentAnchor && currentFolderId && onMoveFolder
-                      ? () => void onMoveFolder(folder.id, parentFolder?.id ?? null)
+                      ? () => void onMoveFolder(folder.id, parentFolder?.id ?? null).catch(() => {})
                       : undefined
                   }
                 />

@@ -34,6 +34,8 @@ type RectSnapshot = Pick<DOMRectReadOnly, 'left' | 'top' | 'width' | 'height'>;
 
 interface DragSession {
   path: string;
+  scopeSignature: string;
+  reorderCallback?: (orderedPaths: string[]) => void;
   name: string;
   kind: GridItemKind;
   listView: boolean;
@@ -58,6 +60,8 @@ interface DragSession {
 
 interface PointerCandidate {
   path: string;
+  scopeSignature: string;
+  reorderCallback?: (orderedPaths: string[]) => void;
   name: string;
   kind: GridItemKind;
   listView: boolean;
@@ -238,6 +242,8 @@ export function useProjectGridDrag({
     manualOrder ?? null,
   ]);
   const inputSignatureRef = useRef(inputSignature);
+  const currentInputSignatureRef = useRef(inputSignature);
+  currentInputSignatureRef.current = inputSignature;
   const visibleOrder =
     !activePath && inputSignatureRef.current !== inputSignature ? initialOrder : orderedPaths;
   const activeRef = useRef<DragSession | null>(null);
@@ -404,19 +410,6 @@ export function useProjectGridDrag({
   );
 
   useLayoutEffect(() => {
-    if (activePath || inputSignatureRef.current === inputSignature) return;
-    inputSignatureRef.current = inputSignature;
-    const next = createProjectGridOrder(
-      folders.map((folder) => folder.id),
-      projectPaths,
-      manualOrder
-    );
-    orderRef.current = next;
-    pendingFlipRects.current = null;
-    setOrderedPaths(next);
-  }, [activePath, folders, inputSignature, manualOrder, projectPaths]);
-
-  useLayoutEffect(() => {
     const before = pendingFlipRects.current;
     pendingFlipRects.current = null;
     if (!before || isReducedMotion()) return;
@@ -575,6 +568,7 @@ export function useProjectGridDrag({
       message = `${session.name} move cancelled.`,
       waitForPointerRelease = true
     ): Promise<void> => {
+      removePointerListeners();
       applyOrder(session.startOrder);
       setAnnouncement(message);
       if (waitForPointerRelease && !session.pointerReleased && session.pointerId !== undefined) {
@@ -585,8 +579,44 @@ export function useProjectGridDrag({
       await animateOverlayTo({ x: session.sourceRect.left, y: session.sourceRect.top }, 1, 1, 1);
       if (activeRef.current === session) stopSession(session);
     },
-    [animateOverlayTo, applyOrder, deferClickSuppressionExpiry, stopSession]
+    [animateOverlayTo, applyOrder, deferClickSuppressionExpiry, removePointerListeners, stopSession]
   );
+
+  useLayoutEffect(() => {
+    if (inputSignatureRef.current === inputSignature) return;
+    inputSignatureRef.current = inputSignature;
+    const candidate = candidateRef.current;
+    if (candidate) {
+      if (candidate.timer !== null) window.clearTimeout(candidate.timer);
+      candidateRef.current = null;
+      removePointerListeners();
+    }
+    const session = activeRef.current;
+    const isSettlingDrop =
+      session?.pointerReleased && (session.targetFolderId !== null || session.targetRoot);
+    if (session && !isSettlingDrop) {
+      if (!session.pointerReleased && session.pointerId !== undefined) {
+        deferClickSuppressionExpiry(session.pointerId);
+      }
+      stopSession(session);
+    }
+    const next = createProjectGridOrder(
+      folders.map((folder) => folder.id),
+      projectPaths,
+      manualOrder
+    );
+    orderRef.current = next;
+    pendingFlipRects.current = null;
+    setOrderedPaths(next);
+  }, [
+    deferClickSuppressionExpiry,
+    folders,
+    inputSignature,
+    manualOrder,
+    projectPaths,
+    removePointerListeners,
+    stopSession,
+  ]);
 
   const announceOrder = useCallback((session: DragSession) => {
     const index = orderRef.current.indexOf(session.path);
@@ -810,8 +840,15 @@ export function useProjectGridDrag({
         );
       }
       if (activeRef.current !== session) return;
+      if (
+        session.scopeSignature !== currentInputSignatureRef.current ||
+        session.reorderCallback !== onReorderRef.current
+      ) {
+        stopSession(session);
+        return;
+      }
       try {
-        onReorderRef.current?.([...orderRef.current]);
+        session.reorderCallback?.([...orderRef.current]);
         setAnnouncement(
           `${session.name} moved to position ${orderRef.current.indexOf(session.path) + 1}.`
         );
@@ -979,6 +1016,8 @@ export function useProjectGridDrag({
       const scrollContainer = findScrollContainer(candidate.grid);
       const session: DragSession = {
         path: candidate.path,
+        scopeSignature: candidate.scopeSignature,
+        reorderCallback: candidate.reorderCallback,
         name: candidate.name,
         kind: candidate.kind,
         listView: candidate.listView,
@@ -1209,6 +1248,8 @@ export function useProjectGridDrag({
       const point = { x: event.clientX, y: event.clientY };
       const candidate: PointerCandidate = {
         path,
+        scopeSignature: inputSignature,
+        reorderCallback: onReorderRef.current,
         name,
         kind,
         listView,
@@ -1229,7 +1270,7 @@ export function useProjectGridDrag({
         );
       }
     },
-    [activatePointerCandidate, installPointerListeners]
+    [activatePointerCandidate, inputSignature, installPointerListeners]
   );
 
   const beginKeyboardSession = useCallback(
@@ -1238,6 +1279,8 @@ export function useProjectGridDrag({
       const rect = source.getBoundingClientRect();
       const session: DragSession = {
         path,
+        scopeSignature: inputSignature,
+        reorderCallback: onReorderRef.current,
         name,
         kind,
         listView: source.closest('.project-table') !== null,
@@ -1260,7 +1303,7 @@ export function useProjectGridDrag({
         `${name} picked up. Use the arrow keys to move, then press Space or Enter to drop. Press Escape to cancel.`
       );
     },
-    []
+    [inputSignature]
   );
 
   const moveKeyboardSession = useCallback(
@@ -1309,9 +1352,14 @@ export function useProjectGridDrag({
       if (cancel) {
         applyOrder(session.startOrder);
         setAnnouncement(`${session.name} move cancelled.`);
-      } else if (!sameOrder(session.startOrder, orderRef.current) && onReorderRef.current) {
+      } else if (
+        session.scopeSignature === currentInputSignatureRef.current &&
+        session.reorderCallback === onReorderRef.current &&
+        !sameOrder(session.startOrder, orderRef.current) &&
+        session.reorderCallback
+      ) {
         try {
-          onReorderRef.current([...orderRef.current]);
+          session.reorderCallback([...orderRef.current]);
           setAnnouncement(
             `${session.name} moved to position ${orderRef.current.indexOf(session.path) + 1}.`
           );
@@ -1322,6 +1370,11 @@ export function useProjectGridDrag({
           applyOrder(session.startOrder);
           setAnnouncement(`Could not move ${session.name}. The original order was restored.`);
         }
+      } else if (
+        session.scopeSignature !== currentInputSignatureRef.current ||
+        session.reorderCallback !== onReorderRef.current
+      ) {
+        setAnnouncement(`${session.name} move cancelled.`);
       }
       if (activeRef.current === session) {
         activeRef.current = null;
@@ -1337,6 +1390,12 @@ export function useProjectGridDrag({
   const handleGridKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLDivElement>) => {
       if (!(event.target instanceof HTMLElement)) return;
+      const activeSession = activeRef.current;
+      if (event.key === 'Escape' && activeSession?.mode === 'keyboard') {
+        event.preventDefault();
+        finishKeyboardSession(activeSession, true);
+        return;
+      }
       const item = event.target.closest<HTMLElement>('[data-project-grid-item]');
       if (!item || event.target !== item || !event.currentTarget.contains(item)) return;
       const path = item.dataset.projectGridKey ?? item.dataset.projectGridPath;

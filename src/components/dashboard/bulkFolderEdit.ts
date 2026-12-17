@@ -1,10 +1,11 @@
 import { asCommandError, formatCommandError } from '../../lib/errors';
-import { renameFolder, type FolderDetails, type FolderInfo } from '../../lib/folders';
+import { listFolders, renameFolder, type FolderDetails, type FolderInfo } from '../../lib/folders';
 
 export interface BulkFolderEditResult {
   updatedCount: number;
   failedFolderName?: string;
   errorMessage?: string;
+  refreshErrorMessage?: string;
 }
 
 /** Apply one partial metadata update in order, retaining the first failure. */
@@ -17,7 +18,7 @@ export async function updateFoldersSequentially(
 
   for (const folder of folders) {
     try {
-      await updateFolder(folder.id, folder.name, details);
+      await updateFolder(folder.id, undefined, details);
       updatedCount += 1;
     } catch (error) {
       return {
@@ -31,11 +32,27 @@ export async function updateFoldersSequentially(
   return { updatedCount };
 }
 
+/** Refresh the dashboard list and verify the folder read was successful. */
+export async function refreshFolders(
+  refresh: () => Promise<void>,
+  verify: typeof listFolders = listFolders
+): Promise<void> {
+  await refresh();
+  await verify();
+}
+
 /** Describe a complete or partial folder edit in UI-friendly language. */
 export function describeBulkFolderEditResult(
   result: BulkFolderEditResult,
   totalCount: number
 ): string {
+  if (result.refreshErrorMessage) {
+    const updateFailure =
+      result.failedFolderName && result.errorMessage
+        ? `Updated ${result.updatedCount} of ${totalCount} folders. Couldn’t update “${result.failedFolderName}”: ${result.errorMessage}. `
+        : 'Folder changes were saved, but ';
+    return `${updateFailure}the dashboard couldn’t refresh. Retry to reload: ${result.refreshErrorMessage}`;
+  }
   if (!result.errorMessage || !result.failedFolderName) {
     return `Updated ${result.updatedCount} ${result.updatedCount === 1 ? 'folder' : 'folders'}.`;
   }

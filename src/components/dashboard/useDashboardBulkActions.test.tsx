@@ -1,9 +1,15 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { _reset, getSnapshot } from '../../commands/registry';
-import type { FolderInfo } from '../../lib/folders';
+import { listFolders, renameFolder, type FolderInfo } from '../../lib/folders';
 import type { DashboardProject } from '../../lib/project';
 import { useDashboardBulkActions } from './useDashboardBulkActions';
+
+vi.mock('../../lib/folders', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../lib/folders')>()),
+  listFolders: vi.fn(),
+  renameFolder: vi.fn(),
+}));
 
 const project: DashboardProject = {
   name: 'Alpha',
@@ -81,5 +87,39 @@ describe('useDashboardBulkActions', () => {
 
     rerender({ filteredProjects: [], filteredFolders: [] });
     await waitFor(() => expect(result.current.selectedCount).toBe(0));
+  });
+
+  it('retries a failed refresh without replaying completed folder updates', async () => {
+    const props = {
+      filteredProjects: [],
+      filteredFolders: [folder],
+      loadAll: vi.fn(async () => {}),
+      loadFolders: vi.fn(async () => {}),
+      showToast: vi.fn(),
+      viewMode: 'list' as const,
+    };
+    vi.mocked(renameFolder).mockResolvedValue(undefined);
+    vi.mocked(listFolders)
+      .mockRejectedValueOnce(new Error('folder read failed'))
+      .mockResolvedValueOnce([folder]);
+
+    const { result } = renderHook(() => useDashboardBulkActions(props));
+    act(() => {
+      result.current.handleToggleFolderSelection(folder.id);
+    });
+    act(() => result.current.beginFolderEdit());
+
+    let firstResult: Awaited<ReturnType<typeof result.current.saveFolderEdit>> | undefined;
+    await act(async () => {
+      firstResult = await result.current.saveFolderEdit({ color: 'teal' });
+    });
+    expect(firstResult?.refreshErrorMessage).toBe('folder read failed');
+    expect(renameFolder).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await result.current.saveFolderEdit({ color: 'teal' });
+    });
+    expect(renameFolder).toHaveBeenCalledTimes(1);
+    expect(listFolders).toHaveBeenCalledTimes(2);
   });
 });

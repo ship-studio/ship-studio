@@ -10,6 +10,10 @@ export function useDashboardFolderNavigation(folders: FolderInfo[]) {
   const [folderTrail, setFolderTrail] = useState<string[]>([]);
   const [membershipVersion, setMembershipVersion] = useState(0);
   const [folderMemberships, setFolderMemberships] = useState<Record<string, string[]>>({});
+  const [membershipError, setMembershipError] = useState<{
+    folderId: string;
+    message: string;
+  } | null>(null);
   const foldersRef = useRef(folders);
   useLayoutEffect(() => {
     foldersRef.current = folders;
@@ -51,8 +55,11 @@ export function useDashboardFolderNavigation(folders: FolderInfo[]) {
     [currentFolderId, folders]
   );
   const folderProjectPaths = currentFolderId ? (folderMemberships[currentFolderId] ?? []) : [];
+  const folderContentsError =
+    membershipError?.folderId === currentFolderId ? membershipError.message : null;
   const folderContentsLoading =
     currentFolderId !== null &&
+    !folderContentsError &&
     !Object.prototype.hasOwnProperty.call(folderMemberships, currentFolderId);
 
   useEffect(() => {
@@ -62,14 +69,20 @@ export function useDashboardFolderNavigation(folders: FolderInfo[]) {
     const folderId = currentFolderId;
     getFolderProjects(folderId)
       .then((projectPaths) => {
-        if (active) setFolderMemberships((current) => ({ ...current, [folderId]: projectPaths }));
+        if (active) {
+          setFolderMemberships((current) => ({ ...current, [folderId]: projectPaths }));
+          setMembershipError((current) => (current?.folderId === folderId ? null : current));
+        }
       })
       .catch((error) => {
         if (!active) return;
         const message = formatCommandError(asCommandError(error));
         logger.error('Failed to load folder contents', { folderId, error: message });
-        setFolderMemberships((current) => ({ ...current, [folderId]: [] }));
-        showToast(`Couldn’t load this folder: ${message}`, 'error');
+        setMembershipError({ folderId, message });
+        showToast(`Couldn’t refresh this folder: ${message}`, 'error', {
+          label: 'Try again',
+          onClick: () => setMembershipVersion((version) => version + 1),
+        });
       });
 
     return () => {
@@ -82,7 +95,13 @@ export function useDashboardFolderNavigation(folders: FolderInfo[]) {
   }, []);
 
   const navigateUp = useCallback(() => {
-    setFolderTrail((currentTrail) => currentTrail.slice(0, -1));
+    setFolderTrail((trail) => {
+      const folderId = trail[trail.length - 1];
+      const folder = foldersRef.current.find((candidate) => candidate.id === folderId);
+      return folder
+        ? getFolderPath(foldersRef.current, folder.parent_id ?? null).map(({ id }) => id)
+        : [];
+    });
   }, []);
 
   return {
@@ -96,6 +115,7 @@ export function useDashboardFolderNavigation(folders: FolderInfo[]) {
     childFolders,
     folderProjectPaths,
     folderContentsLoading,
+    folderContentsError,
     navigateUp,
     refreshCurrentFolderMembership,
   };

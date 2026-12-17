@@ -19,6 +19,7 @@ const mocks = vi.hoisted(() => ({
   getFolderProjects: vi.fn(),
   moveProjectToFolder: vi.fn(),
   moveFolder: vi.fn(),
+  dropSettled: vi.fn(),
   showToast: vi.fn(),
   logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() },
 }));
@@ -134,7 +135,16 @@ vi.mock('./ProjectGridView', () => ({
       )}
       {onDropProjectIntoFolder && (
         <button
-          onClick={() => void onDropProjectIntoFolder('/p/alpha', 'folder-1').catch(() => {})}
+          onClick={() =>
+            void onDropProjectIntoFolder('/p/alpha', 'folder-1').then(
+              () => {
+                mocks.dropSettled(null);
+              },
+              (error) => {
+                mocks.dropSettled(error);
+              }
+            )
+          }
         >
           Drop into folder
         </button>
@@ -163,6 +173,7 @@ describe('ProjectList loading state', () => {
     mocks.getFiledProjectPaths.mockReset().mockResolvedValue([]);
     mocks.getFolderProjects.mockReset().mockResolvedValue([]);
     mocks.moveProjectToFolder.mockReset();
+    mocks.dropSettled.mockReset();
     mocks.showToast.mockClear();
     mocks.getDashboardProjects.mockReset();
     mocks.logger.error.mockClear();
@@ -204,6 +215,8 @@ describe('ProjectList loading state', () => {
     renderList();
 
     expect(await screen.findByTestId('grid')).toHaveAttribute('data-total-count', '2');
+    expect(screen.getByTestId('grid')).toHaveTextContent('alpha');
+    expect(screen.getByTestId('grid')).not.toHaveTextContent('duplicate-5');
     expect(mocks.getProjectThumbnail.mock.calls).toEqual([['/p/alpha'], ['/p/other-alpha']]);
   });
 
@@ -314,7 +327,42 @@ describe('ProjectList loading state', () => {
         'error'
       )
     );
+    expect(mocks.dropSettled).toHaveBeenCalledWith(
+      expect.objectContaining({ message: 'folder unavailable' })
+    );
     expect(mocks.getDashboardProjects).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not show the full loading state while a drop refresh is pending', async () => {
+    let resolveRefresh!: (
+      projects: {
+        name: string;
+        path: string;
+        thumbnail: null;
+        last_opened: number;
+        is_external: boolean;
+      }[]
+    ) => void;
+    mocks.getDashboardProjects
+      .mockResolvedValueOnce([
+        { name: 'alpha', path: '/p/alpha', thumbnail: null, last_opened: 2, is_external: false },
+      ])
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRefresh = resolve;
+          })
+      );
+    mocks.moveProjectToFolder.mockResolvedValue(undefined);
+    renderList();
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Drop into folder' }));
+    await waitFor(() => expect(mocks.getDashboardProjects).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText(SPINNER_LABEL)).not.toBeInTheDocument();
+    resolveRefresh([
+      { name: 'alpha', path: '/p/alpha', thumbnail: null, last_opened: 2, is_external: false },
+    ]);
+    await waitFor(() => expect(screen.getByTestId('grid')).toHaveTextContent('alpha'));
   });
 
   it('shows a retryable error instead of an empty grid when the scan rejects', async () => {

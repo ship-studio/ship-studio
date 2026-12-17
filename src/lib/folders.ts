@@ -93,7 +93,7 @@ export async function moveFolder(folderId: string, parentId: string | null): Pro
  */
 export async function renameFolder(
   folderId: string,
-  name: string,
+  name?: string,
   details?: FolderDetails
 ): Promise<void> {
   return invoke('rename_folder', { folderId, name, details });

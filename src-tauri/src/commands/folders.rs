@@ -6,6 +6,7 @@ use crate::errors::CommandError;
 use crate::types::{Folder, FolderConfig, FolderInfo, FOLDER_CONFIG_SCHEMA_VERSION};
 use serde::Deserialize;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 const FOLDER_DESCRIPTION_MAX_LENGTH: usize = 56;
 const FOLDER_ICON_KEYS: &[&str] = &[
@@ -76,6 +77,16 @@ fn validate_folder_key(
     Ok(())
 }
 
+fn apply_folder_update(folder: &mut Folder, name: Option<String>, details: Option<FolderDetails>) {
+    if let Some(name) = name {
+        folder.name = name.trim().to_string();
+    }
+    if let Some(details) = details {
+        details.apply_to(folder);
+    }
+    folder.updated_at = now_ms();
+}
+
 // ============ Helper Functions ============
 
 /// Get the path to the global folders config file
@@ -85,6 +96,16 @@ fn get_folders_config_path() -> Result<PathBuf, String> {
         .join("ShipStudio")
         .join(".shipstudio")
         .join("folders.json"))
+}
+
+/// Serialize every folder-config read/modify/write sequence across Tauri windows.
+static FOLDER_CONFIG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn lock_folder_config() -> MutexGuard<'static, ()> {
+    FOLDER_CONFIG_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// A folder id that isn't in folders.json — typically a stale UI list after
@@ -156,6 +177,17 @@ fn load_folder_config() -> Result<FolderConfig, String> {
     serde_json::from_str(&contents).map_err(|e| format!("Failed to parse folders config: {e}"))
 }
 
+/// Read saved project membership for the blocking dashboard scan.
+pub(crate) fn read_filed_project_paths() -> Result<Vec<String>, CommandError> {
+    let _guard = lock_folder_config();
+    let config = load_folder_config()?;
+    Ok(config
+        .folders
+        .into_iter()
+        .flat_map(|folder| folder.project_paths)
+        .collect())
+}
+
 /// Save the folder config to disk
 fn save_folder_config(config: &FolderConfig) -> Result<(), String> {
     let config_path = get_folders_config_path()?;
@@ -171,8 +203,25 @@ fn save_folder_config(config: &FolderConfig) -> Result<(), String> {
     let contents = serde_json::to_string_pretty(&config)
         .map_err(|e| format!("Failed to serialize folders config: {e}"))?;
 
-    std::fs::write(&config_path, contents)
+    std::fs::write(&config_path, &contents)
         .map_err(|e| format!("Failed to write folders config: {e}"))?;
+
+    // Older builds silently discard hierarchy and appearance fields. Keep a
+    // recovery copy only once the config contains those newer fields, leaving
+    // legacy-only installs unchanged. The backup is refreshed after each save
+    // so it contains the latest names and project membership too.
+    let has_extended_data = config.folders.iter().any(|folder| {
+        folder.parent_id.is_some()
+            || folder.description.is_some()
+            || folder.icon.is_some()
+            || folder.color.is_some()
+    });
+    if has_extended_data {
+        let backup_path = config_path.with_extension("json.backup");
+        if let Err(error) = std::fs::write(&backup_path, &contents) {
+            tracing::warn!(path = %backup_path.display(), %error, "Failed to refresh folder config backup");
+        }
+    }
 
     Ok(())
 }
@@ -182,6 +231,7 @@ fn save_folder_config(config: &FolderConfig) -> Result<(), String> {
 /// if the project isn't filed in any folder. Not a Tauri command — called
 /// internally by `rename_project`.
 pub fn rename_project_path(old_path: &str, new_path: &str) -> Result<(), CommandError> {
+    let _guard = lock_folder_config();
     let mut config = load_folder_config()?;
     let mut changed = false;
     for folder in &mut config.folders {
@@ -303,6 +353,7 @@ pub async fn create_folder(
         return Err(("Folder name cannot be empty".to_string()).into());
     }
 
+    let _guard = lock_folder_config();
     let mut config = load_folder_config()?;
     validate_folder_parent(&config.folders, None, parent_id.as_deref())?;
     if let Some(details) = &mut details {
@@ -333,16 +384,20 @@ pub async fn create_folder(
 
 /// Rename an existing folder
 #[tauri::command]
-#[tracing::instrument(skip(folder_id, name, details), fields(folder_id = %folder_id, name = %name))]
+#[tracing::instrument(skip(folder_id, name, details), fields(folder_id = %folder_id, name = ?name))]
 pub async fn rename_folder(
     folder_id: String,
-    name: String,
+    name: Option<String>,
     mut details: Option<FolderDetails>,
 ) -> Result<(), CommandError> {
-    if name.trim().is_empty() {
-        return Err(("Folder name cannot be empty".to_string()).into());
+    if name.as_ref().is_some_and(|name| name.trim().is_empty()) {
+        return Err("Folder name cannot be empty".into());
+    }
+    if name.is_none() && details.is_none() {
+        return Err("Folder update requires a name or details".into());
     }
 
+    let _guard = lock_folder_config();
     let mut config = load_folder_config()?;
     if let Some(details) = &mut details {
         details.validate_and_trim()?;
@@ -354,11 +409,7 @@ pub async fn rename_folder(
         .find(|f| f.id == folder_id)
         .ok_or_else(|| folder_not_found("rename", &folder_id))?;
 
-    folder.name = name.trim().to_string();
-    if let Some(details) = details {
-        details.apply_to(folder);
-    }
-    folder.updated_at = now_ms();
+    apply_folder_update(folder, name, details);
 
     save_folder_config(&config)?;
 
@@ -369,6 +420,7 @@ pub async fn rename_folder(
 #[tauri::command]
 #[tracing::instrument(skip(folder_id), fields(folder_id = %folder_id))]
 pub async fn delete_folder(folder_id: String) -> Result<(), CommandError> {
+    let _guard = lock_folder_config();
     let mut config = load_folder_config()?;
 
     let parent_id = config
@@ -395,6 +447,7 @@ pub async fn delete_folder(folder_id: String) -> Result<(), CommandError> {
 #[tauri::command]
 #[tracing::instrument(skip(folder_id, parent_id), fields(folder_id = %folder_id, parent_id = ?parent_id))]
 pub async fn move_folder(folder_id: String, parent_id: Option<String>) -> Result<(), CommandError> {
+    let _guard = lock_folder_config();
     let mut config = load_folder_config()?;
     validate_folder_parent(&config.folders, Some(&folder_id), parent_id.as_deref())?;
 
@@ -417,6 +470,7 @@ pub async fn move_project_to_folder(
     project_path: String,
     folder_id: Option<String>,
 ) -> Result<(), CommandError> {
+    let _guard = lock_folder_config();
     let mut config = load_folder_config()?;
 
     // Remove the project from all folders first
@@ -445,14 +499,7 @@ pub async fn move_project_to_folder(
 #[tauri::command]
 #[tracing::instrument]
 pub async fn get_filed_project_paths() -> Result<Vec<String>, CommandError> {
-    let config = load_folder_config()?;
-
-    let mut paths = Vec::new();
-    for folder in config.folders {
-        paths.extend(folder.project_paths);
-    }
-
-    Ok(paths)
+    read_filed_project_paths()
 }
 
 /// Get projects in a specific folder
@@ -481,7 +528,10 @@ pub async fn get_folder(folder_id: String) -> Result<Option<Folder>, CommandErro
 
 #[cfg(test)]
 mod tests {
-    use super::{folder_not_found, promote_child_folders, validate_folder_parent, FolderDetails};
+    use super::{
+        apply_folder_update, folder_not_found, promote_child_folders, validate_folder_parent,
+        FolderDetails,
+    };
     use crate::types::Folder;
 
     fn folder(id: &str, parent_id: Option<&str>) -> Folder {
@@ -557,6 +607,19 @@ mod tests {
         assert!(cleared.description.as_ref().is_some_and(Option::is_none));
         assert!(cleared.icon.as_ref().is_some_and(Option::is_none));
         assert!(cleared.color.as_ref().is_some_and(Option::is_none));
+    }
+
+    #[test]
+    fn details_only_folder_update_keeps_the_current_name() {
+        let mut folder = folder("f-1", None);
+        folder.name = "Renamed in another window".into();
+        let details: FolderDetails =
+            serde_json::from_str(r#"{"color":"teal"}"#).expect("details parse");
+
+        apply_folder_update(&mut folder, None, Some(details));
+
+        assert_eq!(folder.name, "Renamed in another window");
+        assert_eq!(folder.color.as_deref(), Some("teal"));
     }
 
     #[test]

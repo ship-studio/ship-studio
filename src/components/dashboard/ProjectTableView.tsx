@@ -186,7 +186,7 @@ export function ProjectTableView({
               ref={selectAllRef}
               type="checkbox"
               checked={allVisibleSelected}
-              disabled={projects.length + selectableFolderCount === 0}
+              disabled={isNavigatingFolder || projects.length + selectableFolderCount === 0}
               onChange={(event) => onSelectAllVisible(event.target.checked)}
             />
           </label>
@@ -372,7 +372,9 @@ export function ProjectTableView({
                     {currentFolderId && onMoveFolder && (
                       <DropdownItem
                         icon={<ArrowUpIcon size={14} />}
-                        onSelect={() => void onMoveFolder(folder.id, parentFolder?.id ?? null)}
+                        onSelect={() =>
+                          void onMoveFolder(folder.id, parentFolder?.id ?? null).catch(() => {})
+                        }
                       >
                         Move up one level
                       </DropdownItem>
@@ -514,14 +516,15 @@ export function ProjectTableView({
           </div>
         );
       })}
-      {(items.length === 0 ||
-        (currentFolder && items.length === 1 && items[0]?.kind === 'folder')) && (
-        <div className="project-table-empty" role="status">
-          {searchQuery
-            ? 'No items found. Try a different search term.'
-            : 'This folder is empty. Move projects here or create a new project.'}
-        </div>
-      )}
+      {!isNavigatingFolder &&
+        (items.length === 0 ||
+          (currentFolder && items.length === 1 && items[0]?.kind === 'folder')) && (
+          <div className="project-table-empty" role="status">
+            {searchQuery
+              ? 'No items found. Try a different search term.'
+              : 'This folder is empty. Move projects here or create a new project.'}
+          </div>
+        )}
     </div>
   );
 }

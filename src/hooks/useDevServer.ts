@@ -42,6 +42,7 @@ import {
   getDevServerPort,
   setCustomDevCommand as setCustomDevCommandApi,
   getWorkspaceSubpath,
+  detectWorkspaces,
   resolveWorkspacePath,
   checkDependenciesInstalled,
   getForceStaticServe,
@@ -68,6 +69,36 @@ async function resolveDevServerCwd(projectPath: string): Promise<string> {
     }
     return projectPath;
   }
+}
+
+async function resolveThumbnailDevServerCwd(projectPath: string): Promise<string> {
+  let subpath: string | null;
+  try {
+    subpath = await getWorkspaceSubpath(projectPath);
+  } catch {
+    throw new Error(
+      'Could not resolve this project’s workspace. Open the project and pick a workspace before generating its thumbnail.'
+    );
+  }
+
+  // An empty string is the explicit monorepo-root choice from the picker;
+  // only null means no workspace has been selected yet.
+  if (subpath !== null) return resolveWorkspacePath(projectPath, subpath);
+
+  let workspaces;
+  try {
+    workspaces = await detectWorkspaces(projectPath);
+  } catch {
+    throw new Error(
+      'Could not resolve this project’s workspace. Open the project and pick a workspace before generating its thumbnail.'
+    );
+  }
+  if (workspaces.length > 0) {
+    throw new Error(
+      'This project has multiple workspaces. Open the project and pick a workspace before generating its thumbnail.'
+    );
+  }
+  return projectPath;
 }
 import {
   detectProjectType,
@@ -197,6 +228,7 @@ interface ThumbnailServerOwner {
   generation: number;
   instanceId: number | null;
   adopted: boolean;
+  reservationOwned: boolean;
 }
 
 const DEFAULT_PORT = 3000;
@@ -660,7 +692,14 @@ export function useDevServer(currentProjectPath: string | null) {
   // ───────────── Lifecycle ─────────────
 
   const startServerForProject = useCallback(
-    async (projectPath: string, projectName: string, port: number, windowLabel: string) => {
+    async (
+      projectPath: string,
+      projectName: string,
+      port: number,
+      windowLabel: string,
+      requireWorkspaceSelection = false,
+      resolvedCwd?: string
+    ) => {
       const pendingStop = stopPromisesRef.current.get(projectPath);
       if (pendingStop) await pendingStop;
       const s = getOrCreateState(projectPath);
@@ -688,7 +727,11 @@ export function useDevServer(currentProjectPath: string | null) {
 
       // For monorepo projects, dev server / project-type detection should run
       // against the picked workspace subdir. Git/PR ops still use the repo root.
-      const cwd = await resolveDevServerCwd(projectPath);
+      const cwd =
+        resolvedCwd ??
+        (requireWorkspaceSelection
+          ? await resolveThumbnailDevServerCwd(projectPath)
+          : await resolveDevServerCwd(projectPath));
       if (!isCurrentStart()) return s.type;
       if (cwd !== projectPath) {
         logger.info('[OpenProject] Using workspace subpath as dev server cwd', {
@@ -1063,6 +1106,9 @@ export function useDevServer(currentProjectPath: string | null) {
       if (existingStop) return existingStop;
       const s = statesRef.current.get(targetPath);
       if (!s) return Promise.resolve();
+      const thumbnailOwner = thumbnailOwnersRef.current.get(targetPath);
+      const ownsTemporaryReservation =
+        thumbnailOwner?.state === s && thumbnailOwner.reservationOwned && !thumbnailOwner.adopted;
 
       // Invalidate pending detection/spawn work synchronously. A restart for
       // this path waits on the stop promise below, so it cannot race teardown.
@@ -1123,6 +1169,20 @@ export function useDevServer(currentProjectPath: string | null) {
           packageDevCommand: s.packageDevCommand,
         });
         if (statesRef.current.get(targetPath) === s) statesRef.current.delete(targetPath);
+        if (
+          thumbnailOwner?.state === s &&
+          thumbnailOwnersRef.current.get(targetPath) === thumbnailOwner &&
+          !statesRef.current.has(targetPath)
+        ) {
+          if (ownsTemporaryReservation) {
+            await releaseReservedPort(targetPath).catch(() => {
+              // Temporary thumbnail reservations are best-effort cleanup.
+            });
+          }
+          if (thumbnailOwnersRef.current.get(targetPath) === thumbnailOwner) {
+            thumbnailOwnersRef.current.delete(targetPath);
+          }
+        }
         bumpServerLifecycle();
         bump();
       })();
@@ -1155,6 +1215,7 @@ export function useDevServer(currentProjectPath: string | null) {
           await withTimeout(pendingStop, remaining(), 'Thumbnail server lifecycle');
         }
         let state = statesRef.current.get(projectPath) ?? null;
+        let thumbnailCwd: string | undefined;
         const isManagedOrStarting = (candidate: ProjectServerState | null) =>
           !!candidate &&
           (candidate.starting ||
@@ -1162,6 +1223,15 @@ export function useDevServer(currentProjectPath: string | null) {
             (candidate.type === 'statichtml' && candidate.staticStarted));
 
         if (!isManagedOrStarting(state)) {
+          // Resolve the workspace before reserving a port or starting anything.
+          // A thumbnail must never silently serve a monorepo's root when the
+          // user has not chosen a workspace.
+          thumbnailCwd = await withTimeout(
+            resolveThumbnailDevServerCwd(projectPath),
+            remaining(),
+            'Thumbnail workspace lookup'
+          );
+
           let preferredPort = preferredPortForProject(projectPath);
           try {
             const configuredPort = await withTimeout(
@@ -1177,22 +1247,36 @@ export function useDevServer(currentProjectPath: string | null) {
           }
 
           const windowLabel = getWindowLabel();
-          const reservedPort = await withTimeout(
-            invoke<number | null>('get_reserved_port_for_window', {
-              windowLabel,
-              projectPath,
-            }),
-            Math.min(2_000, remaining()),
-            'Thumbnail port lookup'
-          );
-          const port =
-            reservedPort ??
-            (await withTimeout(
-              findAndReservePort(projectPath, preferredPort),
-              remaining(),
-              'Thumbnail port reservation'
-            ));
-          createdReservation = reservedPort == null;
+          const detectedType = await withTimeout(
+            detectProjectType(projectPath),
+            remaining(),
+            'Thumbnail project type lookup'
+          ).catch(() => 'unknown' as ProjectType);
+          const forceStatic = await getForceStaticServe(projectPath).catch(() => false);
+          const staticCapture =
+            detectedType === 'statichtml' ||
+            (forceStatic && (detectedType === 'generic' || detectedType === 'unknown'));
+          let port = preferredPort;
+          if (!staticCapture) {
+            const reservedPort = await withTimeout(
+              invoke<number | null>('get_reserved_port_for_window', {
+                windowLabel,
+                projectPath,
+              }),
+              Math.min(2_000, remaining()),
+              'Thumbnail port lookup'
+            );
+            if (reservedPort !== null) {
+              port = reservedPort;
+            } else {
+              port = await withTimeout(
+                findAndReservePort(projectPath, preferredPort),
+                remaining(),
+                'Thumbnail port reservation'
+              );
+              createdReservation = true;
+            }
+          }
           const stopAfterReservation = stopPromisesRef.current.get(projectPath);
           if (stopAfterReservation) {
             await withTimeout(stopAfterReservation, remaining(), 'Thumbnail server lifecycle');
@@ -1205,7 +1289,9 @@ export function useDevServer(currentProjectPath: string | null) {
               projectPath,
               projectName,
               port,
-              getWindowLabel()
+              windowLabel,
+              true,
+              thumbnailCwd
             );
             state = statesRef.current.get(projectPath) ?? null;
             if (!state) throw new Error('Dev server state was not created');
@@ -1215,6 +1301,7 @@ export function useDevServer(currentProjectPath: string | null) {
               generation: state.startGeneration,
               instanceId: null,
               adopted: false,
+              reservationOwned: createdReservation,
             };
             thumbnailOwnersRef.current.set(projectPath, owner);
             void startPromise.catch((error) => {
@@ -1297,13 +1384,11 @@ export function useDevServer(currentProjectPath: string | null) {
         );
       } finally {
         if (owner && thumbnailOwnersRef.current.get(projectPath) === owner) {
-          thumbnailOwnersRef.current.delete(projectPath);
           const current = statesRef.current.get(projectPath);
           const stillOwned =
             !owner.adopted &&
             current === owner.state &&
-            current.startGeneration === owner.generation &&
-            (owner.instanceId === null || current.serverInstanceId === owner.instanceId);
+            current.startGeneration === owner.generation;
           if (stillOwned && current) {
             const hasServerResource =
               current.handle !== null || current.staticStarted || current.inFlightStart !== null;
@@ -1330,21 +1415,33 @@ export function useDevServer(currentProjectPath: string | null) {
               }
               bumpServerLifecycle();
               bump();
+              if (owner.reservationOwned && !owner.adopted) {
+                await releaseReservedPort(projectPath).catch(() => {
+                  // Temporary thumbnail reservations are best-effort cleanup.
+                });
+              }
+              if (thumbnailOwnersRef.current.get(projectPath) === owner) {
+                thumbnailOwnersRef.current.delete(projectPath);
+              }
             }
-            const afterCleanup = statesRef.current.get(projectPath);
-            const reservationStillOwned =
-              (afterCleanup === undefined ||
-                (afterCleanup === owner.state &&
-                  afterCleanup.startGeneration === owner.generation &&
-                  afterCleanup.handle === null &&
-                  !afterCleanup.staticStarted &&
-                  afterCleanup.inFlightStart === null)) &&
-              !owner.adopted;
-            if (createdReservation && reservationStillOwned) {
-              await releaseReservedPort(projectPath).catch(() => {
-                // Releasing a temporary thumbnail reservation is best-effort.
-              });
+          } else {
+            // stopServer owns teardown and reservation release once it has
+            // entered its lifecycle lock. Keep the ownership record available
+            // until that (possibly slow) stop actually completes.
+            if (
+              !stopPromisesRef.current.has(projectPath) &&
+              thumbnailOwnersRef.current.get(projectPath) === owner
+            ) {
+              thumbnailOwnersRef.current.delete(projectPath);
             }
+          }
+        } else if (createdReservation && !owner) {
+          // Reservation succeeded, but setup failed before a temporary server
+          // owner could be recorded. Do not release a reservation now used by
+          // a managed server.
+          const current = statesRef.current.get(projectPath);
+          if (!current || (!current.handle && !current.staticStarted && !current.starting)) {
+            await releaseReservedPort(projectPath).catch(() => undefined);
           }
         }
       }
@@ -1356,9 +1453,17 @@ export function useDevServer(currentProjectPath: string | null) {
   // Preview. Used when background persistence is disabled.
   const stopAllServersExcept = useCallback(
     async (projectPathToKeep: string | null) => {
-      const paths = Array.from(statesRef.current.keys()).filter(
-        (path) => path !== projectPathToKeep
-      );
+      const paths = Array.from(statesRef.current.keys()).filter((path) => {
+        if (path === projectPathToKeep) return false;
+        const state = statesRef.current.get(path);
+        const owner = thumbnailOwnersRef.current.get(path);
+        const isUnadoptedThumbnailOwner =
+          !!state &&
+          owner?.state === state &&
+          owner.generation === state.startGeneration &&
+          !owner.adopted;
+        return !isUnadoptedThumbnailOwner;
+      });
       await Promise.allSettled(paths.map((path) => stopServer(path)));
     },
     [stopServer]

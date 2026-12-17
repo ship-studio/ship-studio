@@ -85,4 +85,32 @@ describe('MoveFolderModal', () => {
 
     await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
   });
+
+  it('ignores a retry failure from a previous open session', async () => {
+    const user = userEvent.setup();
+    let rejectRetry!: (error: Error) => void;
+    mocks.listFolders
+      .mockRejectedValueOnce(new Error('initial failure'))
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectRetry = reject;
+          })
+      )
+      .mockResolvedValueOnce([]);
+    const props = {
+      onClose: vi.fn(),
+      onSelect: vi.fn(),
+      projectName: 'Alpha',
+      currentFolderId: null,
+    };
+    const { rerender } = render(<MoveFolderModal {...props} isOpen />);
+
+    await user.click(await screen.findByRole('button', { name: 'Try again' }));
+    rerender(<MoveFolderModal {...props} isOpen={false} />);
+    rerender(<MoveFolderModal {...props} isOpen />);
+    expect(await screen.findByRole('button', { name: /No Folder/ })).toBeInTheDocument();
+    rejectRetry(new Error('stale retry failure'));
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+  });
 });

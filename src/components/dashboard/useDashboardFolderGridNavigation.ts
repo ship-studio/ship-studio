@@ -28,6 +28,10 @@ interface UseDashboardFolderGridNavigationOptions {
   onNavigateRoot: () => void;
 }
 
+function readTransition(ref: { current: NavigationTransition | null }) {
+  return ref.current;
+}
+
 function prefersReducedMotion(): boolean {
   return (
     typeof window !== 'undefined' &&
@@ -228,15 +232,23 @@ export function useDashboardFolderGridNavigation({
         })
       );
 
-      const latest = transitionRef.current as NavigationTransition | null;
-      if (latest?.id === current.id) updateTransition({ ...latest, phase: 'waiting' });
+      if (readTransition(transitionRef)?.id === current.id) {
+        updateTransition({ ...current, phase: 'waiting' });
+      }
     },
     [gridRef, items, onOpenFolder, updateTransition, viewMode]
   );
 
   const navigateTo = useCallback(
     async (destination: 'parent' | 'root') => {
-      if (!currentFolderId || transitionRef.current) return;
+      if (!currentFolderId) return;
+      const pending = transitionRef.current;
+      if (pending?.kind === 'enter' && pending.phase === 'waiting') {
+        updateTransition(null);
+        (destination === 'root' ? onNavigateRoot : onNavigateUp)();
+        return;
+      }
+      if (pending) return;
       const grid = gridRef.current;
       const anchor = findFolderElement(grid, currentFolderId);
       if (!grid || !anchor) {
@@ -292,10 +304,11 @@ export function useDashboardFolderGridNavigation({
         })
       );
 
-      const latest = transitionRef.current as NavigationTransition | null;
-      if (latest?.id === current.id) {
-        updateTransition({ ...latest, phase: 'waiting' });
+      if (transitionRef.current?.id === current.id && currentFolderId === current.folderId) {
+        updateTransition({ ...current, phase: 'waiting' });
         (destination === 'root' ? onNavigateRoot : onNavigateUp)();
+      } else if (transitionRef.current?.id === current.id) {
+        updateTransition(null);
       }
     },
     [currentFolderId, gridRef, items, onNavigateRoot, onNavigateUp, updateTransition, viewMode]

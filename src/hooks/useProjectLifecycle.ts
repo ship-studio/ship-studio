@@ -96,7 +96,8 @@ export interface UseProjectLifecycleParams {
     projectPath: string,
     projectName: string,
     port: number,
-    windowLabel: string
+    windowLabel: string,
+    requireWorkspaceSelection?: boolean
   ) => Promise<ProjectType>;
   isServerRunning: (projectPath: string) => boolean;
   adoptServerForProject: (projectPath: string) => void;
@@ -407,10 +408,7 @@ export function useProjectLifecycle({
     // survive project/view changes. Pinning only persists a project in the
     // sidebar across launches.
     const outgoingProjectPath = currentProject?.path ?? null;
-    const incomingAlreadyRunning = isServerRunning(project.path);
-    const incomingStartInFlight = isServerStarting(project.path);
-    const reuseIncomingServer = incomingAlreadyRunning || incomingStartInFlight;
-    if (reuseIncomingServer) adoptServerForProject(project.path);
+    let reuseIncomingServer = false;
 
     // Save the OUTGOING project's terminal state before we clobber it. This
     // is what lets switching A → B → A restore A's tab layout and resume
@@ -463,6 +461,13 @@ export function useProjectLifecycle({
       openingProjectPathRef.current = null;
       return;
     }
+
+    // Commit adoption only after this navigation still owns the workspace
+    // transition. The server may have exited while settings were loading, so
+    // re-read lifecycle state here and let the normal startup path restart it.
+    reuseIncomingServer =
+      isServerRunning(project.path) || Boolean(isServerStarting?.(project.path));
+    if (reuseIncomingServer) adoptServerForProject(project.path);
 
     // ─── IMMEDIATE: Show workspace right away ───
     // We always land in the workspace view so WorkspaceView stays mounted
@@ -690,7 +695,7 @@ export function useProjectLifecycle({
     logger.info(
       `[OpenProject] Step 4: Reserved port ${port}${reuseIncomingServer ? ' (reuse)' : ' (killed orphans)'} - ${Math.round(performance.now() - stepStart)}ms`
     );
-    setDevServerPort(port, project.path);
+    if (!reuseIncomingServer) setDevServerPort(port, project.path);
 
     // Step 5 (fetch auto-accept) used to live here, but the value was
     // already applied synchronously from `project.auto_accept_mode`

@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useProjectGridDrag } from './useProjectGridDrag';
 
@@ -7,9 +8,11 @@ const paths = ['/projects/alpha', '/projects/beta'];
 function DragGrid({
   onOpen,
   onReorder,
+  projectPaths: gridPaths = paths,
 }: {
   onOpen?: () => void;
   onReorder?: (paths: string[]) => void;
+  projectPaths?: string[];
 }) {
   const {
     activePath,
@@ -20,7 +23,7 @@ function DragGrid({
     onGridLostPointerCapture,
     onGridPointerDown,
   } = useProjectGridDrag({
-    projectPaths: paths,
+    projectPaths: gridPaths,
     canReorder: true,
     canDropIntoFolder: false,
     onReorderProjects: onReorder,
@@ -473,6 +476,138 @@ describe('useProjectGridDrag pointer lifecycle', () => {
 
     await waitFor(() => expect(screen.getByTestId('active-path')).toBeEmptyDOMElement());
   });
+
+  it('does not commit a reorder after the grid scope changes during settlement', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const onReorder = vi.fn();
+    const view = render(<DragGrid onReorder={onReorder} />);
+    const grid = screen.getByTestId('grid');
+    setGridRects(grid, grid.querySelectorAll('[data-project-grid-item]'));
+
+    act(() => {
+      pointer(grid.querySelectorAll('[data-project-grid-item]')[0], 'pointerdown', 10, 10);
+      pointer(window, 'pointermove', 16, 10);
+      pointer(window, 'pointermove', 150, 10);
+      pointer(window, 'pointerup', 150, 10);
+    });
+
+    view.rerender(<DragGrid projectPaths={['/projects/other']} onReorder={onReorder} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(64);
+    });
+
+    expect(onReorder).not.toHaveBeenCalled();
+    expect(screen.getByTestId('active-path')).toBeEmptyDOMElement();
+  });
+
+  it('keeps a released folder drop alive when its callback refreshes the item list', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let finishDrop: (() => void) | undefined;
+    function DropGrid() {
+      const [projectPaths, setProjectPaths] = useState(paths);
+      const { activePath, gridRef, orderedPaths, onGridPointerDown } = useProjectGridDrag({
+        projectPaths,
+        folders: [{ id: 'destination', name: 'Destination' }],
+        canReorder: true,
+        canDropIntoFolder: true,
+        onDropProjectIntoFolder: async (path) => {
+          setProjectPaths((current) => current.filter((item) => item !== path));
+          await new Promise<void>((resolve) => {
+            finishDrop = resolve;
+          });
+        },
+      });
+      return (
+        <div ref={gridRef} data-testid="grid" onPointerDown={onGridPointerDown}>
+          {orderedPaths.map((key) => {
+            const folder = key === 'folder:destination';
+            return (
+              <div
+                key={key}
+                data-project-grid-item="true"
+                data-project-grid-key={key}
+                data-project-grid-kind={folder ? 'folder' : 'project'}
+                data-project-grid-name={key}
+                data-project-grid-folder={folder ? 'true' : undefined}
+                data-project-grid-folder-id={folder ? 'destination' : undefined}
+                data-project-grid-folder-name={folder ? 'Destination' : undefined}
+              />
+            );
+          })}
+          <output data-testid="active-path">{activePath}</output>
+        </div>
+      );
+    }
+
+    render(<DropGrid />);
+    const grid = screen.getByTestId('grid');
+    const items = grid.querySelectorAll('[data-project-grid-item]');
+    setGridRects(grid, items);
+    const source = grid.querySelector('[data-project-grid-key="/projects/alpha"]')!;
+    setRect(source, 120, 0);
+
+    await act(async () => {
+      pointer(source, 'pointerdown', 130, 50);
+      pointer(window, 'pointermove', 136, 50);
+      await vi.advanceTimersByTimeAsync(16);
+      pointer(window, 'pointermove', 50, 50);
+      await vi.advanceTimersByTimeAsync(16);
+      pointer(window, 'pointerup', 50, 50);
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId('active-path')).toHaveTextContent('/projects/alpha');
+    act(() => finishDrop?.());
+    await act(async () => vi.runOnlyPendingTimersAsync());
+    expect(screen.getByTestId('active-path')).toBeEmptyDOMElement();
+  });
+
+  it('does not commit through a new scope callback when item data is unchanged', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const sourceScopeReorder = vi.fn();
+    const nextScopeReorder = vi.fn();
+    const view = render(<DragGrid onReorder={sourceScopeReorder} />);
+    const grid = screen.getByTestId('grid');
+    setGridRects(grid, grid.querySelectorAll('[data-project-grid-item]'));
+
+    act(() => {
+      pointer(grid.querySelectorAll('[data-project-grid-item]')[0], 'pointerdown', 10, 10);
+      pointer(window, 'pointermove', 16, 10);
+      pointer(window, 'pointermove', 150, 10);
+      pointer(window, 'pointerup', 150, 10);
+    });
+
+    view.rerender(<DragGrid onReorder={nextScopeReorder} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(64);
+    });
+
+    expect(sourceScopeReorder).not.toHaveBeenCalled();
+    expect(nextScopeReorder).not.toHaveBeenCalled();
+  });
+
+  it('detaches drop listeners on Escape while preserving click suppression', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const onOpen = vi.fn();
+    const onReorder = vi.fn();
+    const view = render(<DragGrid onOpen={onOpen} onReorder={onReorder} />);
+    const grid = screen.getByTestId('grid');
+    const firstCard = grid.querySelector('[data-project-grid-item]')!;
+    setGridRects(grid, grid.querySelectorAll('[data-project-grid-item]'));
+
+    act(() => {
+      pointer(firstCard, 'pointerdown', 10, 10);
+      pointer(window, 'pointermove', 16, 10);
+      pointer(window, 'pointermove', 150, 10);
+      fireEvent.keyDown(window, { key: 'Escape' });
+      pointer(window, 'pointerup', 150, 10);
+      fireEvent.click(firstCard);
+    });
+
+    expect(onReorder).not.toHaveBeenCalled();
+    expect(onOpen).not.toHaveBeenCalled();
+    view.unmount();
+  });
 });
 
 describe('useProjectGridDrag keyboard sorting', () => {
@@ -486,5 +621,42 @@ describe('useProjectGridDrag keyboard sorting', () => {
     fireEvent.keyDown(firstCard, { key: 'Enter' });
 
     expect(onReorder).toHaveBeenCalledWith([paths[1], paths[0]]);
+  });
+
+  it('cancels with Escape after focus moves to an item child', () => {
+    function KeyboardGrid() {
+      const { activePath, gridRef, orderedPaths, onGridKeyDown } = useProjectGridDrag({
+        projectPaths: paths,
+        canReorder: true,
+        canDropIntoFolder: false,
+      });
+      return (
+        <div ref={gridRef} onKeyDown={onGridKeyDown}>
+          {orderedPaths.map((path) => (
+            <div
+              key={path}
+              data-project-grid-item="true"
+              data-project-grid-key={path}
+              data-project-grid-name={path}
+              tabIndex={0}
+            >
+              <button type="button">Open</button>
+            </div>
+          ))}
+          <output data-testid="active-path">{activePath}</output>
+        </div>
+      );
+    }
+
+    const { container } = render(<KeyboardGrid />);
+    const items = container.querySelectorAll<HTMLElement>('[data-project-grid-item]');
+    fireEvent.keyDown(items[0], { key: ' ' });
+    expect(screen.getByTestId('active-path')).toHaveTextContent(paths[0]);
+
+    fireEvent.keyDown(items[0].querySelector('button')!, { key: 'Escape' });
+
+    expect(screen.getByTestId('active-path')).toBeEmptyDOMElement();
+    fireEvent.keyDown(items[1], { key: ' ' });
+    expect(screen.getByTestId('active-path')).toHaveTextContent(paths[1]);
   });
 });

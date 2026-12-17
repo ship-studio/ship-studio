@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { FolderDetails, FolderInfo } from '../../lib/folders';
-import { describeBulkFolderEditResult, updateFoldersSequentially } from './bulkFolderEdit';
+import {
+  describeBulkFolderEditResult,
+  refreshFolders,
+  updateFoldersSequentially,
+} from './bulkFolderEdit';
 
 const folder = (id: string): FolderInfo => ({
   id,
@@ -15,9 +19,9 @@ describe('updateFoldersSequentially', () => {
   it('keeps folder names and updates each selected folder in sequence', async () => {
     const order: string[] = [];
     let releaseFirst!: () => void;
-    const updateFolder = vi.fn((id: string, name: string, details?: FolderDetails) => {
+    const updateFolder = vi.fn((id: string, name?: string, details?: FolderDetails) => {
       order.push(id);
-      expect(name).toBe(`Folder ${id}`);
+      expect(name).toBeUndefined();
       expect(details).toEqual({ color: 'teal' });
       if (id === 'one') {
         return new Promise<void>((resolve) => {
@@ -42,7 +46,7 @@ describe('updateFoldersSequentially', () => {
 
   it('stops at the first failure and reports the completed prefix', async () => {
     const updateFolder = vi
-      .fn<(id: string, name: string, details?: FolderDetails) => Promise<void>>()
+      .fn<(id: string, name?: string, details?: FolderDetails) => Promise<void>>()
       .mockResolvedValueOnce(undefined)
       .mockRejectedValueOnce(new Error('folder is locked'));
 
@@ -61,5 +65,32 @@ describe('updateFoldersSequentially', () => {
     expect(describeBulkFolderEditResult(result, 3)).toBe(
       'Updated 1 of 3 folders. Couldn’t update “Folder two”: folder is locked'
     );
+  });
+});
+
+describe('refreshFolders', () => {
+  it('runs the dashboard refresh and verifies that the folder read succeeded', async () => {
+    const order: string[] = [];
+
+    await refreshFolders(
+      () => {
+        order.push('refresh');
+        return Promise.resolve();
+      },
+      () => {
+        order.push('verify');
+        return Promise.resolve([]);
+      }
+    );
+
+    expect(order).toEqual(['refresh', 'verify']);
+  });
+
+  it('propagates a failed verification so a caller can retry only the refresh', async () => {
+    const error = new Error('folder read failed');
+    const refresh = vi.fn(() => Promise.resolve());
+
+    await expect(refreshFolders(refresh, () => Promise.reject(error))).rejects.toBe(error);
+    expect(refresh).toHaveBeenCalledOnce();
   });
 });
