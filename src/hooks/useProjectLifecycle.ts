@@ -99,6 +99,7 @@ export interface UseProjectLifecycleParams {
     windowLabel: string
   ) => Promise<ProjectType>;
   isServerRunning: (projectPath: string) => boolean;
+  adoptServerForProject: (projectPath: string) => void;
   /** True while detection or a spawn is already in flight for this project. */
   isServerStarting?: (projectPath: string) => boolean;
   restartDevServer: (projectPath: string, portOverride?: number) => Promise<void>;
@@ -148,6 +149,7 @@ export function useProjectLifecycle({
   setDevServerPort,
   startServerForProject,
   isServerRunning,
+  adoptServerForProject,
   isServerStarting = () => false,
   restartDevServer,
   clearNeedsInstall,
@@ -408,6 +410,7 @@ export function useProjectLifecycle({
     const incomingAlreadyRunning = isServerRunning(project.path);
     const incomingStartInFlight = isServerStarting(project.path);
     const reuseIncomingServer = incomingAlreadyRunning || incomingStartInFlight;
+    if (reuseIncomingServer) adoptServerForProject(project.path);
 
     // Save the OUTGOING project's terminal state before we clobber it. This
     // is what lets switching A → B → A restore A's tab layout and resume

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none">
+  <path
+    d="M 8 0 H 29 C 32 0 33 2.5 35 4 Q 37 6 40 6 H 92 C 97 6 100 9 100 14 V 92 C 100 97 97 100 92 100 H 8 C 3 100 0 97 0 92 V 8 C 0 3 3 0 8 0 Z"
+    fill="none"
+    stroke="#fff"
+    vector-effect="non-scaling-stroke"
+  />
+</svg>

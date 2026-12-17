@@ -111,7 +111,6 @@ function App({ initialProjectPath }: AppProps) {
     document.addEventListener('contextmenu', suppressNativeContextMenu, true);
     return () => document.removeEventListener('contextmenu', suppressNativeContextMenu, true);
   }, []);
-
   return (
     <TooltipProvider>
       <ToastProvider>
@@ -129,7 +128,6 @@ function App({ initialProjectPath }: AppProps) {
     </TooltipProvider>
   );
 }
-
 function AppContents({ initialProjectPath }: AppProps) {
   const [view, setView] = useState<AppView>('loading');
   const keepDevServersRunning = useKeepDevServersRunning();
@@ -160,14 +158,9 @@ function AppContents({ initialProjectPath }: AppProps) {
     }
   }, [view, currentProject, setPaletteContext]);
 
-  // Top-level pageviews. Per-step Onboarding pageviews are fired by
-  // OnboardingScreen so we don't double-up on entry. Workspace fires its
-  // own tab-specific pageviews from useWorkspaceLayout.
+  // Only Dashboard is tracked here; Onboarding and Workspace track themselves.
   useEffect(() => {
     if (view === 'projects') trackPageview('Dashboard');
-    // 'loading', 'project-loading', 'onboarding', and 'workspace' are
-    // intentionally not tracked here — they're either transient or
-    // handled by the screen itself.
   }, [view]);
 
   // Install app-lifecycle tracking once (focus/blur, idle, OS close). The
@@ -258,6 +251,8 @@ function AppContents({ initialProjectPath }: AppProps) {
     handleHealthOutput,
     handleRestartDevServer: restartDevServer,
     startServerForProject,
+    withThumbnailServer,
+    adoptServerForProject,
     serverLifecycleVersion,
     stopServer,
     stopAllServersExcept,
@@ -284,7 +279,6 @@ function AppContents({ initialProjectPath }: AppProps) {
         // Ignore errors during cleanup
       }
     };
-
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, [stopAllServers]);
@@ -316,6 +310,7 @@ function AppContents({ initialProjectPath }: AppProps) {
   // Screenshot management
   const {
     isCapturing,
+    regeneratingThumbnailProjectPath,
     isCropMode,
     setIsCropMode,
     isCropCapturing,
@@ -330,6 +325,7 @@ function AppContents({ initialProjectPath }: AppProps) {
     handleCropComplete,
     handleCropCancel,
     handlePreviewReady: onPreviewReady,
+    regenerateProjectThumbnail,
     showThumbnailConsent,
     resolveThumbnailConsent,
     dismissThumbnailConsent,
@@ -337,11 +333,11 @@ function AppContents({ initialProjectPath }: AppProps) {
     clearScreenshotInterval,
   } = useScreenshotManagement({
     previewRef,
-    // Thumbnail capture must only ever target a port that provably belongs
-    // to the current project — null (skip) beats the 3000 fallback here.
+    // A null port skips capture when it cannot be tied to this project.
     devServerPort: knownDevServerPort,
     pasteToActiveTerminal,
     currentProjectPathRef,
+    withThumbnailServer,
   });
 
   // Workspace layout
@@ -478,6 +474,7 @@ function AppContents({ initialProjectPath }: AppProps) {
     setDevServerPort,
     startServerForProject,
     isServerRunning,
+    adoptServerForProject,
     isServerStarting,
     restartDevServer,
     clearNeedsInstall,
@@ -500,7 +497,6 @@ function AppContents({ initialProjectPath }: AppProps) {
     clearBranchState,
     checkPluginSuggestion,
   });
-
   useDevServerRetention({
     keepDevServersRunning,
     view,
@@ -611,6 +607,8 @@ function AppContents({ initialProjectPath }: AppProps) {
     handleStartDevServer,
     handleStopDevServer,
     isDevServerRunning: isServerRunning,
+    regenerateProjectThumbnail,
+    regeneratingThumbnailProjectPath,
     isEducationMode,
     setIsEducationMode,
     compactWorkspaceToolbarEnabled,
@@ -1251,6 +1249,8 @@ function AppContents({ initialProjectPath }: AppProps) {
     pinnedSet: pinnedProjects.pinnedSet,
     onTogglePin: (path: string, pinned: boolean) => void handleTogglePin(path, pinned),
     onSwitchAccount: openAccountSelect,
+    onRegenerateThumbnail: regenerateProjectThumbnail,
+    regeneratingThumbnailProjectPath,
   };
 
   const workspaceViewProps = {

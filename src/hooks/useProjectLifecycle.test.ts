@@ -159,6 +159,7 @@ function createParams(overrides?: Partial<UseProjectLifecycleParams>): UseProjec
     setDevServerPort: vi.fn(),
     startServerForProject: vi.fn().mockResolvedValue('nextjs'),
     isServerRunning: vi.fn(() => false),
+    adoptServerForProject: vi.fn(),
     restartDevServer: vi.fn().mockResolvedValue(undefined),
     clearNeedsInstall: vi.fn(),
     pasteToActiveTerminal: vi.fn(),
@@ -367,5 +368,27 @@ describe('handleSelectProject — leaving mid-open (stuck spinner)', () => {
     const views = vi.mocked(params.setView).mock.calls.map(([v]) => v);
     expect(views[views.length - 1]).toBe('projects');
     expect(views.slice(views.lastIndexOf('projects'))).not.toContain('workspace');
+  });
+});
+
+describe('handleSelectProject — dev server adoption', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(invoke).mockResolvedValue(undefined);
+  });
+
+  it('explicitly adopts a tracked server when opening its project', async () => {
+    const params = createParams({ isServerRunning: vi.fn(() => true) });
+    const { result } = renderHook(() => useProjectLifecycle(params));
+
+    await act(async () => {
+      await result.current.handleSelectProject(
+        { name: 'tools', path: '/x/tools', thumbnail: null },
+        { skipWorkspaceGate: true }
+      );
+    });
+
+    expect(params.adoptServerForProject).toHaveBeenCalledWith('/x/tools');
+    expect(params.startServerForProject).not.toHaveBeenCalled();
   });
 });

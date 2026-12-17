@@ -1,25 +1,47 @@
-/**
- * Folder breadcrumb shown above ProjectList when the user has drilled into
- * a folder. Tiny leaf component extracted from ProjectList during Block 7
- * of the DX refactor.
- */
+/** Breadcrumb path shown while navigating a nested dashboard folder. */
 
-import { ArrowLeftIcon } from '@/components/icons';
+import { Fragment } from 'react';
+import type { FolderInfo } from '../../lib/folders';
+import {
+  Breadcrumb,
+  BreadcrumbItem,
+  BreadcrumbLink,
+  BreadcrumbList,
+  BreadcrumbPage,
+  BreadcrumbSeparator,
+} from '../primitives/Breadcrumb';
 
 interface FolderBreadcrumbProps {
-  folderName: string;
-  onBack: () => void;
+  folderPath: FolderInfo[];
+  onNavigate: (folderId: string | null) => void;
 }
 
-export function FolderBreadcrumb({ folderName, onBack }: FolderBreadcrumbProps) {
+export function FolderBreadcrumb({ folderPath, onNavigate }: FolderBreadcrumbProps) {
   return (
-    <div className="folder-breadcrumb">
-      <button className="folder-breadcrumb-back text-style-control" onClick={onBack}>
-        <ArrowLeftIcon size={14} />
-        All Projects
-      </button>
-      <span className="folder-breadcrumb-separator text-style-control">/</span>
-      <span className="folder-breadcrumb-current text-style-h4">{folderName}</span>
-    </div>
+    <Breadcrumb aria-label="Folder breadcrumb" className="folder-breadcrumb">
+      <BreadcrumbList>
+        <BreadcrumbItem>
+          <BreadcrumbLink onClick={() => onNavigate(null)}>All Projects</BreadcrumbLink>
+        </BreadcrumbItem>
+        {folderPath.map((folder, index) => {
+          const isCurrentFolder = index === folderPath.length - 1;
+
+          return (
+            <Fragment key={folder.id}>
+              <BreadcrumbSeparator />
+              <BreadcrumbItem>
+                {isCurrentFolder ? (
+                  <BreadcrumbPage aria-current="page">{folder.name}</BreadcrumbPage>
+                ) : (
+                  <BreadcrumbLink onClick={() => onNavigate(folder.id)}>
+                    {folder.name}
+                  </BreadcrumbLink>
+                )}
+              </BreadcrumbItem>
+            </Fragment>
+          );
+        })}
+      </BreadcrumbList>
+    </Breadcrumb>
   );
 }

@@ -2,6 +2,12 @@
 /* Component contracts: stable owner-specific dimensions and component recipes. */
 
 :root {
+  --folder-card-hinge-perspective: 840px;
+  --folder-card-glass-blur: var(--space-02);
+  --folder-card-border-width: var(--stroke-1);
+  --folder-card-print-shadow: 0 var(--spacing-tight) var(--spacing-md) var(--color-black-o38);
+  --folder-card-menu-letter-spacing: var(--tracking-04);
+
   --size-control-standard: 30px;
   --size-control-large: 36px;
   --size-control-medium: 24px;

@@ -105,6 +105,7 @@
 @import './features/dashboard/main.css';
 @import './features/dashboard/projects.css';
 @import './features/dashboard/folders.css';
+@import './features/dashboard/folder-modal.css';
 @import './features/dashboard/move-folder.css';
 @import './features/branches/main.css';
 @import './features/branches/pr-list.css';

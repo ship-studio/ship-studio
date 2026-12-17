@@ -580,10 +580,9 @@ export function SettingsModal({
                   <div className="settings-row-info">
                     <span className="settings-row-label">Project thumbnails</span>
                     <span className="settings-row-description">
-                      Automatically screenshot the preview to show project thumbnails on the
-                      dashboard. On macOS this may require Screen Recording permission — allow Ship
-                      Studio under System Settings → Privacy &amp; Security → Screen Recording, then
-                      turn this back on.
+                      Ship Studio loads a fresh desktop view of each project&rsquo;s homepage in the
+                      background, saves the thumbnail locally in the project, and refreshes it after
+                      edits. No Screen Recording permission is needed.
                     </span>
                   </div>
                   <button

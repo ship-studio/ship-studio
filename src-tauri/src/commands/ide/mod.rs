@@ -4,20 +4,24 @@
 //!
 //! Organized into submodules:
 //! - `preview` — preview webview creation, navigation, resize, scroll, and JS evaluation
+//! - `project_changes` — lightweight project file fingerprints for thumbnail freshness
 //! - `screenshots` — project thumbnails, Playwright captures, image comparison, cropping, and stitching
 
 mod external_preview;
 mod preview;
+mod project_changes;
 mod screenshots;
 
 pub use external_preview::*;
 pub use preview::*;
+pub use project_changes::*;
 pub use screenshots::*;
 
 use crate::errors::CommandError;
 use crate::types::{BrowserInfo, IdeAvailability};
 use crate::utils::{create_command, validate_project_path};
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "windows")]
+use std::path::PathBuf;
 
 /// Browser configurations for macOS
 /// Tuple: (id, display_name, app_path)
@@ -62,73 +66,13 @@ fn find_windows_browser(relative_path: &str) -> Option<PathBuf> {
         std::env::var("LOCALAPPDATA").ok(),
     ]
     .iter()
-    .filter_map(|base| base.as_ref().map(|b| PathBuf::from(b).join(relative_path)))
+    .filter_map(|base| {
+        base.as_ref()
+            .map(|base| PathBuf::from(base).join(relative_path))
+    })
     .collect();
 
-    candidates.into_iter().find(|p| p.exists())
-}
-
-/// Find a Chromium-based browser for headless screenshots (cross-platform).
-pub(crate) fn find_chromium_browser() -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        // Brave and Arc are Chromium-based and drive the same --headless=new
-        // screenshot flags; the Windows list below already includes Brave. A
-        // user with only Brave/Arc installed had no working thumbnail fallback
-        // (issues #262/#263). Per-user ~/Applications installs count too.
-        let mac_paths = [
-            "Google Chrome.app/Contents/MacOS/Google Chrome",
-            "Chromium.app/Contents/MacOS/Chromium",
-            "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-            "Brave Browser.app/Contents/MacOS/Brave Browser",
-            "Arc.app/Contents/MacOS/Arc",
-        ];
-        let mut roots = vec![PathBuf::from("/Applications")];
-        if let Some(home) = dirs::home_dir() {
-            roots.push(home.join("Applications"));
-        }
-        roots
-            .iter()
-            .flat_map(|root| mac_paths.iter().map(move |p| root.join(p)))
-            .find(|p| p.exists())
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let chromium_hints = [
-            r"Google\Chrome\Application\chrome.exe",
-            r"Microsoft\Edge\Application\msedge.exe",
-            r"BraveSoftware\Brave-Browser\Application\brave.exe",
-        ];
-        chromium_hints
-            .iter()
-            .find_map(|hint| find_windows_browser(hint))
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        // Linux: check PATH
-        which::which("google-chrome")
-            .or_else(|_| which::which("chromium"))
-            .or_else(|_| which::which("microsoft-edge"))
-            .ok()
-    }
-}
-
-/// Resize a PNG image to the given width (preserving aspect ratio) using the `image` crate.
-pub(crate) fn resize_thumbnail_image(path: &Path, target_width: u32) {
-    if let Ok(img) = image::open(path) {
-        if img.width() > target_width {
-            let aspect = img.height() as f64 / img.width() as f64;
-            let target_height = (target_width as f64 * aspect) as u32;
-            let resized = img.resize(
-                target_width,
-                target_height,
-                image::imageops::FilterType::Lanczos3,
-            );
-            let _ = resized.save(path);
-        }
-    }
+    candidates.into_iter().find(|path| path.exists())
 }
 
 #[tauri::command]

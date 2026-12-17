@@ -122,6 +122,7 @@ export const baseCommands: CommandMap = {
   // `null` is the real third state here: never asked. The toggle then reflects
   // default-on, and the explainer runs before the first capture.
   get_thumbnails_enabled: null,
+  get_project_change_fingerprint: 'harness-fingerprint',
   get_projects_root: `${HARNESS_ROOT}`,
   is_custom_projects_root: false,
   check_ide_availability: { vscode: true, cursor: false },

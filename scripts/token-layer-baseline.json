@@ -796,9 +796,21 @@
     },
     {
       "path": "src/styles/features/dashboard/folders.css",
-      "token": "--transition",
-      "count": 8,
-      "reason": "Transitional migration-alias consumer; replace with the canonical semantic role."
+      "token": "--color-white",
+      "count": 4,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/dashboard/folders.css",
+      "token": "--font-size-12",
+      "count": 1,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/dashboard/folders.css",
+      "token": "--stroke-1",
+      "count": 1,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
     },
     {
       "path": "src/styles/features/dashboard/main.css",
@@ -865,6 +877,36 @@
       "token": "--transition",
       "count": 4,
       "reason": "Transitional migration-alias consumer; replace with the canonical semantic role."
+    },
+    {
+      "path": "src/styles/features/dashboard/project-grid-drag.css",
+      "token": "--duration-fast",
+      "count": 1,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/dashboard/project-grid-drag.css",
+      "token": "--ease-standard",
+      "count": 1,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/dashboard/project-grid-drag.css",
+      "token": "--font-weight-semibold",
+      "count": 1,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/dashboard/project-grid-drag.css",
+      "token": "--stroke-1",
+      "count": 4,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/dashboard/projects.css",
+      "token": "--font-weight-semibold",
+      "count": 1,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
     },
     {
       "path": "src/styles/features/dashboard/projects.css",
@@ -1199,7 +1241,19 @@
     {
       "path": "src/styles/features/project-grid.css",
       "token": "--font-size-12",
-      "count": 2,
+      "count": 3,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/project-grid.css",
+      "token": "--font-weight-medium",
+      "count": 1,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/project-grid.css",
+      "token": "--font-weight-regular",
+      "count": 1,
       "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
     },
     {
@@ -1216,15 +1270,33 @@
     },
     {
       "path": "src/styles/features/project-grid.css",
+      "token": "--radius-2",
+      "count": 2,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/project-grid.css",
       "token": "--radius-full",
       "count": 1,
       "reason": "Transitional migration-alias consumer; replace with the canonical semantic role."
     },
     {
       "path": "src/styles/features/project-grid.css",
-      "token": "--transition",
-      "count": 6,
-      "reason": "Transitional migration-alias consumer; replace with the canonical semantic role."
+      "token": "--space-02",
+      "count": 2,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/project-grid.css",
+      "token": "--space-12",
+      "count": 2,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
+    },
+    {
+      "path": "src/styles/features/project-grid.css",
+      "token": "--stroke-1",
+      "count": 2,
+      "reason": "Transitional primitive consumer; replace with an owner-appropriate semantic or component role."
     },
     {
       "path": "src/styles/features/project-list.css",

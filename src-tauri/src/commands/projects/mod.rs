@@ -41,6 +41,7 @@ use crate::utils::{
 };
 use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -486,6 +487,7 @@ pub async fn list_projects() -> Result<Vec<ProjectInfo>, CommandError> {
     }
 
     let mut projects = Vec::new();
+    let mut seen_paths = HashSet::new();
     let entries = read_projects_dir(&shipstudio_dir)?;
 
     for entry in entries {
@@ -498,6 +500,9 @@ pub async fn list_projects() -> Result<Vec<ProjectInfo>, CommandError> {
         let path = entry.path();
         if is_valid_project(&path) {
             let canonical = canonical_or_original(&path);
+            if !seen_paths.insert(canonical.clone()) {
+                continue;
+            }
             if removed_projects.contains_path(&canonical) {
                 warn_project_excluded(&path, "listed in removed-projects.json registry");
                 continue;
@@ -545,6 +550,10 @@ pub async fn list_projects() -> Result<Vec<ProjectInfo>, CommandError> {
         for ext in &ext_config.projects {
             let ext_path = std::path::Path::new(&ext.path);
             if ext_path.exists() && is_valid_project(ext_path) {
+                let canonical = canonical_or_original(ext_path);
+                if !seen_paths.insert(canonical) {
+                    continue;
+                }
                 let name = ext_path
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
@@ -649,6 +658,7 @@ fn collect_dashboard_projects(
 ) -> Result<(Vec<DashboardProject>, Vec<PathBuf>), CommandError> {
     let mut projects = Vec::new();
     let mut scan_paths: Vec<PathBuf> = Vec::new();
+    let mut seen_paths = HashSet::new();
 
     if !root.exists() {
         return Ok((projects, scan_paths));
@@ -664,6 +674,9 @@ fn collect_dashboard_projects(
         let path = entry.path();
         if is_valid_project(&path) {
             let canonical = canonical_or_original(&path);
+            if !seen_paths.insert(canonical.clone()) {
+                continue;
+            }
             if inputs.removed_projects.contains_path(&canonical) {
                 warn_project_excluded(&path, "listed in removed-projects.json registry");
                 continue;
@@ -687,6 +700,10 @@ fn collect_dashboard_projects(
     // Append external projects
     for path in &inputs.external_paths {
         if path.exists() && is_valid_project(path) {
+            let canonical = canonical_or_original(path);
+            if !seen_paths.insert(canonical) {
+                continue;
+            }
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -2365,6 +2382,46 @@ mod scan_tests {
         );
         assert_eq!(projects[0].last_opened, Some(2_000));
         assert_eq!(projects[2].last_opened, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_deduplicates_managed_and_external_paths_by_canonical_identity() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("managed");
+        let external_root = tmp.path().join("external");
+        std::fs::create_dir_all(&root).expect("managed root");
+        std::fs::create_dir_all(&external_root).expect("external root");
+
+        let managed = root.join("Vinyl Alliance");
+        let distinct_same_name = external_root.join("Vinyl Alliance");
+        make_synthetic_project(&managed, Some(10), None);
+        make_synthetic_project(&distinct_same_name, Some(20), None);
+
+        let alias = external_root.join("managed-alias");
+        std::os::unix::fs::symlink(&managed, &alias).expect("project alias");
+
+        let mut inputs = empty_inputs();
+        inputs.external_paths = vec![alias.clone(), managed.clone(), distinct_same_name.clone()];
+        let (projects, scan_paths) =
+            collect_dashboard_projects(&root, &inputs).expect("collect projects");
+
+        assert_eq!(projects.len(), 2);
+        assert_eq!(scan_paths.len(), 2);
+        assert_eq!(
+            projects
+                .iter()
+                .filter(|p| p.name == "Vinyl Alliance")
+                .count(),
+            2
+        );
+        assert_eq!(
+            projects.iter().filter(|p| p.is_external).count(),
+            1,
+            "the managed path and its symlink alias should produce only the managed row"
+        );
+        assert!(scan_paths.iter().any(|path| path == &managed));
+        assert!(scan_paths.iter().any(|path| path == &distinct_same_name));
     }
 
     #[test]
