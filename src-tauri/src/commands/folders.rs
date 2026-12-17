@@ -108,6 +108,37 @@ fn lock_folder_config() -> MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Resolve path aliases to one stable folder membership without rewriting the
+/// saved config. The first occurrence in config order owns a canonical project.
+fn effective_folder_project_paths(folders: &[Folder]) -> Vec<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
+    folders
+        .iter()
+        .map(|folder| {
+            folder
+                .project_paths
+                .iter()
+                .filter(|path| {
+                    let canonical =
+                        dunce::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+                    seen.insert(canonical)
+                })
+                .cloned()
+                .collect()
+        })
+        .collect()
+}
+
+fn remove_project_aliases(folders: &mut [Folder], project_path: &str) {
+    let canonical =
+        dunce::canonicalize(project_path).unwrap_or_else(|_| PathBuf::from(project_path));
+    for folder in folders {
+        folder.project_paths.retain(|path| {
+            dunce::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path)) != canonical
+        });
+    }
+}
+
 /// A folder id that isn't in folders.json — typically a stale UI list after
 /// the folder was deleted from another window. Names the operation and the id:
 /// a bare "Folder not found" from four call sites collapsed every report onto
@@ -181,10 +212,9 @@ fn load_folder_config() -> Result<FolderConfig, String> {
 pub(crate) fn read_filed_project_paths() -> Result<Vec<String>, CommandError> {
     let _guard = lock_folder_config();
     let config = load_folder_config()?;
-    Ok(config
-        .folders
+    Ok(effective_folder_project_paths(&config.folders)
         .into_iter()
-        .flat_map(|folder| folder.project_paths)
+        .flatten()
         .collect())
 }
 
@@ -312,10 +342,10 @@ pub async fn list_folders() -> Result<Vec<FolderInfo>, CommandError> {
 
     let mut folder_infos = Vec::new();
 
-    for folder in config.folders {
+    let effective_paths = effective_folder_project_paths(&config.folders);
+    for (folder, project_paths) in config.folders.into_iter().zip(effective_paths) {
         // Load up to 4 thumbnails for preview
-        let preview_thumbnails: Vec<Option<String>> = folder
-            .project_paths
+        let preview_thumbnails: Vec<Option<String>> = project_paths
             .iter()
             .filter_map(|path| load_thumbnail_base64(path))
             .take(4)
@@ -329,7 +359,7 @@ pub async fn list_folders() -> Result<Vec<FolderInfo>, CommandError> {
             description: folder.description,
             icon: folder.icon,
             color: folder.color,
-            project_count: folder.project_paths.len() as u32,
+            project_count: project_paths.len() as u32,
             preview_thumbnails,
             updated_at: folder.updated_at,
         });
@@ -473,10 +503,9 @@ pub async fn move_project_to_folder(
     let _guard = lock_folder_config();
     let mut config = load_folder_config()?;
 
-    // Remove the project from all folders first
-    for folder in &mut config.folders {
-        folder.project_paths.retain(|p| p != &project_path);
-    }
+    // Remove every saved alias for this project before assigning its new
+    // membership. This also makes a move to root clear conflicting aliases.
+    remove_project_aliases(&mut config.folders, &project_path);
 
     // If a folder_id is provided, add the project to that folder
     if let Some(id) = folder_id {
@@ -508,13 +537,14 @@ pub async fn get_filed_project_paths() -> Result<Vec<String>, CommandError> {
 pub async fn get_folder_projects(folder_id: String) -> Result<Vec<String>, CommandError> {
     let config = load_folder_config()?;
 
-    let folder = config
+    let index = config
         .folders
         .iter()
-        .find(|f| f.id == folder_id)
+        .position(|folder| folder.id == folder_id)
         .ok_or_else(|| folder_not_found("list projects", &folder_id))?;
 
-    Ok(folder.project_paths.clone())
+    let effective_paths = effective_folder_project_paths(&config.folders);
+    Ok(effective_paths[index].clone())
 }
 
 /// Get folder details by ID
@@ -529,8 +559,8 @@ pub async fn get_folder(folder_id: String) -> Result<Option<Folder>, CommandErro
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_folder_update, folder_not_found, promote_child_folders, validate_folder_parent,
-        FolderDetails,
+        apply_folder_update, effective_folder_project_paths, folder_not_found,
+        promote_child_folders, remove_project_aliases, validate_folder_parent, FolderDetails,
     };
     use crate::types::Folder;
 
@@ -586,6 +616,38 @@ mod tests {
         assert_eq!(folders[0].parent_id.as_deref(), Some("parent"));
         assert_eq!(folders[1].parent_id.as_deref(), Some("parent"));
         assert_eq!(folders[1].updated_at, 42);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_aliases_have_one_stable_membership_and_moves_clear_them_all() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path().join("project");
+        std::fs::create_dir(&project).expect("project");
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&project, &alias).expect("alias");
+
+        let mut first = folder("first", None);
+        first
+            .project_paths
+            .push(alias.to_string_lossy().into_owned());
+        let mut second = folder("second", None);
+        second
+            .project_paths
+            .push(project.to_string_lossy().into_owned());
+        let mut folders = vec![first, second];
+
+        let effective = effective_folder_project_paths(&folders);
+        assert_eq!(effective[0], vec![alias.to_string_lossy().into_owned()]);
+        assert!(effective[1].is_empty());
+        assert_eq!(
+            folders[1].project_paths.len(),
+            1,
+            "saved config is preserved"
+        );
+
+        remove_project_aliases(&mut folders, &project.to_string_lossy());
+        assert!(folders.iter().all(|folder| folder.project_paths.is_empty()));
     }
 
     #[test]

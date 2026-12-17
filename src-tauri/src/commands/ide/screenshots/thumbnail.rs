@@ -200,7 +200,16 @@ fn save_thumbnail_candidate(
 
 /// Validate and publish a browser capture while preserving any existing image
 /// on failure or if a custom-thumbnail lock was set while the browser ran.
-fn publish_captured_thumbnail(project: &Path, capture_path: &Path) -> Result<String, CommandError> {
+#[derive(serde::Serialize)]
+pub struct ThumbnailPublication {
+    path: String,
+    published: bool,
+}
+
+fn publish_captured_thumbnail(
+    project: &Path,
+    capture_path: &Path,
+) -> Result<ThumbnailPublication, CommandError> {
     let shipstudio_dir = project.join(".shipstudio");
     let thumbnail_path = shipstudio_dir.join("thumbnail.png");
     let captured_image = image::open(capture_path).map_err(|error| {
@@ -218,10 +227,16 @@ fn publish_captured_thumbnail(project: &Path, capture_path: &Path) -> Result<Str
         tracing::info!(
             "Skipping automatic thumbnail publish; custom thumbnail was set during capture"
         );
-        return Ok(thumbnail_path.to_string_lossy().to_string());
+        return Ok(ThumbnailPublication {
+            path: thumbnail_path.to_string_lossy().to_string(),
+            published: false,
+        });
     }
     replace_thumbnail_file(&candidate, &thumbnail_path)?;
-    Ok(thumbnail_path.to_string_lossy().to_string())
+    Ok(ThumbnailPublication {
+        path: thumbnail_path.to_string_lossy().to_string(),
+        published: true,
+    })
 }
 
 #[tauri::command]
@@ -229,7 +244,7 @@ fn publish_captured_thumbnail(project: &Path, capture_path: &Path) -> Result<Str
 pub async fn capture_project_thumbnail(
     project_path: String,
     url: String,
-) -> Result<String, CommandError> {
+) -> Result<ThumbnailPublication, CommandError> {
     let project = validate_project_path(&project_path)?;
 
     let Some(_claim) = CaptureClaim::try_new(&project) else {
@@ -241,7 +256,10 @@ pub async fn capture_project_thumbnail(
     let thumbnail_path = project.join(".shipstudio").join("thumbnail.png");
     if is_thumbnail_locked(&project)? {
         tracing::info!("Skipping auto-capture; custom thumbnail in place");
-        return Ok(thumbnail_path.to_string_lossy().to_string());
+        return Ok(ThumbnailPublication {
+            path: thumbnail_path.to_string_lossy().to_string(),
+            published: false,
+        });
     }
 
     if !super::dev_server_listening_with_retry(&url).await {
@@ -342,15 +360,23 @@ pub async fn upload_project_thumbnail(
     } else {
         ProjectMetadata::default()
     };
+    let previous_custom_thumbnail = metadata.custom_thumbnail;
     metadata.custom_thumbnail = Some(true);
     metadata.schema_version = PROJECT_METADATA_SCHEMA_VERSION;
-    // classify_fs_error routing: TCC/access-denied/read-only failures
-    // classify Expected instead of paging telemetry (issue #625).
     crate::commands::projects::save_project_metadata(&project, &metadata)?;
 
-    // Record the lock before publishing the image. If the final file move
-    // fails, the previous thumbnail is still present and remains protected.
-    replace_thumbnail_file(&candidate, &thumbnail_path)?;
+    if let Err(publish_error) = replace_thumbnail_file(&candidate, &thumbnail_path) {
+        metadata.custom_thumbnail = previous_custom_thumbnail;
+        if let Err(rollback_error) =
+            crate::commands::projects::save_project_metadata(&project, &metadata)
+        {
+            tracing::error!(
+                error = %rollback_error,
+                "Failed to restore custom-thumbnail metadata after upload publish failure"
+            );
+        }
+        return Err(publish_error);
+    }
 
     let bytes = std::fs::read(&thumbnail_path).map_err(|e| {
         crate::utils::classify_fs_error("read this project's thumbnail", &thumbnail_path, &e)
@@ -408,8 +434,46 @@ mod thumbnail_readiness_tests {
         content_image().save(&capture_path).unwrap();
 
         let result = publish_captured_thumbnail(project.path(), &capture_path).unwrap();
-        assert_eq!(result, thumbnail_path.to_string_lossy().to_string());
+        assert_eq!(result.path, thumbnail_path.to_string_lossy().to_string());
+        assert!(!result.published);
         assert_eq!(std::fs::read(thumbnail_path).unwrap(), b"user thumbnail");
+    }
+
+    #[tokio::test]
+    async fn failed_upload_publish_restores_previous_custom_thumbnail_flag() {
+        use std::io::Cursor;
+
+        let project = tempfile::tempdir().unwrap();
+        let shipstudio_dir = project.path().join(".shipstudio");
+        std::fs::create_dir_all(&shipstudio_dir).unwrap();
+        let thumbnail_path = shipstudio_dir.join("thumbnail.png");
+        std::fs::create_dir(&thumbnail_path).unwrap();
+
+        let mut metadata = ProjectMetadata::default();
+        metadata.custom_thumbnail = Some(false);
+        crate::commands::projects::save_project_metadata(project.path(), &metadata).unwrap();
+
+        let mut image_data = Cursor::new(Vec::new());
+        content_image()
+            .write_to(&mut image_data, image::ImageFormat::Png)
+            .unwrap();
+
+        let result = upload_project_thumbnail(
+            project.path().to_string_lossy().into_owned(),
+            image_data.into_inner(),
+        )
+        .await;
+
+        assert!(result.is_err(), "publishing over a directory must fail");
+        let written: ProjectMetadata = serde_json::from_str(
+            &std::fs::read_to_string(shipstudio_dir.join("project.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(written.custom_thumbnail, Some(false));
+        assert!(
+            thumbnail_path.is_dir(),
+            "failed publish must retain destination"
+        );
     }
 
     #[test]

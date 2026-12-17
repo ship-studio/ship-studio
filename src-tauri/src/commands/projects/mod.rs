@@ -616,7 +616,8 @@ struct DashboardScanInputs {
     active_account_id: String,
     accounts: Vec<crate::types::Account>,
     removed_projects: RemovedProjectsConfig,
-    /// Exact aliases saved in folder membership, used to choose a duplicate row.
+    /// Effective aliases selected by folder-config order, used to choose the
+    /// dashboard row representing each canonical project.
     filed_paths: HashSet<String>,
     /// Registered external project directories, in registry order.
     external_paths: Vec<PathBuf>,

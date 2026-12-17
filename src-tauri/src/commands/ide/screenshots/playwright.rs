@@ -667,7 +667,7 @@ pub(super) async fn capture_thumbnail_with_playwright(
             .unwrap_or("page quality check failed")
             .trim();
         return Err(CommandError::expected(format!(
-            "The project homepage wasn't ready for a thumbnail ({reason}). The previous thumbnail was kept; capture will retry automatically."
+            "The project homepage wasn't ready for a thumbnail ({reason}). The previous thumbnail was kept."
         )));
     }
 
@@ -721,6 +721,15 @@ const { chromium } = require('playwright');
                     rect.left < innerWidth && rect.top < innerHeight;
             };
 
+            const mainScrollContainer = () => {
+                const candidates = [...document.querySelectorAll('body, body *')].filter((element) => {
+                    const style = getComputedStyle(element);
+                    return /(auto|scroll)/.test(style.overflowY) && element.scrollHeight > element.clientHeight &&
+                        element.clientHeight >= innerHeight * 0.75;
+                });
+                return candidates.sort((a, b) => b.clientHeight - a.clientHeight)[0] ?? null;
+            };
+
             const resetScroll = () => {
                 history.scrollRestoration = 'manual';
                 document.documentElement.style.setProperty('scroll-behavior', 'auto', 'important');
@@ -728,6 +737,8 @@ const { chromium } = require('playwright');
                 window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
                 document.documentElement.scrollTop = 0;
                 if (document.body) document.body.scrollTop = 0;
+                const container = mainScrollContainer();
+                if (container) container.scrollTop = 0;
             };
 
             // Start image readiness from the homepage's initial viewport, even
@@ -759,17 +770,19 @@ const { chromium } = require('playwright');
                 '.gatsby-dev-error-overlay',
                 '[data-nextjs-dialog]',
                 '[data-nextjs-build-error]',
+                'body.neterror',
+                '#main-frame-error',
+                '#error-information-popup-container',
             ];
             if (errorOverlaySelectors.some((selector) => [...document.querySelectorAll(selector)].some(visible))) {
                 return 'a development error overlay is visible';
             }
 
-            const bodyText = document.body?.innerText ?? '';
             const nextPortalText = [...document.querySelectorAll('nextjs-portal')]
                 .map((portal) => portal.shadowRoot?.textContent ?? portal.textContent ?? '')
                 .join('\n');
-            const errorText = /failed to compile|compilation (?:failed|error)|unhandled runtime error|internal server error|failed to resolve import|module not found|this site (?:can.t|cannot) be reached|err_(?:connection|name|address|cert)|\b\d+\s+errors?\b|aw,\s*snap|page crashed/i;
-            if (errorText.test(`${bodyText}\n${nextPortalText}`)) {
+            const nextErrorText = /failed to compile|compilation (?:failed|error)|unhandled runtime error|internal server error|failed to resolve import|module not found/i;
+            if (nextErrorText.test(nextPortalText)) {
                 return 'the homepage displays a development or browser error';
             }
 
@@ -801,7 +814,14 @@ const { chromium } = require('playwright');
         });
         if (readinessProblem) reject(readinessProblem);
 
-        const finalScrollY = await page.evaluate(() => window.scrollY || document.documentElement.scrollTop || document.body?.scrollTop || 0);
+        const finalScrollY = await page.evaluate(() => {
+            const container = [...document.querySelectorAll('body, body *')].filter((element) => {
+                const style = getComputedStyle(element);
+                return /(auto|scroll)/.test(style.overflowY) && element.scrollHeight > element.clientHeight &&
+                    element.clientHeight >= innerHeight * 0.75;
+            }).sort((a, b) => b.clientHeight - a.clientHeight)[0];
+            return window.scrollY || document.documentElement.scrollTop || document.body?.scrollTop || container?.scrollTop || 0;
+        });
         if (finalScrollY !== 0) reject('homepage could not be returned to the top');
         await page.screenshot({ path: __THUMBNAIL_OUTPUT_PATH__, fullPage: false, animations: 'disabled', caret: 'hide', timeout: 30000 });
         console.log('Thumbnail screenshot saved');
@@ -815,16 +835,30 @@ const { chromium } = require('playwright');
 });
 "#;
 
-    TEMPLATE
-        .replace("__THUMBNAIL_URL__", &js_string(url))
-        .replace(
+    let values = [
+        ("__THUMBNAIL_URL__", js_string(url)),
+        (
             "__THUMBNAIL_OUTPUT_PATH__",
-            &js_string(&screenshot_path.to_string_lossy()),
-        )
-        .replace(
+            js_string(&screenshot_path.to_string_lossy()),
+        ),
+        (
             "__THUMBNAIL_REJECTION_PREFIX__",
-            &js_string(THUMBNAIL_REJECTION_PREFIX),
-        )
+            js_string(THUMBNAIL_REJECTION_PREFIX),
+        ),
+    ];
+    let mut output = String::with_capacity(TEMPLATE.len());
+    let mut remaining = TEMPLATE;
+    while let Some((index, token, value)) = values
+        .iter()
+        .filter_map(|(token, value)| remaining.find(token).map(|index| (index, token, value)))
+        .min_by_key(|(index, _, _)| *index)
+    {
+        output.push_str(&remaining[..index]);
+        output.push_str(value);
+        remaining = &remaining[index + token.len()..];
+    }
+    output.push_str(remaining);
+    output
 }
 
 /// Capture a full-page screenshot using Playwright.
@@ -1743,5 +1777,16 @@ mod thumbnail_capture_script_tests {
             assert!(script.contains(required), "missing {required}");
         }
         assert!(script.contains("Oscar's thumbnail.png"));
+    }
+
+    #[test]
+    fn capture_script_does_not_rewrite_placeholder_text_in_the_output_path() {
+        let script = thumbnail_capture_script(
+            "http://localhost:5173",
+            std::path::Path::new("/tmp/__THUMBNAIL_REJECTION_PREFIX__'s thumbnail.png"),
+        );
+
+        assert!(script.contains("\"/tmp/__THUMBNAIL_REJECTION_PREFIX__'s thumbnail.png\""));
+        assert!(!script.contains("__THUMBNAIL_OUTPUT_PATH__"));
     }
 }

@@ -141,15 +141,12 @@ describe('useScreenshotManagement auto-capture consent gate', () => {
   });
 
   it('starts a verified server, captures the project root, and returns the refreshed image', async () => {
-    const previousThumbnail = 'data:image/png;base64,old';
     const refreshedThumbnail = 'data:image/png;base64,new';
-    let thumbnailReads = 0;
     invokeMock.mockImplementation((cmd) => {
       if (cmd === 'get_project_thumbnail') {
-        thumbnailReads += 1;
-        return Promise.resolve(thumbnailReads === 1 ? previousThumbnail : refreshedThumbnail);
+        return Promise.resolve(refreshedThumbnail);
       }
-      return Promise.resolve('/thumb.png');
+      return Promise.resolve({ path: '/thumb.png', published: true });
     });
     const params = makeParams();
     const { result } = renderHook(() => useScreenshotManagement(params));
@@ -159,14 +156,11 @@ describe('useScreenshotManagement auto-capture consent gate', () => {
       captureResult = await result.current.regenerateProjectThumbnail('/hot/project', 'hot');
     });
 
-    expect(invokeMock).toHaveBeenNthCalledWith(1, 'get_project_thumbnail', {
-      projectPath: '/hot/project',
-    });
-    expect(invokeMock).toHaveBeenNthCalledWith(2, 'capture_project_thumbnail', {
+    expect(invokeMock).toHaveBeenNthCalledWith(1, 'capture_project_thumbnail', {
       projectPath: '/hot/project',
       url: 'http://localhost:3101',
     });
-    expect(invokeMock).toHaveBeenNthCalledWith(3, 'get_project_thumbnail', {
+    expect(invokeMock).toHaveBeenNthCalledWith(2, 'get_project_thumbnail', {
       projectPath: '/hot/project',
     });
     expect(params.withThumbnailServer).toHaveBeenCalledWith(
@@ -182,7 +176,9 @@ describe('useScreenshotManagement auto-capture consent gate', () => {
   it('reports an unchanged image without claiming a custom thumbnail was regenerated', async () => {
     const customThumbnail = 'data:image/png;base64,custom';
     invokeMock.mockImplementation((cmd) =>
-      Promise.resolve(cmd === 'get_project_thumbnail' ? customThumbnail : '/thumb.png')
+      Promise.resolve(
+        cmd === 'get_project_thumbnail' ? customThumbnail : { path: '/thumb.png', published: false }
+      )
     );
     const { result } = renderHook(() => useScreenshotManagement(makeParams()));
     let captureResult: { thumbnailData: string | null; changed: boolean } | null = null;
@@ -331,8 +327,9 @@ describe('useScreenshotManagement auto-capture consent gate', () => {
     });
 
     act(() => result.current.clearScreenshotInterval());
-    act(() => {
+    await act(async () => {
       resolveFingerprint?.('fingerprint-2');
+      await Promise.resolve();
     });
     expect(invokeMock).toHaveBeenCalledTimes(1);
   });

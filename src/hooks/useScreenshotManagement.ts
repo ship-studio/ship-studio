@@ -179,22 +179,24 @@ export function useScreenshotManagement({
       manualThumbnailCaptureInFlightRef.current = true;
       setRegeneratingThumbnailProjectPath(projectPath);
       try {
-        const previousThumbnail = await invoke<string | null>('get_project_thumbnail', {
-          projectPath,
-        });
         let thumbnailData: string | null = null;
+        let published = false;
         await withThumbnailServer(projectPath, projectName, async (port) => {
-          await invoke<string>('capture_project_thumbnail', {
-            projectPath,
-            url: `http://localhost:${port}`,
-          });
+          const publication = await invoke<{ path: string; published: boolean }>(
+            'capture_project_thumbnail',
+            {
+              projectPath,
+              url: `http://localhost:${port}`,
+            }
+          );
+          published = publication.published;
           thumbnailData = await invoke<string | null>('get_project_thumbnail', {
             projectPath,
           });
         });
         return {
           thumbnailData,
-          changed: previousThumbnail !== thumbnailData,
+          changed: published && thumbnailData !== null,
         };
       } finally {
         manualThumbnailCaptureInFlightRef.current = false;
@@ -277,7 +279,7 @@ export function useScreenshotManagement({
       }
       const captured = capturedFingerprintRef.current;
       if (recurring && captured?.projectPath === projectPath) {
-        if (captureFingerprint === null || captured.fingerprint === captureFingerprint) return;
+        if (captureFingerprint !== null && captured.fingerprint === captureFingerprint) return;
       }
       // Load the dev-server root in a fresh desktop viewport. The live iframe
       // can be scrolled, resized, selected or covered by editor overlays.

@@ -42,16 +42,21 @@ const GENERATED_DIRS: &[&str] = &[
     "__pycache__",
 ];
 
-fn include_entry(entry: &DirEntry) -> bool {
+fn include_entry(entry: &DirEntry, include_build_assets: bool) -> bool {
     if entry.depth() == 0 {
         return true;
     }
     let is_generated_directory = entry.file_type().is_some_and(|kind| kind.is_dir())
         && GENERATED_DIRS.contains(&entry.file_name().to_string_lossy().as_ref());
-    !is_generated_directory
+    !(is_generated_directory
+        && !(include_build_assets && entry.file_name().to_string_lossy() == "build"))
 }
 
 fn fingerprint_project(root: &Path) -> Result<String, CommandError> {
+    // Built-in static sites serve `build/` as ordinary authored assets. For
+    // JS projects it remains a generated output directory.
+    let include_build_assets =
+        root.join("index.html").is_file() && !root.join("package.json").is_file();
     let walker = WalkBuilder::new(root)
         .hidden(false)
         .ignore(false)
@@ -61,7 +66,7 @@ fn fingerprint_project(root: &Path) -> Result<String, CommandError> {
         .parents(false)
         .max_depth(Some(MAX_SCAN_DEPTH))
         .sort_by_file_name(|left, right| left.cmp(right))
-        .filter_entry(include_entry)
+        .filter_entry(move |entry| include_entry(entry, include_build_assets))
         .build();
 
     let mut hasher = DefaultHasher::new();
@@ -143,5 +148,23 @@ mod tests {
 
         let after = fingerprint_project(project.path()).expect("updated fingerprint");
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn static_site_fingerprint_includes_served_build_assets() {
+        let project = tempfile::tempdir().expect("temporary project directory");
+        fs::write(
+            project.path().join("index.html"),
+            "<link rel='stylesheet' href='/build/site.css'>",
+        )
+        .unwrap();
+        fs::create_dir_all(project.path().join("build")).unwrap();
+        let stylesheet = project.path().join("build/site.css");
+        fs::write(&stylesheet, "body { color: red }").unwrap();
+        let before = fingerprint_project(project.path()).expect("initial fingerprint");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        fs::write(&stylesheet, "body { color: blue }").unwrap();
+        let after = fingerprint_project(project.path()).expect("updated fingerprint");
+        assert_ne!(before, after);
     }
 }
