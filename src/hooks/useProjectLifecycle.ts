@@ -663,6 +663,10 @@ export function useProjectLifecycle({
       // Recoverable: we fall back to the preferred port — not a bug report.
       logger.warn('Failed to find and reserve port, using default', { error });
     }
+    if (navigationVersionRef.current !== navVersion) {
+      openingProjectPathRef.current = null;
+      return;
+    }
     // Kill any orphaned process on the newly reserved port — but only when
     // we aren't reusing a live server. Otherwise we'd kill the very
     // server we were about to reuse.
@@ -678,6 +682,10 @@ export function useProjectLifecycle({
       } catch {
         // Ignore - port may already be free
       }
+    }
+    if (navigationVersionRef.current !== navVersion) {
+      openingProjectPathRef.current = null;
+      return;
     }
     reuseIncomingServer =
       isServerRunning(project.path) || Boolean(isServerStarting?.(project.path));

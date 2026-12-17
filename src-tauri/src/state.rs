@@ -24,6 +24,11 @@ pub static RESERVED_PORTS: LazyLock<Mutex<HashMap<(String, String), u16>>> =
 pub static RESERVED_PORT_SET: LazyLock<Mutex<HashSet<u16>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
+/// Ports acquired by the managed project lifecycle. Temporary thumbnail
+/// reservations remain unclaimed so late cleanup can release them safely.
+pub static CLAIMED_PROJECT_PORTS: LazyLock<Mutex<HashMap<(String, String), u16>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 // ============ Mobile Preview Sessions ============
 
 /// Which mobile platform a preview targets. Drives the per-platform boot, mirror
@@ -417,6 +422,9 @@ pub fn release_port_for_window(window_label: &str) {
             }
         }
     }
+    if let Ok(mut claims) = CLAIMED_PROJECT_PORTS.lock() {
+        claims.retain(|(window, _), _| window != window_label);
+    }
 }
 
 /// Release the port reserved by a single `(window, project)` pair.
@@ -448,6 +456,53 @@ pub fn release_port_for_project(window_label: &str, project_path: &str) {
             );
         }
     }
+    if let Ok(mut claims) = CLAIMED_PROJECT_PORTS.lock() {
+        claims.remove(&(window_label.to_string(), project_path.to_string()));
+    }
+}
+
+/// Mark an existing reservation as owned by the managed project lifecycle.
+pub fn claim_project_port(window_label: &str, project_path: &str, port: u16) -> bool {
+    let ports = RESERVED_PORTS.lock();
+    let claims = CLAIMED_PROJECT_PORTS.lock();
+    if let (Ok(ports), Ok(mut claims)) = (ports, claims) {
+        let key = (window_label.to_string(), project_path.to_string());
+        if ports.get(&key) != Some(&port) {
+            return false;
+        }
+        claims.insert(key, port);
+        return true;
+    }
+    false
+}
+
+/// Release a project reservation only if it still points at `expected_port`.
+/// This keeps delayed cleanup from releasing a reservation claimed by a newer
+/// managed server after the original operation timed out.
+pub fn release_port_for_project_if_matches(
+    window_label: &str,
+    project_path: &str,
+    expected_port: u16,
+) -> bool {
+    let ports_result = RESERVED_PORTS.lock();
+    let claims_result = CLAIMED_PROJECT_PORTS.lock();
+    if let (Ok(mut ports), Ok(claims)) = (ports_result, claims_result) {
+        let key = (window_label.to_string(), project_path.to_string());
+        if ports.get(&key) != Some(&expected_port) {
+            return false;
+        }
+        if claims.get(&key) == Some(&expected_port) {
+            return false;
+        }
+        drop(claims);
+        let Ok(mut port_set) = RESERVED_PORT_SET.lock() else {
+            return false;
+        };
+        ports.remove(&key);
+        port_set.remove(&expected_port);
+        return true;
+    }
+    false
 }
 
 // ============ Background Sessions Registry ============
@@ -726,6 +781,31 @@ mod mobile_session_tests {
         // cleanup
         release_port_for_project("win-B", "/tmp/pf-b");
         assert!(!is_port_reserved(port));
+    }
+
+    #[test]
+    fn conditional_port_release_preserves_a_newer_reservation() {
+        let path = "/tmp/port-release-generation";
+        let old_port = 39112;
+        let new_port = 39113;
+        assert!(reserve_port("win-release", path, old_port));
+        assert!(reserve_port("win-release", path, new_port));
+        assert!(claim_project_port("win-release", path, new_port));
+
+        assert!(!release_port_for_project_if_matches(
+            "win-release",
+            path,
+            old_port
+        ));
+        assert_eq!(get_reserved_port("win-release", path), Some(new_port));
+        assert!(!release_port_for_project_if_matches(
+            "win-release",
+            path,
+            new_port
+        ));
+        assert_eq!(get_reserved_port("win-release", path), Some(new_port));
+        release_port_for_project("win-release", path);
+        assert!(!is_port_reserved(new_port));
     }
 
     #[test]

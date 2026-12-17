@@ -138,6 +138,15 @@ export async function releaseReservedPort(projectPath: string): Promise<void> {
   return invoke('release_reserved_port', { windowLabel, projectPath });
 }
 
+/** Release a reservation only while the project still owns the expected port. */
+export async function releaseReservedPortIfMatches(
+  projectPath: string,
+  port: number
+): Promise<boolean> {
+  const windowLabel = getWindowLabel();
+  return invoke<boolean>('release_reserved_port_if_matches', { windowLabel, projectPath, port });
+}
+
 /**
  * Check if a project is already open in another window.
  * Returns the window label if open, or null if not.

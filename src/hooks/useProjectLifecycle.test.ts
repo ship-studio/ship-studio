@@ -442,6 +442,42 @@ describe('handleSelectProject — dev server adoption', () => {
     expect(params.startServerForProject).not.toHaveBeenCalled();
   });
 
+  it('does not adopt a server after navigation is superseded during port reservation', async () => {
+    let finishReservation!: (value: number) => void;
+    let running = false;
+    vi.mocked(invoke).mockImplementation((command) => {
+      if (command === 'get_dev_server_port') {
+        return Promise.resolve(null) as never;
+      }
+      return Promise.resolve(undefined) as never;
+    });
+    const { findAndReservePort } = await import('../lib/window');
+    vi.mocked(findAndReservePort).mockImplementationOnce(
+      () => new Promise((resolve) => (finishReservation = resolve))
+    );
+    const params = createParams({ isServerRunning: vi.fn(() => running) });
+    const { result } = renderHook(() => useProjectLifecycle(params));
+    let opening!: Promise<void>;
+
+    act(() => {
+      opening = result.current.handleSelectProject(
+        { name: 'tools', path: '/x/tools', thumbnail: null },
+        { skipWorkspaceGate: true }
+      );
+    });
+    await act(async () => {
+      while (!finishReservation) await Promise.resolve();
+    });
+    act(() => result.current.handleBackToProjects());
+    running = true;
+    await act(async () => {
+      finishReservation(3000);
+      await opening;
+    });
+
+    expect(params.adoptServerForProject).not.toHaveBeenCalled();
+  });
+
   it('restarts an adopted server that exits while branch info loads', async () => {
     let running = true;
     let finishBranches!: () => void;

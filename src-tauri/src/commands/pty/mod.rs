@@ -160,7 +160,13 @@ pub fn find_and_reserve_port(
     project_path: String,
     preferred_port: u16,
 ) -> Result<u16, CommandError> {
-    find_and_reserve_port_inner(&window_label, &project_path, preferred_port).map(|(port, _)| port)
+    let (port, _) = find_and_reserve_port_inner(&window_label, &project_path, preferred_port)?;
+    if !crate::state::claim_project_port(&window_label, &project_path, port) {
+        return Err(CommandError::expected(
+            "The dev server port reservation changed before it could be claimed",
+        ));
+    }
+    Ok(port)
 }
 
 /// Result of reserving a port, including whether this operation created it.
@@ -256,6 +262,196 @@ pub fn release_reserved_port(
     );
     crate::state::release_port_for_project(&window_label, &project_path);
     Ok(())
+}
+
+/// Release a reservation only if it still refers to the supplied port.
+#[tauri::command]
+#[tracing::instrument]
+pub fn release_reserved_port_if_matches(
+    window_label: String,
+    project_path: String,
+    port: u16,
+) -> Result<bool, CommandError> {
+    crate::utils::validate_project_path(&project_path)?;
+    Ok(crate::state::release_port_for_project_if_matches(
+        &window_label,
+        &project_path,
+        port,
+    ))
+}
+
+/// Check whether a listening socket belongs to a process launched by this
+/// project's registered PTY. Used only when a quiet custom server has no
+/// recognizable URL banner; an HTTP response alone is not sufficient evidence.
+#[tauri::command]
+#[tracing::instrument]
+pub async fn project_pty_owns_listener(
+    window_label: String,
+    project_path: String,
+    port: u16,
+) -> Result<bool, CommandError> {
+    use std::collections::HashSet;
+
+    crate::utils::validate_project_path(&project_path)?;
+
+    let registered: HashSet<u32> = PTY_REGISTRY
+        .lock()
+        .map_err(|_| CommandError::Other {
+            message: "PTY registry unavailable".into(),
+        })?
+        .values()
+        .filter(|pty| {
+            pty.window_label == window_label
+                && pty.project_path.as_deref() == Some(project_path.as_str())
+        })
+        .map(|pty| pty.pid)
+        .collect();
+    if registered.is_empty() {
+        return Ok(false);
+    }
+
+    #[cfg(unix)]
+    let (listener_pids, parents) = {
+        use crate::external_command::run_with_timeout;
+        use crate::utils::create_command;
+
+        let mut lsof = create_command("lsof");
+        lsof.args(["-nP", "-t", &format!("-iTCP:{port}"), "-sTCP:LISTEN"]);
+        let listener_output = run_with_timeout(
+            tokio::process::Command::from(lsof),
+            "lsof listening port",
+            3,
+        )
+        .await;
+        let Ok(output) = listener_output else {
+            return Ok(false);
+        };
+        if !output.status.success() {
+            return Ok(false);
+        }
+        let listener_pids = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.trim().parse::<u32>().ok())
+            .collect::<Vec<_>>();
+        if listener_pids.is_empty() {
+            return Ok(false);
+        }
+
+        let mut ps = create_command("ps");
+        ps.args(["-axo", "pid=,ppid="]);
+        let process_output =
+            run_with_timeout(tokio::process::Command::from(ps), "ps process table", 3).await;
+        let Ok(output) = process_output else {
+            return Ok(false);
+        };
+        if !output.status.success() {
+            return Ok(false);
+        }
+        let parents = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
+            })
+            .collect::<std::collections::HashMap<u32, u32>>();
+        (listener_pids, parents)
+    };
+
+    #[cfg(windows)]
+    let (listener_pids, parents) = {
+        use crate::external_command::run_with_timeout;
+        use crate::utils::create_command;
+
+        let mut netstat = create_command("netstat");
+        netstat.args(["-ano", "-p", "tcp"]);
+        let listener_output = run_with_timeout(
+            tokio::process::Command::from(netstat),
+            "netstat listening ports",
+            3,
+        )
+        .await;
+        let Ok(output) = listener_output else {
+            return Ok(false);
+        };
+        if !output.status.success() {
+            return Ok(false);
+        }
+        let port_suffix = format!(":{port}");
+        let listener_pids = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let fields: Vec<_> = line.split_whitespace().collect();
+                (fields.len() >= 5
+                    && fields[0] == "TCP"
+                    && fields[1].ends_with(&port_suffix)
+                    && fields[3].eq_ignore_ascii_case("LISTENING"))
+                .then(|| fields[4].parse().ok())
+                .flatten()
+            })
+            .collect::<Vec<u32>>();
+        if listener_pids.is_empty() {
+            return Ok(false);
+        }
+
+        let mut powershell = create_command("powershell");
+        powershell.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId | ConvertTo-Json -Compress",
+            ]);
+        let process_output = run_with_timeout(
+            tokio::process::Command::from(powershell),
+            "PowerShell process table",
+            3,
+        )
+        .await;
+        let Ok(output) = process_output else {
+            return Ok(false);
+        };
+        if !output.status.success() {
+            return Ok(false);
+        }
+        let Ok(processes) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+            return Ok(false);
+        };
+        let rows = processes
+            .as_array()
+            .cloned()
+            .unwrap_or_else(|| vec![processes]);
+        let parents = rows
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    row.get("ProcessId")?.as_u64()? as u32,
+                    row.get("ParentProcessId")?.as_u64()? as u32,
+                ))
+            })
+            .collect::<std::collections::HashMap<u32, u32>>();
+        (listener_pids, parents)
+    };
+
+    #[cfg(not(any(unix, windows)))]
+    let (listener_pids, parents): (Vec<u32>, std::collections::HashMap<u32, u32>) =
+        (Vec::new(), std::collections::HashMap::new());
+
+    // Walk the same parent table on each platform. Package managers and custom
+    // server commands commonly bind from a child of the registered PTY.
+    for mut pid in listener_pids {
+        for _ in 0..64 {
+            if registered.contains(&pid) {
+                return Ok(true);
+            }
+            let Some(&parent) = parents.get(&pid) else {
+                break;
+            };
+            if parent == 0 || parent == pid {
+                break;
+            }
+            pid = parent;
+        }
+    }
+    Ok(false)
 }
 
 /// Get the extended PATH that includes nvm, Homebrew, and other common tool locations.

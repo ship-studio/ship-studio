@@ -56,6 +56,7 @@ vi.mock('../lib/window', () => ({
   findAndReservePort: vi.fn().mockResolvedValue(3100),
   findAndReservePortWithOwnership: vi.fn().mockResolvedValue({ port: 3100, newly_reserved: true }),
   releaseReservedPort: vi.fn().mockResolvedValue(undefined),
+  releaseReservedPortIfMatches: vi.fn().mockResolvedValue(true),
 }));
 
 // Stable across renders, like the real no-op fallback: `showToast` is a
@@ -1184,6 +1185,75 @@ describe('useDevServer', () => {
       await rejection;
 
       expect(capture).not.toHaveBeenCalled();
+    });
+
+    it('uses PTY listener ownership for a quiet custom server', async () => {
+      const { detectProjectType } = await import('../lib/static-server');
+      const { getGenericDevCommand, startDevServer } = await import('../lib/project');
+      const { invoke } = await import('@tauri-apps/api/core');
+      vi.mocked(detectProjectType).mockResolvedValue('generic');
+      vi.mocked(getGenericDevCommand).mockResolvedValue({
+        custom: 'node server.js',
+        packageScript: null,
+      });
+      vi.mocked(startDevServer).mockResolvedValue({
+        pty: { kill: vi.fn() } as never,
+        stop: vi.fn().mockResolvedValue(undefined),
+      } as never);
+      vi.mocked(invoke).mockImplementation((command) => {
+        if (command === 'get_reserved_port_for_window') return Promise.resolve(null) as never;
+        return Promise.resolve(command === 'project_pty_owns_listener') as never;
+      });
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ type: 'opaque' }));
+
+      const { result } = renderHook(() => useDevServer(null));
+      const capture = vi.fn().mockResolvedValue(undefined);
+      await act(async () => {
+        await result.current.withThumbnailServer('/quiet-custom', 'project', capture);
+      });
+
+      expect(invoke).toHaveBeenCalledWith('project_pty_owns_listener', {
+        windowLabel: 'main',
+        projectPath: '/quiet-custom',
+        port: 3100,
+      });
+      expect(capture).toHaveBeenCalledWith(3100);
+    });
+
+    it('releases a newly reserved port delivered after timeout without releasing a later managed owner', async () => {
+      const { detectProjectType } = await import('../lib/static-server');
+      const { findAndReservePortWithOwnership, releaseReservedPortIfMatches } =
+        await import('../lib/window');
+      vi.mocked(detectProjectType).mockResolvedValue('nextjs');
+      let resolveReservation!: (value: { port: number; newly_reserved: boolean }) => void;
+      vi.mocked(findAndReservePortWithOwnership).mockReturnValue(
+        new Promise((resolve) => (resolveReservation = resolve))
+      );
+      vi.useFakeTimers();
+
+      const { result } = renderHook(() => useDevServer(null));
+      let operation!: Promise<void>;
+      act(() => {
+        operation = result.current.withThumbnailServer('/late-reservation', 'project', vi.fn());
+      });
+      const rejection = expect(operation).rejects.toThrow('port reservation timed out');
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_001);
+      });
+      await rejection;
+
+      // The app opens a managed server before IPC returns. That state owns
+      // cleanup, so the late timeout handler must leave its reservation alone.
+      await act(async () => {
+        await result.current.startServerForProject('/late-reservation', 'project', 3100, 'main');
+      });
+      resolveReservation({ port: 3100, newly_reserved: true });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(releaseReservedPortIfMatches).not.toHaveBeenCalled();
     });
 
     it('does not release an existing reservation borrowed by thumbnail startup', async () => {

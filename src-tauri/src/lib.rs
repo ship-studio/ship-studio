@@ -864,6 +864,8 @@ pub fn run() {
             commands::pty::find_and_reserve_port_with_ownership,
             commands::pty::get_reserved_port_for_window,
             commands::pty::release_reserved_port,
+            commands::pty::release_reserved_port_if_matches,
+            commands::pty::project_pty_owns_listener,
             commands::pty::get_shell_path,
             commands::pty::get_system_env,
             commands::pty::register_external_pty,

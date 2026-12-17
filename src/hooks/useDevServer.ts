@@ -121,6 +121,7 @@ import {
   findAndReservePortWithOwnership,
   getWindowLabel,
   releaseReservedPort,
+  releaseReservedPortIfMatches,
 } from '../lib/window';
 import type { HealthTabPanelRef } from '../components/code/HealthTabPanel';
 import { stripAnsi } from '../lib/ansi';
@@ -1290,11 +1291,35 @@ export function useDevServer(currentProjectPath: string | null) {
             if (reservedPort !== null) {
               port = reservedPort;
             } else {
-              const reservation = await withTimeout(
-                findAndReservePortWithOwnership(projectPath, preferredPort),
-                remaining(),
-                'Thumbnail port reservation'
+              const reservationPromise = findAndReservePortWithOwnership(
+                projectPath,
+                preferredPort
               );
+              let reservation;
+              try {
+                reservation = await withTimeout(
+                  reservationPromise,
+                  remaining(),
+                  'Thumbnail port reservation'
+                );
+              } catch (error) {
+                // withTimeout does not cancel the IPC call. If a new
+                // reservation arrives later, release only that exact port
+                // and only while no managed startup has taken ownership.
+                void reservationPromise
+                  .then(async (lateReservation) => {
+                    if (!lateReservation.newly_reserved) return;
+                    const current = statesRef.current.get(projectPath);
+                    if (current && (current.starting || current.handle || current.staticStarted)) {
+                      return;
+                    }
+                    await releaseReservedPortIfMatches(projectPath, lateReservation.port).catch(
+                      () => undefined
+                    );
+                  })
+                  .catch(() => undefined);
+                throw error;
+              }
               port = reservation.port;
               createdReservation = reservation.newly_reserved;
             }
@@ -1384,7 +1409,27 @@ export function useDevServer(currentProjectPath: string | null) {
           }
 
           const afterProbe = statesRef.current.get(projectPath);
+          let processOwnedListener = false;
           if (
+            probeSucceeded &&
+            afterProbe === state &&
+            afterProbe.type === 'generic' &&
+            !afterProbe.portAnnounced &&
+            (afterProbe.customCommand !== null || afterProbe.packageDevCommand !== null)
+          ) {
+            processOwnedListener = await withTimeout(
+              invoke<boolean>('project_pty_owns_listener', {
+                windowLabel: getWindowLabel(),
+                projectPath,
+                port,
+              }),
+              remaining(),
+              'Thumbnail listener ownership check'
+            ).catch(() => false);
+          }
+          if (
+            Date.now() < deadline &&
+            statesRef.current.get(projectPath) === state &&
             probeSucceeded &&
             afterProbe === state &&
             afterProbe.startGeneration === generation &&
@@ -1393,7 +1438,7 @@ export function useDevServer(currentProjectPath: string | null) {
             afterProbe.port === port &&
             (afterProbe.handle !== null ||
               (afterProbe.type === 'statichtml' && afterProbe.staticStarted)) &&
-            (afterProbe.staticStarted || afterProbe.portAnnounced)
+            (afterProbe.staticStarted || afterProbe.portAnnounced || processOwnedListener)
           ) {
             await capture(port);
             return;
