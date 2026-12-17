@@ -1,6 +1,7 @@
 //! Lightweight project change checks used by automatic thumbnail refresh.
 
 use crate::errors::CommandError;
+use crate::types::{ProjectMetadata, ProjectType};
 use crate::utils::validate_project_path;
 use ignore::{DirEntry, WalkBuilder};
 use std::collections::hash_map::DefaultHasher;
@@ -53,10 +54,18 @@ fn include_entry(entry: &DirEntry, include_build_assets: bool) -> bool {
 }
 
 fn fingerprint_project(root: &Path) -> Result<String, CommandError> {
-    // Built-in static sites serve `build/` as ordinary authored assets. For
-    // JS projects it remains a generated output directory.
-    let include_build_assets =
-        root.join("index.html").is_file() && !root.join("package.json").is_file();
+    // `build/` is authored content for projects served by the static server,
+    // including generic projects explicitly opted into static serving. Keep
+    // excluding it for detected frameworks where it is generated output.
+    let project_type = crate::commands::projects::detect_project_type(root);
+    let force_static_serve = std::fs::read_to_string(root.join(".shipstudio/project.json"))
+        .ok()
+        .and_then(|contents| serde_json::from_str::<ProjectMetadata>(&contents).ok())
+        .and_then(|metadata| metadata.force_static_serve)
+        .unwrap_or(false);
+    let include_build_assets = project_type == ProjectType::Statichtml
+        || (force_static_serve
+            && matches!(project_type, ProjectType::Generic | ProjectType::Unknown));
     let walker = WalkBuilder::new(root)
         .hidden(false)
         .ignore(false)
@@ -166,5 +175,53 @@ mod tests {
         fs::write(&stylesheet, "body { color: blue }").unwrap();
         let after = fingerprint_project(project.path()).expect("updated fingerprint");
         assert_ne!(before, after);
+    }
+
+    #[test]
+    fn forced_static_generic_fingerprint_includes_served_build_assets() {
+        let project = tempfile::tempdir().expect("temporary project directory");
+        fs::write(project.path().join("index.html"), "<main>Static</main>").unwrap();
+        fs::write(project.path().join("package.json"), "{} ").unwrap();
+        fs::create_dir_all(project.path().join(".shipstudio")).unwrap();
+        fs::write(
+            project.path().join(".shipstudio/project.json"),
+            r#"{"force_static_serve":true}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(project.path().join("build")).unwrap();
+        let stylesheet = project.path().join("build/site.css");
+        fs::write(&stylesheet, "body { color: red } ").unwrap();
+        let before = fingerprint_project(project.path()).expect("initial fingerprint");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        fs::write(&stylesheet, "body { color: blue }").unwrap();
+        let after = fingerprint_project(project.path()).expect("updated fingerprint");
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn framework_fingerprint_keeps_build_excluded_even_when_forced_static() {
+        let project = tempfile::tempdir().expect("temporary project directory");
+        fs::write(project.path().join("index.html"), "<main>Framework</main>").unwrap();
+        fs::write(
+            project.path().join("package.json"),
+            r#"{"dependencies":{"next":"1"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            project.path().join("next.config.js"),
+            "module.exports = {};",
+        )
+        .unwrap();
+        fs::create_dir_all(project.path().join(".shipstudio")).unwrap();
+        fs::write(
+            project.path().join(".shipstudio/project.json"),
+            r#"{"force_static_serve":true}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(project.path().join("build")).unwrap();
+        let before = fingerprint_project(project.path()).expect("initial fingerprint");
+        fs::write(project.path().join("build/site.css"), "generated").unwrap();
+        let after = fingerprint_project(project.path()).expect("updated fingerprint");
+        assert_eq!(before, after);
     }
 }

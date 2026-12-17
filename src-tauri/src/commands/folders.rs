@@ -109,7 +109,9 @@ fn lock_folder_config() -> MutexGuard<'static, ()> {
 }
 
 /// Resolve path aliases to one stable folder membership without rewriting the
-/// saved config. The first occurrence in config order owns a canonical project.
+/// saved config. Return canonical paths so the dashboard scan and folder
+/// filtering use the same identity. The first occurrence in config order owns
+/// a canonical project.
 fn effective_folder_project_paths(folders: &[Folder]) -> Vec<Vec<String>> {
     let mut seen = std::collections::HashSet::new();
     folders
@@ -118,12 +120,15 @@ fn effective_folder_project_paths(folders: &[Folder]) -> Vec<Vec<String>> {
             folder
                 .project_paths
                 .iter()
-                .filter(|path| {
+                .filter_map(|path| {
                     let canonical =
                         dunce::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
-                    seen.insert(canonical)
+                    if seen.insert(canonical.clone()) {
+                        Some(canonical.to_string_lossy().into_owned())
+                    } else {
+                        None
+                    }
                 })
-                .cloned()
                 .collect()
         })
         .collect()
@@ -638,7 +643,13 @@ mod tests {
         let mut folders = vec![first, second];
 
         let effective = effective_folder_project_paths(&folders);
-        assert_eq!(effective[0], vec![alias.to_string_lossy().into_owned()]);
+        assert_eq!(
+            effective[0],
+            vec![dunce::canonicalize(&project)
+                .expect("canonical project")
+                .to_string_lossy()
+                .into_owned()]
+        );
         assert!(effective[1].is_empty());
         assert_eq!(
             folders[1].project_paths.len(),

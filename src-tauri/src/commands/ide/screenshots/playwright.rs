@@ -725,7 +725,7 @@ const { chromium } = require('playwright');
                 const candidates = [...document.querySelectorAll('body, body *')].filter((element) => {
                     const style = getComputedStyle(element);
                     return /(auto|scroll)/.test(style.overflowY) && element.scrollHeight > element.clientHeight &&
-                        element.clientHeight >= innerHeight * 0.75;
+                        element.clientHeight > 0;
                 });
                 return candidates.sort((a, b) => b.clientHeight - a.clientHeight)[0] ?? null;
             };
@@ -818,7 +818,7 @@ const { chromium } = require('playwright');
             const container = [...document.querySelectorAll('body, body *')].filter((element) => {
                 const style = getComputedStyle(element);
                 return /(auto|scroll)/.test(style.overflowY) && element.scrollHeight > element.clientHeight &&
-                    element.clientHeight >= innerHeight * 0.75;
+                    element.clientHeight > 0;
             }).sort((a, b) => b.clientHeight - a.clientHeight)[0];
             return window.scrollY || document.documentElement.scrollTop || document.body?.scrollTop || container?.scrollTop || 0;
         });
@@ -1788,5 +1788,16 @@ mod thumbnail_capture_script_tests {
 
         assert!(script.contains("\"/tmp/__THUMBNAIL_REJECTION_PREFIX__'s thumbnail.png\""));
         assert!(!script.contains("__THUMBNAIL_OUTPUT_PATH__"));
+    }
+
+    #[test]
+    fn capture_script_resets_and_verifies_short_scroll_containers() {
+        let script = thumbnail_capture_script(
+            "http://localhost:5173",
+            std::path::Path::new("/tmp/thumb.png"),
+        );
+
+        assert_eq!(script.matches("element.clientHeight > 0").count(), 2);
+        assert!(!script.contains("innerHeight * 0.75"));
     }
 }

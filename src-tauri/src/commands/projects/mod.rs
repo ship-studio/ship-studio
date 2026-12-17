@@ -616,9 +616,6 @@ struct DashboardScanInputs {
     active_account_id: String,
     accounts: Vec<crate::types::Account>,
     removed_projects: RemovedProjectsConfig,
-    /// Effective aliases selected by folder-config order, used to choose the
-    /// dashboard row representing each canonical project.
-    filed_paths: HashSet<String>,
     /// Registered external project directories, in registry order.
     external_paths: Vec<PathBuf>,
 }
@@ -634,10 +631,6 @@ impl DashboardScanInputs {
                 .unwrap_or_default(),
             accounts: crate::commands::setup::read_app_state().accounts,
             removed_projects: load_removed_projects_config()?,
-            filed_paths: crate::commands::folders::read_filed_project_paths()
-                .unwrap_or_default()
-                .into_iter()
-                .collect(),
             external_paths: crate::commands::external_projects::load_config()
                 .map(|c| c.projects.iter().map(|p| PathBuf::from(&p.path)).collect())
                 .unwrap_or_default(),
@@ -689,16 +682,12 @@ fn collect_dashboard_projects(
             ) else {
                 continue;
             };
-            let candidate_path = path.to_string_lossy().to_string();
             let duplicate_index = seen_paths.get(&canonical).copied();
             if let Some(index) = duplicate_index {
-                let existing_is_filed = inputs.filed_paths.contains(&projects[index].path);
-                let candidate_is_filed = inputs.filed_paths.contains(&candidate_path);
-                if existing_is_filed || !candidate_is_filed {
-                    continue;
+                if should_prefer_dashboard_path(&scan_paths[index], &path) {
+                    projects[index] = project;
+                    scan_paths[index] = path;
                 }
-                projects[index] = project;
-                scan_paths[index] = path;
             } else {
                 seen_paths.insert(canonical, projects.len());
                 projects.push(project);
@@ -720,16 +709,12 @@ fn collect_dashboard_projects(
             let Some(project) = build_dashboard_project(path, name, true, inputs) else {
                 continue;
             };
-            let candidate_path = path.to_string_lossy().to_string();
             let duplicate_index = seen_paths.get(&canonical).copied();
             if let Some(index) = duplicate_index {
-                let existing_is_filed = inputs.filed_paths.contains(&projects[index].path);
-                let candidate_is_filed = inputs.filed_paths.contains(&candidate_path);
-                if existing_is_filed || !candidate_is_filed {
-                    continue;
+                if should_prefer_dashboard_path(&scan_paths[index], path) {
+                    projects[index] = project;
+                    scan_paths[index] = path.clone();
                 }
-                projects[index] = project;
-                scan_paths[index] = path.clone();
             } else {
                 seen_paths.insert(canonical, projects.len());
                 projects.push(project);
@@ -744,6 +729,19 @@ fn collect_dashboard_projects(
     }
 
     Ok((projects, scan_paths))
+}
+
+/// Prefer a non-symlink path over a symlink alias when both identify the same
+/// project. Since managed projects are scanned before external projects,
+/// keeping ties also preserves managed classification when both paths are
+/// the same kind of path.
+fn should_prefer_dashboard_path(existing: &Path, candidate: &Path) -> bool {
+    let is_symlink = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false)
+    };
+    is_symlink(existing) && !is_symlink(candidate)
 }
 
 /// Build one dashboard row from a project directory. `None` when the project
@@ -798,7 +796,10 @@ fn build_dashboard_project(
 
     Some(DashboardProject {
         name,
-        path: path.to_string_lossy().to_string(),
+        // Folder membership APIs return canonical paths too. Using the same
+        // identity here keeps dashboard folder filtering consistent when a
+        // saved alias is no longer one of the paths being scanned.
+        path: canonical_or_original(path).to_string_lossy().to_string(),
         thumbnail,
         last_opened: metadata.as_ref().and_then(|m| m.last_opened),
         // Read straight off `.git/HEAD` — no subprocess, so it belongs in this
@@ -2188,7 +2189,6 @@ mod scan_tests {
             active_account_id: crate::commands::accounts::DEFAULT_ACCOUNT_ID.to_string(),
             accounts: Vec::new(),
             removed_projects: RemovedProjectsConfig::default(),
-            filed_paths: HashSet::new(),
             external_paths: Vec::new(),
         }
     }
@@ -2361,7 +2361,7 @@ mod scan_tests {
 
     #[cfg(unix)]
     #[test]
-    fn scan_keeps_the_filed_alias_when_managed_symlink_and_external_path_duplicate() {
+    fn scan_prefers_real_external_path_over_managed_symlink_alias() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path().join("managed");
         let external = tmp.path().join("external").join("Alpha");
@@ -2373,17 +2373,45 @@ mod scan_tests {
 
         let mut inputs = empty_inputs();
         inputs.external_paths.push(external.clone());
-        inputs
-            .filed_paths
-            .insert(external.to_string_lossy().to_string());
 
         let (projects, scan_paths) =
             collect_dashboard_projects(&root, &inputs).expect("collect projects");
 
         assert_eq!(projects.len(), 1);
-        assert_eq!(projects[0].path, external.to_string_lossy());
+        assert_eq!(
+            projects[0].path,
+            dunce::canonicalize(&external)
+                .expect("canonical external project")
+                .to_string_lossy()
+        );
         assert!(projects[0].is_external);
         assert_eq!(scan_paths, vec![external]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_exposes_canonical_path_for_folder_membership() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("projects");
+        std::fs::create_dir_all(&root).expect("projects root");
+        let real_project = tmp.path().join("external").join("Project");
+        make_synthetic_project(&real_project, Some(10), None);
+        let project_alias = root.join("Project alias");
+        std::os::unix::fs::symlink(&real_project, &project_alias).expect("project alias");
+
+        // Folder membership stores canonical project paths, so the dashboard
+        // row must expose the target path even when the scanned entry is an alias.
+        let (projects, scan_paths) =
+            collect_dashboard_projects(&root, &empty_inputs()).expect("collect projects");
+
+        assert_eq!(projects.len(), 1, "only scanned projects are exposed");
+        assert_eq!(
+            projects[0].path,
+            dunce::canonicalize(&real_project)
+                .expect("canonical project")
+                .to_string_lossy()
+        );
+        assert_eq!(scan_paths, vec![project_alias]);
     }
 
     #[test]
