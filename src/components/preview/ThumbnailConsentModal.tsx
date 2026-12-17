@@ -2,11 +2,10 @@
  * ThumbnailConsentModal - first-run explainer shown before the first automatic
  * project-thumbnail capture (#160).
  *
- * macOS surfaces window screenshots as a "record audio and screen content"
- * permission prompt, which is alarming with zero context. This modal explains
- * what the capture is (a single local image of Ship Studio's own window) and
- * lets the user opt in or out BEFORE the OS prompt can appear. Manual
- * screenshot-button captures are intentionally not gated by this modal.
+ * This modal explains that thumbnails come from fresh desktop loads of each
+ * project's homepage, independently of the live preview, and lets the user
+ * opt in or out. Manual screenshot-button captures are intentionally not
+ * gated by this modal.
  *
  * @module components/preview/ThumbnailConsentModal
  */
@@ -39,14 +38,10 @@ export function ThumbnailConsentModal({
     >
       <div className="thumbnail-consent-body">
         <p>
-          Ship Studio takes a screenshot of its own preview window to show a thumbnail for each
-          project on your dashboard.
+          Ship Studio loads a fresh desktop view of each project&rsquo;s homepage in the background,
+          saves the thumbnail locally in the project, and refreshes it after edits.
         </p>
-        <p>
-          macOS calls this &ldquo;recording screen content&rdquo;, so it may ask for permission.
-          Nothing is recorded or sent anywhere &mdash; it&rsquo;s a single image of Ship
-          Studio&rsquo;s own window, saved locally inside your project.
-        </p>
+        <p>No screen recording permission is needed.</p>
         <div className="thumbnail-consent-actions">
           <Button variant="ghost" onClick={onDeny}>
             No thumbnails

@@ -57,3 +57,11 @@ export async function openInFinder(path: string): Promise<void> {
 export async function getScreenshotBase64(filePath: string): Promise<string> {
   return invoke<string>('get_screenshot_base64', { filePath });
 }
+
+/**
+ * Read a lightweight fingerprint of authored project files for thumbnail freshness checks.
+ * @param projectPath - Absolute path to the project directory
+ */
+export async function getProjectChangeFingerprint(projectPath: string): Promise<string> {
+  return invoke<string>('get_project_change_fingerprint', { projectPath });
+}

@@ -32,6 +32,7 @@
   gap: 10px;
   width: 100%;
   padding: 10px 12px;
+  padding-inline-start: calc(var(--spacing-md) + var(--spacing-lg) * var(--folder-depth, 0));
   background: var(--surface-control);
   border: 1px solid transparent;
   border-radius: var(--radius-control);
@@ -104,6 +105,18 @@
   font-size: var(--font-size-body-lg);
 }
 
+.move-folder-error {
+  display: grid;
+  justify-items: start;
+  gap: var(--spacing-sm);
+  padding: var(--spacing-md);
+  color: var(--text-secondary);
+}
+
+.move-folder-error p {
+  margin: 0;
+}
+
 .move-folder-item.move-folder-new-btn {
   border-style: dashed;
   border-color: var(--border-default);
@@ -146,24 +159,7 @@
 }
 
 .move-folder-create-confirm {
-  padding: 4px 12px;
-  background: var(--accent-active);
-  color: var(--surface-app);
-  border: none;
-  border-radius: var(--radius-sm);
-  font-size: var(--font-size-body-md);
-  font-weight: 600;
-  cursor: pointer;
   white-space: nowrap;
-}
-
-.move-folder-create-confirm:hover:not(:disabled) {
-  opacity: 0.9;
-}
-
-.move-folder-create-confirm:disabled {
-  opacity: 0.4;
-  cursor: default;
 }
 
 /* ============ Form Styles for Folder Modal ============ */

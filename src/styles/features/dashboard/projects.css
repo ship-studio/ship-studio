@@ -4,21 +4,39 @@
   flex-direction: column;
   align-items: stretch;
   gap: var(--dashboard-section-gap);
-  margin-bottom: var(--dashboard-section-gap);
+  margin-bottom: var(--spacing-xl);
 }
 
 .dashboard-section-heading {
   display: flex;
   align-items: center;
   gap: var(--spacing-md);
+  min-height: var(--control-height-standard);
   min-width: 0;
 }
 
 .dashboard-section-heading-title {
   display: inline-flex;
   align-items: baseline;
+  flex: 0 0 auto;
   gap: var(--spacing-xs);
   min-width: 0;
+}
+
+.dashboard-section-heading > .folder-breadcrumb {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+}
+
+.dashboard-section-heading > .folder-breadcrumb .breadcrumb__list {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  white-space: nowrap;
 }
 
 .dashboard-section-title {
@@ -35,7 +53,7 @@
   display: inline-flex;
   align-items: center;
   gap: var(--spacing-xs);
-  height: 24px;
+  height: var(--size-control-medium);
   padding: 0 var(--spacing-sm);
   background: var(--surface-control);
   border: 1px solid var(--border-default);
@@ -78,8 +96,9 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  min-height: var(--control-height-standard);
   gap: var(--spacing-sm);
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 
 .dashboard-section-actions-left,
@@ -87,10 +106,17 @@
   display: flex;
   align-items: center;
   gap: var(--button-gap);
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+}
+
+.dashboard-section-actions-left {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .dashboard-section-actions-right {
+  flex: 0 0 auto;
   margin-left: auto;
 }
 
@@ -127,38 +153,52 @@
 .project-bulk-actions {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--spacing-lg);
-  padding: var(--spacing-sm) var(--spacing-md);
-  margin-bottom: var(--spacing-sm);
-  background: var(--surface-panel);
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-card);
+  flex: 0 1 auto;
+  min-width: 0;
+  gap: var(--button-gap);
+  overflow: hidden;
 }
 
 .project-bulk-actions-summary {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-md);
-  min-width: 0;
-  color: var(--text-secondary);
-  font-size: var(--font-size-body-lg);
-}
-
-.project-bulk-actions-summary strong {
+  flex: 0 0 auto;
   color: var(--text-primary);
-  font-weight: 600;
+  font-size: var(--font-size-body-sm);
+  font-weight: var(--font-weight-semibold);
+  white-space: nowrap;
 }
 
-.project-bulk-actions-summary span {
-  color: var(--accent-warning);
+.project-bulk-action-button {
+  flex: 0 0 auto;
+  min-height: var(--control-height-standard);
+  padding-inline: var(--spacing-sm);
 }
 
-.project-bulk-actions-controls {
+.project-bulk-action-label {
+  white-space: nowrap;
+}
+
+.bulk-folder-edit-scope {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--font-size-body-sm);
+}
+
+.bulk-folder-edit-description-modes {
   display: flex;
-  align-items: center;
-  gap: var(--button-gap);
-  flex-shrink: 0;
+  flex-wrap: wrap;
+  gap: var(--spacing-sm);
+  margin-bottom: var(--spacing-sm);
+}
+
+.bulk-folder-edit-description input {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.bulk-folder-edit-description .folder-modal-counter,
+.bulk-folder-edit .form-error,
+.bulk-folder-edit .modal-actions {
+  margin: 0;
 }
 
 /* .dashboard-settings-row removed in favor of .dashboard-card + .dashboard-card-row */
@@ -429,6 +469,15 @@
     flex-direction: column;
   }
 
+  .dashboard-section-actions-left,
+  .dashboard-section-actions-right {
+    width: 100%;
+  }
+
+  .dashboard-section-actions-left {
+    min-height: var(--control-height-standard);
+  }
+
   .dashboard-section-actions-right {
     margin-left: 0;
   }
@@ -438,22 +487,18 @@
   }
 
   .project-bulk-actions {
-    align-items: stretch;
-    flex-direction: column;
-  }
-
-  .project-bulk-actions-summary {
-    align-items: flex-start;
-    flex-direction: column;
-    gap: var(--spacing-xs);
-  }
-
-  .project-bulk-actions-controls {
-    justify-content: flex-end;
+    flex: 1 1 auto;
+    justify-content: flex-start;
   }
 
   /* Integration card — tighter spacing on narrow screens */
   .integration-bar {
     margin-top: 0;
+  }
+}
+
+@media (max-width: 900px) {
+  .project-bulk-action-label {
+    display: none;
   }
 }

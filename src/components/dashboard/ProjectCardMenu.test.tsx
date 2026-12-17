@@ -25,4 +25,40 @@ describe('ProjectCardMenu', () => {
 
     expect(onOpenSettings).toHaveBeenCalledTimes(1);
   });
+
+  it('allows thumbnail regeneration while the project server is stopped', async () => {
+    const user = userEvent.setup();
+    const onRegenerateThumbnail = vi.fn();
+    render(
+      <ProjectCardMenu
+        hideMainBranchWarning={false}
+        onToggleMainBranchWarning={vi.fn()}
+        onDelete={vi.fn()}
+        onRegenerateThumbnail={onRegenerateThumbnail}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Project options' }));
+
+    await user.click(screen.getByRole('menuitem', { name: 'Regenerate thumbnail' }));
+
+    expect(onRegenerateThumbnail).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks another thumbnail regeneration while a capture is in progress', async () => {
+    const user = userEvent.setup();
+    render(
+      <ProjectCardMenu
+        hideMainBranchWarning={false}
+        onToggleMainBranchWarning={vi.fn()}
+        onDelete={vi.fn()}
+        onRegenerateThumbnail={vi.fn()}
+        isThumbnailCaptureInProgress
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Project options' }));
+
+    expect(screen.getByRole('menuitem', { name: 'Regenerate thumbnail' })).toBeDisabled();
+  });
 });

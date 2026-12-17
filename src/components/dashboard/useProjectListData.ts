@@ -62,9 +62,19 @@ export function useProjectListData(activeAccountId: string | null | undefined) {
         'Loading projects'
       );
 
+      // A workspace scan can return the same project path more than once.
+      // Keep the first result so duplicate rows neither fetch duplicate
+      // thumbnails nor reach the dashboard list.
+      const seenPaths = new Set<string>();
+      const uniqueProjects = projectList.filter((project) => {
+        if (seenPaths.has(project.path)) return false;
+        seenPaths.add(project.path);
+        return true;
+      });
+
       // Load thumbnails for each project
       const projectsWithThumbnails = await Promise.all(
-        projectList.map(async (project) => {
+        uniqueProjects.map(async (project) => {
           let thumbnailData: string | null = null;
           if (project.thumbnail) {
             try {

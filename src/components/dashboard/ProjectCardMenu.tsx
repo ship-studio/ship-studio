@@ -19,8 +19,8 @@ import {
   ImageUploadIcon,
   EditFieldIcon,
   MoveToWorkspaceIcon,
-  MoreHorizontalIcon,
   SettingsIcon,
+  ResetIcon,
 } from '@/components/icons';
 import { Dropdown, DropdownItem, DropdownDivider } from '../primitives/Dropdown';
 import { IconButton } from '../primitives/IconButton';
@@ -44,6 +44,12 @@ interface ProjectCardMenuProps {
   /** Callback to upload a custom thumbnail image. When set, shows the
    *  "Upload new thumbnail" item; the parent owns the file picker. */
   onUploadThumbnail?: () => void;
+  /** Regenerate this project's thumbnail. */
+  onRegenerateThumbnail?: () => void;
+  /** Whether this project's thumbnail is currently being regenerated. */
+  isRegeneratingThumbnail?: boolean;
+  /** Whether any dashboard thumbnail capture is currently in progress. */
+  isThumbnailCaptureInProgress?: boolean;
   /** Callback when deleting files from disk is clicked */
   onDelete: () => void;
   /** Whether this is an external project */
@@ -66,6 +72,9 @@ export function ProjectCardMenu({
   onMoveToWorkspace,
   onExportAsTemplate,
   onUploadThumbnail,
+  onRegenerateThumbnail,
+  isRegeneratingThumbnail = false,
+  isThumbnailCaptureInProgress = false,
   onDelete,
   isExternal,
   onRemove,
@@ -76,10 +85,16 @@ export function ProjectCardMenu({
     <div className="project-card-menu-container">
       <Dropdown
         align="right"
+        portal
+        menuClassName="project-card-menu"
         trigger={(p) => (
           <IconButton
             variant="ghost"
-            icon={<MoreHorizontalIcon />}
+            icon={
+              <span className="project-grid-menu-dots" aria-hidden="true">
+                •••
+              </span>
+            }
             title="Project options"
             aria-label="Project options"
             {...p}
@@ -123,6 +138,17 @@ export function ProjectCardMenu({
         {onUploadThumbnail && (
           <DropdownItem icon={<ImageUploadIcon size={14} />} onSelect={onUploadThumbnail}>
             <span>Upload new thumbnail</span>
+          </DropdownItem>
+        )}
+        {onRegenerateThumbnail && (
+          <DropdownItem
+            icon={<ResetIcon size={14} />}
+            onSelect={onRegenerateThumbnail}
+            disabled={isThumbnailCaptureInProgress}
+          >
+            <span>
+              {isRegeneratingThumbnail ? 'Regenerating thumbnail…' : 'Regenerate thumbnail'}
+            </span>
           </DropdownItem>
         )}
         {onTogglePin && (

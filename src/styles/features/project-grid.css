@@ -115,6 +115,7 @@
   display: flex;
   align-items: center;
   gap: var(--spacing-md);
+  width: 100%;
   min-width: 0;
   padding: 0;
   background: transparent;
@@ -122,6 +123,133 @@
   color: inherit;
   font: inherit;
   text-align: left;
+}
+
+.project-table-thumbnail {
+  display: grid;
+  flex: 0 0 calc(var(--spacing-2xl) + var(--spacing-sm));
+  width: calc(var(--spacing-2xl) + var(--spacing-sm));
+  height: calc(var(--spacing-xl) + var(--spacing-sm));
+  overflow: hidden;
+  background: var(--surface-selected);
+  border: var(--stroke-1) solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  place-items: center;
+}
+
+.project-table-thumbnail img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top center;
+}
+
+.project-table-thumbnail-placeholder {
+  display: grid;
+  place-items: center;
+}
+
+.project-table .project-thumbnail-status,
+.project-table .project-thumbnail-status .ss-pixel-loader {
+  color: var(--accent-success);
+}
+
+.project-table-folder-row {
+  position: relative;
+  background: color-mix(in srgb, var(--folder-color, var(--surface-panel)) 8%, transparent);
+  transition:
+    background-color var(--transition-interaction),
+    box-shadow var(--transition-interaction);
+}
+
+.project-table-folder-row:hover,
+.project-table-folder-row[data-project-grid-drop-target='true'] {
+  background: color-mix(in srgb, var(--folder-color, var(--tint-subtle)) 16%, var(--tint-subtle));
+}
+
+.project-table-folder-row[data-project-grid-drop-target='true'] {
+  box-shadow: inset 0 0 0 var(--focus-ring-width) var(--accent-focus);
+}
+
+.project-table-folder-main {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-md);
+  min-width: 0;
+}
+
+.project-table-folder-open {
+  width: 100%;
+  gap: var(--spacing-md);
+  cursor: default;
+}
+
+.project-table-folder-art {
+  display: block;
+  position: relative;
+  flex: 0 0 calc(var(--spacing-2xl) + var(--spacing-sm));
+  width: calc(var(--spacing-2xl) + var(--spacing-sm));
+  height: calc(var(--spacing-xl) + var(--spacing-sm));
+  overflow: hidden;
+}
+
+.project-table-folder-art .folder-card-icon {
+  width: calc(var(--space-12) + var(--space-02));
+  height: calc(var(--space-12) + var(--space-02));
+}
+
+.project-table-folder-art .folder-card-back,
+.project-table-folder-art .folder-card-front {
+  border-radius: var(--radius-2);
+}
+
+.project-table-folder-art .folder-card-print {
+  border-radius: var(--radius-2);
+}
+
+.project-table-folder-copy {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-width: 0;
+  gap: var(--spacing-2xs);
+}
+
+.project-table-folder-count {
+  font-size: var(--font-size-badge);
+}
+
+.project-table-folder-description-cell {
+  min-width: 0;
+  overflow: hidden;
+  grid-column: 3 / -2;
+  font-size: var(--font-size-body-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-table-folder-row .project-table-actions-cell {
+  grid-column: -2 / -1;
+}
+
+.project-table-back-action {
+  display: grid;
+  width: var(--spacing-2xl);
+  height: var(--spacing-2xl);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  place-items: center;
+}
+
+.project-table-empty {
+  padding: var(--spacing-lg);
+  color: var(--text-muted);
+  text-align: center;
 }
 
 .project-table-open:hover {
@@ -136,15 +264,19 @@
 
 .project-table-name-stack {
   flex-direction: column;
+  flex: 1 1 0;
   gap: var(--spacing-xs);
 }
 
 .project-table-name-line {
+  flex: 1 1 auto;
+  width: 100%;
   align-items: center;
   gap: var(--spacing-sm);
 }
 
 .project-table-name {
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   color: var(--text-primary);
@@ -155,7 +287,9 @@
 }
 
 .project-table-workspace {
-  max-width: 38%;
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-width: 0;
   padding: 0 var(--spacing-xs);
   overflow: hidden;
   background: var(--surface-control);
@@ -208,59 +342,88 @@
   justify-self: end;
 }
 
-.project-card {
+.project-card,
+.folder-card {
   --preview-thumbnail-height: 150px;
+  --project-card-info-height: calc(var(--spacing-2xl) + var(--spacing-md) + var(--spacing-sm));
+}
 
+.project-card {
+  --project-card-thumbnail-inset: var(--spacing-sm);
+  --project-card-preview-height: calc(
+    var(--preview-thumbnail-height) - var(--project-card-thumbnail-inset)
+  );
   display: flex;
+  position: relative;
+  isolation: isolate;
   flex-direction: column;
-  background: var(--surface-control);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-card);
+  height: calc(var(--preview-thumbnail-height) + var(--project-card-info-height));
+  box-sizing: border-box;
+  background-color: color-mix(in srgb, var(--surface-control) 68%, transparent);
+  background-image: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--text-primary) 10%, transparent),
+    transparent 48%
+  );
+  border-radius: var(--radius-lg);
   overflow: visible;
-  transition: border-color var(--transition);
   min-width: 0;
   min-height: 0;
-  box-shadow: var(--button-shadow);
+  box-shadow:
+    inset 0 0 0 var(--folder-card-border-width)
+      color-mix(in srgb, var(--text-primary) 12%, transparent),
+    inset 0 var(--folder-card-border-width) 0 var(--tint-strong),
+    var(--folder-card-print-shadow);
+  -webkit-backdrop-filter: blur(var(--folder-card-glass-blur));
+  backdrop-filter: blur(var(--folder-card-glass-blur));
   cursor: pointer;
   transition:
-    background-color var(--transition),
-    color var(--transition),
-    border-color var(--transition),
-    opacity var(--transition),
-    transform var(--transition);
-}
-.project-card:hover {
-  background: var(--surface-control-hover);
-  color: var(--button-text-hover);
-  border-color: var(--button-border-solid);
+    background-color var(--transition-interaction),
+    box-shadow var(--transition-interaction);
 }
 
-/* Keep the nested menu trigger's hover state visible after the card itself
-   moves to its hover surface. */
-.project-card:hover .project-card-menu-container .button--ghost:hover:not(:disabled) {
+.project-card:is(:hover, :focus-within) {
+  background-color: color-mix(in srgb, var(--surface-control-hover) 68%, transparent);
+  box-shadow:
+    inset 0 0 0 var(--folder-card-border-width)
+      color-mix(in srgb, var(--text-primary) 18%, transparent),
+    inset 0 var(--folder-card-border-width) 0 var(--tint-strong),
+    var(--shadow-md);
+}
+
+/* Keep the nested menu trigger's hover state visible against the preview. */
+.project-card:hover .project-card-menu-container .button--ghost:hover:not(:disabled),
+.folder-card:hover .project-card-menu-container .button--ghost:hover:not(:disabled) {
   background: var(--button-surface-selected);
 }
 
 .project-card-thumbnail {
   position: relative;
-  width: 100%;
-  height: 150px;
-  flex: 0 0 150px;
+  width: auto;
+  height: var(--project-card-preview-height);
+  flex: 0 0 var(--project-card-preview-height);
+  margin: var(--project-card-thumbnail-inset) var(--project-card-thumbnail-inset) 0;
   padding: 0;
   border: none;
-  border-bottom: 1px solid var(--border-default);
-  border-radius: var(--radius-card) var(--radius-card) 0 0;
+  border-radius: calc(var(--radius-lg) - var(--project-card-thumbnail-inset));
   background: var(--surface-selected);
   cursor: pointer;
   overflow: hidden;
+  box-shadow: inset 0 0 0 var(--folder-card-border-width) var(--tint-strong);
+}
+
+.project-card-thumbnail:focus-visible {
+  outline: var(--focus-ring-width) solid var(--accent-focus);
+  outline-offset: var(--focus-ring-offset);
 }
 
 .project-card-thumbnail img {
   position: absolute;
-  top: 0;
-  left: 0;
+  inset: 0;
   width: 100%;
-  height: auto;
+  height: 100%;
+  object-fit: cover;
+  object-position: top center;
   background: var(--surface-selected);
 }
 
@@ -274,17 +437,45 @@
   font-size: var(--font-size-12);
 }
 
+.project-thumbnail-status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-xs);
+  color: var(--text-secondary);
+  font-size: var(--font-size-badge);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--line-height-compact);
+  white-space: nowrap;
+}
+
+.project-thumbnail-status--card {
+  position: absolute;
+  inset-inline-start: var(--spacing-sm);
+  inset-block-end: var(--spacing-sm);
+  padding: var(--spacing-xs) var(--spacing-sm);
+  background: color-mix(in srgb, var(--surface-panel) 92%, transparent);
+  border: var(--stroke-1) solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  -webkit-backdrop-filter: blur(var(--folder-card-glass-blur));
+  backdrop-filter: blur(var(--folder-card-glass-blur));
+}
+
 .project-card-info {
   display: flex;
   align-items: start;
   justify-content: space-between;
   padding: var(--spacing-md);
-  gap: 8px;
+  gap: var(--spacing-sm);
   overflow: visible;
-  min-height: 52px;
-  flex: 0 0 52px;
+  min-height: var(--project-card-info-height);
+  flex: 0 0 var(--project-card-info-height);
   box-sizing: border-box;
-  border-radius: 0 0 var(--radius-card) var(--radius-card);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .project-card {
+    transition: none;
+  }
 }
 
 .project-card-details {
@@ -293,6 +484,13 @@
   gap: 2px;
   min-width: 0;
   overflow: hidden;
+}
+
+.project-grid-menu-dots {
+  font-size: var(--font-size-subhead);
+  letter-spacing: var(--folder-card-menu-letter-spacing);
+  line-height: 1;
+  white-space: nowrap;
 }
 
 .project-card-name {
@@ -314,9 +512,9 @@
 }
 
 .project-card-workspace {
-  font-size: var(--font-size-body-md);
+  font-size: var(--font-size-12);
+  font-weight: var(--font-weight-regular);
   color: var(--text-muted);
-  font-family: var(--font-code);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -360,7 +558,7 @@
   flex-shrink: 0;
 }
 
-.project-card-menu-container .toggle-indicator {
+.project-card-menu .toggle-indicator {
   margin-left: auto;
   font-size: var(--font-size-badge);
   font-weight: 600;
@@ -370,7 +568,7 @@
   color: var(--text-muted);
 }
 
-.project-card-menu-container .toggle-indicator.on {
+.project-card-menu .toggle-indicator.on {
   background: rgba(var(--accent-success-rgb), 0.2);
   color: var(--accent-success);
 }
@@ -480,19 +678,7 @@
     gap: var(--spacing-md);
   }
 
-  .project-card-info {
-    padding: var(--spacing-sm);
-  }
-
   .project-card-name {
-    font-size: var(--font-size-subhead);
-  }
-
-  .folder-card-info {
-    padding: 10px 12px;
-  }
-
-  .folder-card-name {
     font-size: var(--font-size-subhead);
   }
 
@@ -502,7 +688,8 @@
 
   .project-table-header span:not(:first-of-type),
   .project-table-branch,
-  .project-table-changes {
+  .project-table-changes,
+  .project-table-folder-description-cell {
     display: none;
   }
 }
@@ -514,10 +701,6 @@
     gap: 12px;
   }
 
-  .project-card-info {
-    padding: var(--spacing-sm);
-  }
-
   .project-card-name {
     font-size: var(--font-size-subhead);
   }
@@ -527,18 +710,6 @@
   }
 
   .project-card-deployment {
-    font-size: var(--font-size-body-sm);
-  }
-
-  .folder-card-info {
-    padding: 10px 12px;
-  }
-
-  .folder-card-name {
-    font-size: var(--font-size-subhead);
-  }
-
-  .folder-card-count {
     font-size: var(--font-size-body-sm);
   }
 }

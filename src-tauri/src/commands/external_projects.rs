@@ -29,6 +29,11 @@ const NON_PROJECT_DIRS: &[&str] = &[
 /// How many nested-project names the guidance message lists before summarizing.
 const MAX_LISTED_NESTED: usize = 5;
 
+/// Serializes external-project registry updates so concurrent re-add/open
+/// requests cannot both observe a missing path and append it.
+static EXTERNAL_PROJECTS_CONFIG_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+
 /// Render a folder-name list for a user-facing message, capped so a
 /// pathological folder can't produce an unbounded string (#826).
 fn summarize_names(names: &[String]) -> String {
@@ -40,6 +45,15 @@ fn summarize_names(names: &[String]) -> String {
         names[..MAX_LISTED_NESTED].join(", "),
         names.len() - MAX_LISTED_NESTED
     )
+}
+
+/// Match a project entry by canonical directory identity, not its spelling.
+fn has_canonical_registration(config: &ExternalProjectsConfig, canonical: &Path) -> bool {
+    config.projects.iter().any(|project| {
+        dunce::canonicalize(Path::new(&project.path))
+            .map(|path| path == canonical)
+            .unwrap_or(false)
+    })
 }
 
 /// Grant the asset protocol (`convertFileSrc`) read access to a directory at
@@ -294,13 +308,13 @@ pub async fn register_external_project(app: AppHandle) -> Result<Option<String>,
         ));
     }
 
-    // Check if already registered
+    // Check and append under one lock: simultaneous registration requests can
+    // otherwise both observe a missing entry and persist duplicate paths.
+    let _guard = EXTERNAL_PROJECTS_CONFIG_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut config = load_config()?;
-    if config.projects.iter().any(|p| {
-        dunce::canonicalize(Path::new(&p.path))
-            .map(|c| c == canonical)
-            .unwrap_or(false)
-    }) {
+    if has_canonical_registration(&config, &canonical) {
         return Err(CommandError::expected(
             "This project is already registered.",
         ));
@@ -337,6 +351,9 @@ pub async fn register_external_project(app: AppHandle) -> Result<Option<String>,
 #[tauri::command]
 #[tracing::instrument]
 pub async fn unregister_external_project(path: String) -> Result<(), CommandError> {
+    let _guard = EXTERNAL_PROJECTS_CONFIG_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut config = load_config()?;
 
     let canonical = dunce::canonicalize(Path::new(&path)).unwrap_or_else(|_| PathBuf::from(&path));
@@ -478,8 +495,18 @@ pub async fn ensure_external_project_registered(
     }
 
     // Register it
-    let canonical_str = canonical.to_string_lossy().to_string();
+    let _guard = EXTERNAL_PROJECTS_CONFIG_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut config = load_config()?;
+    // Recheck while holding the mutation lock; the earlier read avoids most
+    // config work, while this one closes the concurrent registration race.
+    if has_canonical_registration(&config, &canonical) {
+        grant_asset_scope(&app, &canonical);
+        return Ok(false);
+    }
+
+    let canonical_str = canonical.to_string_lossy().to_string();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)

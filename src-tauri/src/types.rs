@@ -612,6 +612,18 @@ pub struct FolderConfig {
 pub struct Folder {
     pub id: String,
     pub name: String,
+    /// Parent folder ID, or `None` when this folder is at the dashboard root.
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    /// Optional user-provided description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional semantic icon key.
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// Optional semantic color key.
+    #[serde(default)]
+    pub color: Option<String>,
     /// Array of project paths in this folder
     pub project_paths: Vec<String>,
     /// Unix timestamp (ms) when folder was created
@@ -625,6 +637,11 @@ pub struct Folder {
 pub struct FolderInfo {
     pub id: String,
     pub name: String,
+    /// Parent folder ID, or `None` when this folder is at the dashboard root.
+    pub parent_id: Option<String>,
+    pub description: Option<String>,
+    pub icon: Option<String>,
+    pub color: Option<String>,
     pub project_count: u32,
     /// Up to 4 thumbnails for grid preview (base64 encoded)
     pub preview_thumbnails: Vec<Option<String>>,

@@ -12,6 +12,7 @@ import { memo } from 'react';
 import { DashboardProject } from '../../lib/project';
 import { BranchIcon } from '@/components/icons';
 import { ProjectCardMenu } from './ProjectCardMenu';
+import { PixelLoader } from '../primitives/PixelLoader';
 
 /** Props for the ProjectCard component */
 interface ProjectCardProps {
@@ -37,6 +38,12 @@ interface ProjectCardProps {
   onExportAsTemplate?: () => void;
   /** Callback to upload a custom thumbnail. Parent owns the file picker. */
   onUploadThumbnail?: () => void;
+  /** Regenerate this project's thumbnail. */
+  onRegenerateThumbnail?: () => void;
+  /** Whether this project's thumbnail is currently being regenerated. */
+  isRegeneratingThumbnail?: boolean;
+  /** Whether any dashboard thumbnail capture is currently in progress. */
+  isThumbnailCaptureInProgress?: boolean;
   /** Whether this is an external project */
   isExternal?: boolean;
   /** Callback when remove from Ship Studio is clicked */
@@ -59,6 +66,9 @@ export const ProjectCard = memo(function ProjectCard({
   onMoveToWorkspace,
   onExportAsTemplate,
   onUploadThumbnail,
+  onRegenerateThumbnail,
+  isRegeneratingThumbnail,
+  isThumbnailCaptureInProgress,
   isExternal,
   onRemove,
   isPinned,
@@ -83,11 +93,17 @@ export const ProjectCard = memo(function ProjectCard({
         }}
       >
         {thumbnailData ? (
-          <img src={thumbnailData} alt={project.name} />
+          <img src={thumbnailData} alt={project.name} draggable={false} />
         ) : (
           <div className="project-card-placeholder">
             <span>No preview</span>
           </div>
+        )}
+        {isRegeneratingThumbnail && (
+          <span className="project-thumbnail-status project-thumbnail-status--card">
+            <PixelLoader size="sm" label={`Regenerating ${project.name} thumbnail`} />
+            <span>Regenerating…</span>
+          </span>
         )}
       </div>
       <div className="project-card-info">
@@ -99,7 +115,7 @@ export const ProjectCard = memo(function ProjectCard({
                 className="project-card-workspace text-style-body-medium"
                 title={project.workspace_subpath}
               >
-                · {project.workspace_subpath}
+                {project.workspace_subpath}
               </span>
             )}
           </div>
@@ -129,6 +145,9 @@ export const ProjectCard = memo(function ProjectCard({
           onMoveToWorkspace={onMoveToWorkspace}
           onExportAsTemplate={onExportAsTemplate}
           onUploadThumbnail={onUploadThumbnail}
+          onRegenerateThumbnail={onRegenerateThumbnail}
+          isRegeneratingThumbnail={isRegeneratingThumbnail}
+          isThumbnailCaptureInProgress={isThumbnailCaptureInProgress}
           onDelete={onDelete}
           isExternal={isExternal}
           onRemove={onRemove}
