@@ -203,6 +203,12 @@ export function ProjectGridView({
         <Button variant="secondary" onClick={onRetryFolderContents}>
           Try again
         </Button>
+        <Button variant="secondary" onClick={onNavigateUp}>
+          Back
+        </Button>
+        <Button variant="secondary" onClick={onNavigateRoot}>
+          All Projects
+        </Button>
       </div>
     );
   }

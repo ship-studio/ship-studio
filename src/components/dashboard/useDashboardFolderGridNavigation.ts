@@ -114,9 +114,14 @@ export function useDashboardFolderGridNavigation({
 }: UseDashboardFolderGridNavigationOptions) {
   const [transitionState, setTransitionState] = useState<NavigationTransition | null>(null);
   const transitionRef = useRef<NavigationTransition | null>(null);
+  const currentFolderIdRef = useRef(currentFolderId);
   const nextTransitionId = useRef(0);
   const startedAnimationId = useRef<number | null>(null);
   const pendingFocus = useRef<{ folderId: string; target: 'back' | 'open' } | null>(null);
+
+  useLayoutEffect(() => {
+    currentFolderIdRef.current = currentFolderId;
+  }, [currentFolderId]);
 
   const updateTransition = useCallback((next: NavigationTransition | null) => {
     transitionRef.current = next;
@@ -304,7 +309,10 @@ export function useDashboardFolderGridNavigation({
         })
       );
 
-      if (transitionRef.current?.id === current.id && currentFolderId === current.folderId) {
+      if (
+        transitionRef.current?.id === current.id &&
+        currentFolderIdRef.current === current.folderId
+      ) {
         updateTransition({ ...current, phase: 'waiting' });
         (destination === 'root' ? onNavigateRoot : onNavigateUp)();
       } else if (transitionRef.current?.id === current.id) {

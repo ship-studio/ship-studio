@@ -19,9 +19,22 @@ interface UseDashboardBulkActionsOptions<T extends DashboardProject> {
   pinnedSet?: ReadonlySet<string>;
   onTogglePin?: (projectPath: string, pinned: boolean) => void | Promise<void>;
   loadAll: () => Promise<void>;
-  loadFolders: () => Promise<void>;
+  refreshFolders: () => Promise<boolean>;
   showToast: (message: string, type?: 'success' | 'error' | 'info') => void;
   viewMode: ProjectViewMode;
+}
+
+interface PendingFolderRefresh {
+  updatedCount: number;
+  targetIds: string[];
+  details: FolderDetails;
+}
+
+function sameDetails(left: FolderDetails, right: FolderDetails): boolean {
+  return (
+    Object.keys(left).length === Object.keys(right).length &&
+    Object.entries(left).every(([key, value]) => right[key as keyof FolderDetails] === value)
+  );
 }
 
 /** Owns mixed project/folder selection and the list's bulk actions. */
@@ -31,7 +44,7 @@ export function useDashboardBulkActions<T extends DashboardProject>({
   pinnedSet,
   onTogglePin,
   loadAll,
-  loadFolders,
+  refreshFolders: refreshDashboardFolders,
   showToast,
   viewMode,
 }: UseDashboardBulkActionsOptions<T>) {
@@ -46,7 +59,7 @@ export function useDashboardBulkActions<T extends DashboardProject>({
   const clearProjectSelection = projectActions.handleClearProjectSelection;
   const [selectedFolderIds, setSelectedFolderIds] = useState<Set<string>>(() => new Set());
   const [folderEditTargets, setFolderEditTargets] = useState<FolderInfo[] | null>(null);
-  const folderRefreshPending = useRef<number | null>(null);
+  const folderRefreshPending = useRef<PendingFolderRefresh | null>(null);
   const visibleFolderIds = useMemo(
     () => new Set(filteredFolders.map((folder) => folder.id)),
     [filteredFolders]
@@ -135,16 +148,23 @@ export function useDashboardBulkActions<T extends DashboardProject>({
   const saveFolderEdit = useCallback(
     async (details: FolderDetails) => {
       const targets = folderEditTargets ?? [];
-      const pendingCount = folderRefreshPending.current;
-      const result =
-        pendingCount === null
-          ? await updateFoldersSequentially(targets, details)
-          : { updatedCount: pendingCount };
+      const pending = folderRefreshPending.current;
+      const matchingPending =
+        pending &&
+        pending.targetIds.length === targets.length &&
+        pending.targetIds.every((id, index) => targets[index]?.id === id) &&
+        sameDetails(pending.details, details);
+      const result = matchingPending
+        ? { updatedCount: pending.updatedCount }
+        : await updateFoldersSequentially(targets, details);
       try {
-        await refreshFolders(loadFolders);
+        const refreshed = await refreshFolders(refreshDashboardFolders);
+        if (!refreshed) throw new Error('Could not refresh dashboard folders.');
         folderRefreshPending.current = null;
       } catch (error) {
-        folderRefreshPending.current = result.errorMessage ? null : result.updatedCount;
+        folderRefreshPending.current = result.errorMessage
+          ? null
+          : { updatedCount: result.updatedCount, targetIds: targets.map(({ id }) => id), details };
         const refreshErrorMessage = formatCommandError(asCommandError(error));
         const failedResult = {
           ...result,
@@ -169,7 +189,7 @@ export function useDashboardBulkActions<T extends DashboardProject>({
       }
       return result;
     },
-    [folderEditTargets, loadFolders, showToast]
+    [folderEditTargets, refreshDashboardFolders, showToast]
   );
 
   useCommands(

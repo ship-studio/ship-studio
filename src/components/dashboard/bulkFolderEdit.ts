@@ -1,5 +1,5 @@
 import { asCommandError, formatCommandError } from '../../lib/errors';
-import { listFolders, renameFolder, type FolderDetails, type FolderInfo } from '../../lib/folders';
+import { renameFolder, type FolderDetails, type FolderInfo } from '../../lib/folders';
 
 export interface BulkFolderEditResult {
   updatedCount: number;
@@ -32,13 +32,9 @@ export async function updateFoldersSequentially(
   return { updatedCount };
 }
 
-/** Refresh the dashboard list and verify the folder read was successful. */
-export async function refreshFolders(
-  refresh: () => Promise<void>,
-  verify: typeof listFolders = listFolders
-): Promise<void> {
-  await refresh();
-  await verify();
+/** Refresh the dashboard through its bounded loader and return whether it succeeded. */
+export async function refreshFolders(refresh: () => Promise<boolean>): Promise<boolean> {
+  return refresh();
 }
 
 /** Describe a complete or partial folder edit in UI-friendly language. */

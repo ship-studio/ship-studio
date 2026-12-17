@@ -69,28 +69,17 @@ describe('updateFoldersSequentially', () => {
 });
 
 describe('refreshFolders', () => {
-  it('runs the dashboard refresh and verifies that the folder read succeeded', async () => {
-    const order: string[] = [];
+  it('returns the bounded dashboard refresh result without a second read', async () => {
+    const refresh = vi.fn(() => Promise.resolve(true));
 
-    await refreshFolders(
-      () => {
-        order.push('refresh');
-        return Promise.resolve();
-      },
-      () => {
-        order.push('verify');
-        return Promise.resolve([]);
-      }
-    );
-
-    expect(order).toEqual(['refresh', 'verify']);
+    await expect(refreshFolders(refresh)).resolves.toBe(true);
+    expect(refresh).toHaveBeenCalledOnce();
   });
 
-  it('propagates a failed verification so a caller can retry only the refresh', async () => {
-    const error = new Error('folder read failed');
-    const refresh = vi.fn(() => Promise.resolve());
+  it('returns a failed refresh so a caller can retry it', async () => {
+    const refresh = vi.fn(() => Promise.resolve(false));
 
-    await expect(refreshFolders(refresh, () => Promise.reject(error))).rejects.toBe(error);
+    await expect(refreshFolders(refresh)).resolves.toBe(false);
     expect(refresh).toHaveBeenCalledOnce();
   });
 });

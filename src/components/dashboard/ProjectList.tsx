@@ -141,9 +141,7 @@ export function ProjectList({
   onRegenerateThumbnail,
   regeneratingThumbnailProjectPath,
 }: ProjectListProps) {
-  /** Hidden <input type="file"> reused across cards. The current upload
-   *  target lives in a ref (not state) so the change handler reads the
-   *  freshest path even if the user clicks fast through several cards. */
+  /** Hidden file input; the ref keeps the current upload target fresh. */
   const thumbnailInputRef = useRef<HTMLInputElement>(null);
   const thumbnailTargetPathRef = useRef<string | null>(null);
   const thumbnailUploadVersion = useRef(new Map<string, number>());
@@ -307,7 +305,7 @@ export function ProjectList({
     pinnedSet,
     onTogglePin,
     loadAll,
-    loadFolders,
+    refreshFolders,
     showToast,
     viewMode: projectViewMode,
   });

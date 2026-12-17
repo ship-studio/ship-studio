@@ -1,13 +1,12 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { _reset, getSnapshot } from '../../commands/registry';
-import { listFolders, renameFolder, type FolderInfo } from '../../lib/folders';
+import { renameFolder, type FolderInfo } from '../../lib/folders';
 import type { DashboardProject } from '../../lib/project';
 import { useDashboardBulkActions } from './useDashboardBulkActions';
 
 vi.mock('../../lib/folders', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../lib/folders')>()),
-  listFolders: vi.fn(),
   renameFolder: vi.fn(),
 }));
 
@@ -42,7 +41,7 @@ describe('useDashboardBulkActions', () => {
       filteredProjects: [project],
       filteredFolders: [folder],
       loadAll: vi.fn(async () => {}),
-      loadFolders: vi.fn(async () => {}),
+      refreshFolders: vi.fn(() => Promise.resolve(true)),
       showToast: vi.fn(),
       viewMode: 'list' as const,
     };
@@ -94,14 +93,12 @@ describe('useDashboardBulkActions', () => {
       filteredProjects: [],
       filteredFolders: [folder],
       loadAll: vi.fn(async () => {}),
-      loadFolders: vi.fn(async () => {}),
+      refreshFolders: vi.fn(() => Promise.resolve(true)),
       showToast: vi.fn(),
       viewMode: 'list' as const,
     };
     vi.mocked(renameFolder).mockResolvedValue(undefined);
-    vi.mocked(listFolders)
-      .mockRejectedValueOnce(new Error('folder read failed'))
-      .mockResolvedValueOnce([folder]);
+    props.refreshFolders.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
 
     const { result } = renderHook(() => useDashboardBulkActions(props));
     act(() => {
@@ -113,13 +110,45 @@ describe('useDashboardBulkActions', () => {
     await act(async () => {
       firstResult = await result.current.saveFolderEdit({ color: 'teal' });
     });
-    expect(firstResult?.refreshErrorMessage).toBe('folder read failed');
+    expect(firstResult?.refreshErrorMessage).toBe('Could not refresh dashboard folders.');
     expect(renameFolder).toHaveBeenCalledTimes(1);
 
     await act(async () => {
       await result.current.saveFolderEdit({ color: 'teal' });
     });
     expect(renameFolder).toHaveBeenCalledTimes(1);
-    expect(listFolders).toHaveBeenCalledTimes(2);
+    expect(props.refreshFolders).toHaveBeenCalledTimes(2);
+  });
+
+  it('saves changed details instead of treating them as a refresh-only retry', async () => {
+    const props = {
+      filteredProjects: [],
+      filteredFolders: [folder],
+      loadAll: vi.fn(async () => {}),
+      refreshFolders: vi
+        .fn(() => Promise.resolve(false))
+        .mockResolvedValueOnce(false)
+        .mockResolvedValueOnce(true),
+      showToast: vi.fn(),
+      viewMode: 'list' as const,
+    };
+    vi.mocked(renameFolder).mockResolvedValue(undefined);
+    const { result } = renderHook(() => useDashboardBulkActions(props));
+    act(() => {
+      result.current.handleToggleFolderSelection(folder.id);
+    });
+    act(() => {
+      result.current.beginFolderEdit();
+    });
+
+    await act(async () => {
+      await result.current.saveFolderEdit({ color: 'red' });
+    });
+    await act(async () => {
+      await result.current.saveFolderEdit({ color: 'blue' });
+    });
+
+    expect(renameFolder).toHaveBeenCalledTimes(2);
+    expect(renameFolder).toHaveBeenLastCalledWith(folder.id, undefined, { color: 'blue' });
   });
 });

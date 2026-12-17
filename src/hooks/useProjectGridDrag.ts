@@ -569,7 +569,9 @@ export function useProjectGridDrag({
       waitForPointerRelease = true
     ): Promise<void> => {
       removePointerListeners();
-      applyOrder(session.startOrder);
+      if (session.scopeSignature === currentInputSignatureRef.current) {
+        applyOrder(session.startOrder);
+      }
       setAnnouncement(message);
       if (waitForPointerRelease && !session.pointerReleased && session.pointerId !== undefined) {
         deferClickSuppressionExpiry(session.pointerId);
@@ -759,11 +761,15 @@ export function useProjectGridDrag({
       }
 
       if (target.folderId || target.root) {
-        applyOrder(session.startOrder);
+        if (session.scopeSignature === currentInputSignatureRef.current) {
+          applyOrder(session.startOrder);
+        }
         return;
       }
       if (!target.projectPath || !canReorderRef.current) {
-        applyOrder(session.startOrder);
+        if (session.scopeSignature === currentInputSignatureRef.current) {
+          applyOrder(session.startOrder);
+        }
         return;
       }
       if (target.placement) {
@@ -889,7 +895,9 @@ export function useProjectGridDrag({
             error: error instanceof Error ? error.message : String(error),
           }
         );
-        applyOrder(session.startOrder);
+        if (session.scopeSignature === currentInputSignatureRef.current) {
+          applyOrder(session.startOrder);
+        }
         await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
         const host = overlayHost.current;
         if (host) delete host.dataset.projectGridOverFolder;
@@ -943,7 +951,9 @@ export function useProjectGridDrag({
         );
       }
       if (activeRef.current !== session) return;
-      applyOrder(session.startOrder.filter((path) => path !== session.path));
+      if (session.scopeSignature === currentInputSignatureRef.current) {
+        applyOrder(session.startOrder.filter((path) => path !== session.path));
+      }
       setAnnouncement(`${session.name} moved into ${folderName}.`);
       stopSession(session);
     },
@@ -966,7 +976,9 @@ export function useProjectGridDrag({
           projectPath: session.path,
           error: error instanceof Error ? error.message : String(error),
         });
-        applyOrder(session.startOrder);
+        if (session.scopeSignature === currentInputSignatureRef.current) {
+          applyOrder(session.startOrder);
+        }
         await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
         await animateOverlayTo({ x: session.sourceRect.left, y: session.sourceRect.top }, 1, 1, 1);
         if (activeRef.current === session) {
@@ -987,7 +999,9 @@ export function useProjectGridDrag({
         );
       }
       if (activeRef.current !== session) return;
-      applyOrder(session.startOrder.filter((path) => path !== session.path));
+      if (session.scopeSignature === currentInputSignatureRef.current) {
+        applyOrder(session.startOrder.filter((path) => path !== session.path));
+      }
       setAnnouncement(`${session.name} moved to All Projects.`);
       stopSession(session);
     },

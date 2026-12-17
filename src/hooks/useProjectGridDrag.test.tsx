@@ -1,5 +1,4 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useProjectGridDrag } from './useProjectGridDrag';
 
@@ -503,15 +502,13 @@ describe('useProjectGridDrag pointer lifecycle', () => {
   it('keeps a released folder drop alive when its callback refreshes the item list', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     let finishDrop: (() => void) | undefined;
-    function DropGrid() {
-      const [projectPaths, setProjectPaths] = useState(paths);
+    function DropGrid({ projectPaths = paths }: { projectPaths?: string[] }) {
       const { activePath, gridRef, orderedPaths, onGridPointerDown } = useProjectGridDrag({
         projectPaths,
         folders: [{ id: 'destination', name: 'Destination' }],
         canReorder: true,
         canDropIntoFolder: true,
-        onDropProjectIntoFolder: async (path) => {
-          setProjectPaths((current) => current.filter((item) => item !== path));
+        onDropProjectIntoFolder: async () => {
           await new Promise<void>((resolve) => {
             finishDrop = resolve;
           });
@@ -539,7 +536,7 @@ describe('useProjectGridDrag pointer lifecycle', () => {
       );
     }
 
-    render(<DropGrid />);
+    const view = render(<DropGrid />);
     const grid = screen.getByTestId('grid');
     const items = grid.querySelectorAll('[data-project-grid-item]');
     setGridRects(grid, items);
@@ -557,9 +554,15 @@ describe('useProjectGridDrag pointer lifecycle', () => {
     });
 
     expect(screen.getByTestId('active-path')).toHaveTextContent('/projects/alpha');
+    view.rerender(<DropGrid projectPaths={['/root/one', '/root/two']} />);
     act(() => finishDrop?.());
     await act(async () => vi.runOnlyPendingTimersAsync());
     expect(screen.getByTestId('active-path')).toBeEmptyDOMElement();
+    expect(
+      [...screen.getByTestId('grid').querySelectorAll('[data-project-grid-item]')].map((item) =>
+        item.getAttribute('data-project-grid-key')
+      )
+    ).toEqual(['folder:destination', '/root/one', '/root/two']);
   });
 
   it('does not commit through a new scope callback when item data is unchanged', async () => {
