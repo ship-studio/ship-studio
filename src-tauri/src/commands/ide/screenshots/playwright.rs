@@ -724,6 +724,19 @@ const { chromium } = require('playwright');
             const homepageScroller = () => {
                 const main = [...document.querySelectorAll('main, [role="main"]')].find(isVisibleInViewport);
                 if (main) {
+                    const mainRect = main.getBoundingClientRect();
+                    const contentScroller = [...main.querySelectorAll('*')]
+                        .filter((element) => {
+                            const style = getComputedStyle(element);
+                            const rect = element.getBoundingClientRect();
+                            return /(auto|scroll)/.test(style.overflowY) &&
+                                element.scrollHeight > element.clientHeight && element.clientHeight > 0 &&
+                                isVisibleInViewport(element) && rect.width >= mainRect.width * 0.5 &&
+                                rect.height >= mainRect.height * 0.5;
+                        })
+                        .sort((a, b) => b.clientHeight - a.clientHeight)[0];
+                    if (contentScroller) return contentScroller;
+
                     let candidate = main;
                     while (candidate && candidate !== document.body) {
                         const style = getComputedStyle(candidate);
@@ -1817,6 +1830,9 @@ mod thumbnail_capture_script_tests {
         assert!(script.contains(
             "document.querySelectorAll('main, [role=\"main\"]')].find(isVisibleInViewport)"
         ));
+        assert!(script.contains("main.querySelectorAll('*')"));
+        assert!(script.contains("rect.width >= mainRect.width * 0.5"));
+        assert!(script.contains("rect.height >= mainRect.height * 0.5"));
         assert!(script.contains("candidate = candidate.parentElement"));
         assert!(script.contains("isVisibleInViewport(element)"));
         assert!(script.contains("const container = homepageScroller()"));

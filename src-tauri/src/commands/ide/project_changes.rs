@@ -43,7 +43,11 @@ const GENERATED_DIRS: &[&str] = &[
     "__pycache__",
 ];
 
-fn include_entry(entry: &DirEntry, static_assets_root: Option<&Path>) -> bool {
+fn include_entry(
+    entry: &DirEntry,
+    static_assets_root: Option<&Path>,
+    generated_workspace_ancestor: Option<&Path>,
+) -> bool {
     if entry.depth() == 0 {
         return true;
     }
@@ -55,14 +59,51 @@ fn include_entry(entry: &DirEntry, static_assets_root: Option<&Path>) -> bool {
     );
     let is_in_static_workspace =
         static_assets_root.is_some_and(|root| entry.path().starts_with(root));
-    !(is_generated_directory && !(is_static_asset_directory && is_in_static_workspace))
+    let is_outside_workspace_in_generated_ancestor = static_assets_root
+        .zip(generated_workspace_ancestor)
+        .is_some_and(|(root, prefix)| {
+            entry.path().starts_with(prefix)
+                && !entry.path().starts_with(root)
+                && !root.starts_with(entry.path())
+        });
+    if is_outside_workspace_in_generated_ancestor {
+        return false;
+    }
+    let is_workspace_ancestor =
+        static_assets_root.is_some_and(|root| root.starts_with(entry.path()));
+    !(is_generated_directory
+        && !(is_static_asset_directory && is_in_static_workspace)
+        && !is_workspace_ancestor)
+}
+
+fn generated_workspace_ancestor(
+    workspace: &Path,
+    traversal_root: &Path,
+) -> Option<std::path::PathBuf> {
+    workspace
+        .ancestors()
+        .take_while(|ancestor| *ancestor != traversal_root)
+        .filter(|ancestor| {
+            GENERATED_DIRS.contains(
+                &ancestor
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .as_ref(),
+            )
+        })
+        .last()
+        .map(Path::to_path_buf)
 }
 
 fn fingerprint_project(root: &Path) -> Result<String, CommandError> {
     // Resolve and classify the same workspace that the dev server uses. Static
     // workspaces serve authored files from build/ and dist/; framework builds
     // remain generated output even when the repo root is forced static.
-    let workspace = crate::utils::resolve_workspace_path(root);
+    let traversal_root = root
+        .canonicalize()
+        .map_err(|error| CommandError::from(format!("Failed to resolve project root: {error}")))?;
+    let workspace = crate::utils::resolve_workspace_path(&traversal_root);
     let project_type = crate::commands::projects::detect_project_type(&workspace);
     let force_static_serve = std::fs::read_to_string(root.join(".shipstudio/project.json"))
         .ok()
@@ -72,8 +113,19 @@ fn fingerprint_project(root: &Path) -> Result<String, CommandError> {
     let include_static_assets = project_type == ProjectType::Statichtml
         || (force_static_serve
             && matches!(project_type, ProjectType::Generic | ProjectType::Unknown));
-    let static_assets_root = include_static_assets.then_some(workspace);
-    let walker = WalkBuilder::new(root)
+    // The walker reports canonical paths when it encounters the real target of
+    // an in-root workspace symlink. Compare against that same path, but never
+    // let canonicalization move the selected workspace outside the project.
+    let static_assets_root = include_static_assets
+        .then(|| workspace.canonicalize().ok())
+        .flatten()
+        .filter(|workspace| workspace.starts_with(&traversal_root));
+    let generated_workspace_ancestor = static_assets_root
+        .as_deref()
+        .and_then(|workspace| generated_workspace_ancestor(workspace, &traversal_root));
+    let static_assets_root_for_walk = static_assets_root.clone();
+    let generated_workspace_ancestor_for_walk = generated_workspace_ancestor.clone();
+    let walker = WalkBuilder::new(&traversal_root)
         .hidden(false)
         .ignore(false)
         .git_ignore(false)
@@ -82,7 +134,13 @@ fn fingerprint_project(root: &Path) -> Result<String, CommandError> {
         .parents(false)
         .max_depth(Some(MAX_SCAN_DEPTH))
         .sort_by_file_name(|left, right| left.cmp(right))
-        .filter_entry(move |entry| include_entry(entry, static_assets_root.as_deref()))
+        .filter_entry(move |entry| {
+            include_entry(
+                entry,
+                static_assets_root_for_walk.as_deref(),
+                generated_workspace_ancestor_for_walk.as_deref(),
+            )
+        })
         .build();
 
     let mut hasher = DefaultHasher::new();
@@ -94,9 +152,24 @@ fn fingerprint_project(root: &Path) -> Result<String, CommandError> {
             continue;
         }
 
-        let relative_path = entry.path().strip_prefix(root).map_err(|error| {
-            CommandError::from(format!("Failed to resolve a project file path: {error}"))
-        })?;
+        if generated_workspace_ancestor
+            .as_deref()
+            .is_some_and(|prefix| {
+                entry.path().starts_with(prefix)
+                    && static_assets_root
+                        .as_deref()
+                        .is_some_and(|workspace| workspace.starts_with(entry.path()))
+            })
+        {
+            continue;
+        }
+
+        let relative_path = entry
+            .path()
+            .strip_prefix(&traversal_root)
+            .map_err(|error| {
+                CommandError::from(format!("Failed to resolve a project file path: {error}"))
+            })?;
         let metadata = std::fs::symlink_metadata(entry.path()).map_err(|error| {
             CommandError::from(format!("Failed to inspect a project file: {error}"))
         })?;
@@ -228,6 +301,77 @@ mod tests {
         fs::create_dir_all(workspace.join("dist")).unwrap();
         let stylesheet = workspace.join("dist/site.css");
         fs::write(&stylesheet, "body { color: red }").unwrap();
+        let before = fingerprint_project(project.path()).expect("initial fingerprint");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        fs::write(&stylesheet, "body { color: blue }").unwrap();
+        let after = fingerprint_project(project.path()).expect("updated fingerprint");
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn fingerprint_traverses_generated_ancestors_without_tracking_sibling_outputs() {
+        let project = tempfile::tempdir().expect("temporary project directory");
+        fs::write(project.path().join("package.json"), "{}").unwrap();
+        let workspace = project.path().join("build/group/site");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("index.html"), "<main>Static site</main>").unwrap();
+        fs::create_dir_all(project.path().join(".shipstudio")).unwrap();
+        fs::write(
+            project.path().join(".shipstudio/project.json"),
+            r#"{"workspace_subpath":"build/group/site"}"#,
+        )
+        .unwrap();
+        fs::write(
+            project.path().join("build/group/unrelated.map"),
+            "generated",
+        )
+        .unwrap();
+        let stylesheet = workspace.join("style.css");
+        fs::write(&stylesheet, "body { color: red }").unwrap();
+
+        let before = fingerprint_project(project.path()).expect("initial fingerprint");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        fs::write(
+            project.path().join("build/group/unrelated.map"),
+            "changed output",
+        )
+        .unwrap();
+        let unrelated_output =
+            fingerprint_project(project.path()).expect("sibling output fingerprint");
+        assert_eq!(before, unrelated_output);
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        fs::write(&stylesheet, "body { color: blue }").unwrap();
+        let after = fingerprint_project(project.path()).expect("updated fingerprint");
+        assert_ne!(unrelated_output, after);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fingerprint_normalizes_in_root_workspace_symlinks_for_asset_exclusions() {
+        use std::os::unix::fs::symlink;
+
+        let project = tempfile::tempdir().expect("temporary project directory");
+        fs::write(project.path().join("package.json"), "{}").unwrap();
+        let real_workspace = project.path().join("real-site");
+        fs::create_dir_all(&real_workspace).unwrap();
+        fs::write(
+            real_workspace.join("index.html"),
+            "<main>Static site</main>",
+        )
+        .unwrap();
+        fs::create_dir_all(project.path().join("apps")).unwrap();
+        symlink("../real-site", project.path().join("apps/site")).unwrap();
+        fs::create_dir_all(project.path().join(".shipstudio")).unwrap();
+        fs::write(
+            project.path().join(".shipstudio/project.json"),
+            r#"{"workspace_subpath":"apps/site"}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(real_workspace.join("build")).unwrap();
+        let stylesheet = real_workspace.join("build/site.css");
+        fs::write(&stylesheet, "body { color: red }").unwrap();
+
         let before = fingerprint_project(project.path()).expect("initial fingerprint");
         std::thread::sleep(std::time::Duration::from_millis(2));
         fs::write(&stylesheet, "body { color: blue }").unwrap();
