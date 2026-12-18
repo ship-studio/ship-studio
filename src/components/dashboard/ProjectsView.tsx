@@ -61,6 +61,13 @@ interface ProjectsViewProps {
   onTogglePin?: (projectPath: string, pinned: boolean) => void;
   /** Open the workspace switcher (chip beside "All Projects"). */
   onSwitchAccount?: () => void;
+  /** Capture a thumbnail for this project. */
+  onRegenerateThumbnail: (
+    projectPath: string,
+    projectName: string
+  ) => Promise<{ thumbnailData: string | null; changed: boolean } | null>;
+  /** Path with a manual thumbnail capture in progress. */
+  regeneratingThumbnailProjectPath: string | null;
 }
 
 export const ProjectsView = memo(function ProjectsView({
@@ -91,6 +98,8 @@ export const ProjectsView = memo(function ProjectsView({
   pinnedSet,
   onTogglePin,
   onSwitchAccount,
+  onRegenerateThumbnail,
+  regeneratingThumbnailProjectPath,
 }: ProjectsViewProps) {
   return (
     <>
@@ -109,6 +118,8 @@ export const ProjectsView = memo(function ProjectsView({
             pinnedSet={pinnedSet}
             onTogglePin={onTogglePin}
             onSwitchAccount={onSwitchAccount}
+            onRegenerateThumbnail={onRegenerateThumbnail}
+            regeneratingThumbnailProjectPath={regeneratingThumbnailProjectPath}
           />
           {!projectsLoading && (
             <PluginSlot

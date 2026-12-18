@@ -9,6 +9,8 @@ import { sessionRegistry } from '../lib/sessionRegistry';
 import { checkForUpdate } from '../lib/updater';
 import { checkIdeAvailability, openInIde, openInFinder } from '../lib/ide';
 import { logger } from '../lib/logger';
+import { asCommandError, formatCommandError } from '../lib/errors';
+import { showThumbnailCaptureFeedback } from '../lib/projectThumbnailFeedback';
 import { kbd } from '../lib/shortcuts';
 import { basename } from '../lib/paths';
 import { fileManagerName } from '../lib/setup';
@@ -53,6 +55,13 @@ export interface UseAppCommandsParams {
   handleStopDevServer: (projectPath: string) => Promise<void> | void;
   /** Predicate: is a dev server currently tracked for the given project? */
   isDevServerRunning: (projectPath: string) => boolean;
+  /** Manually capture and reload a project thumbnail. */
+  regenerateProjectThumbnail: (
+    projectPath: string,
+    projectName: string
+  ) => Promise<{ thumbnailData: string | null; changed: boolean } | null>;
+  /** Project currently undergoing a manual thumbnail capture, if any. */
+  regeneratingThumbnailProjectPath: string | null;
   /** Current education-mode state, so the command can read "Enter" vs "Exit". */
   isEducationMode: boolean;
   setIsEducationMode: (mode: boolean) => void;
@@ -74,6 +83,8 @@ export function useAppCommands({
   handleStartDevServer,
   handleStopDevServer,
   isDevServerRunning,
+  regenerateProjectThumbnail,
+  regeneratingThumbnailProjectPath,
   isEducationMode,
   setIsEducationMode,
   compactWorkspaceToolbarEnabled,
@@ -392,6 +403,39 @@ export function useAppCommands({
         },
       },
       {
+        id: 'project.regenerateThumbnail',
+        title: 'Regenerate thumbnail',
+        icon: <ResetIcon size={14} />,
+        category: 'action' as const,
+        when: 'project' as const,
+        subtitle: regeneratingThumbnailProjectPath
+          ? 'A thumbnail capture is already in progress'
+          : undefined,
+        keywords: ['thumbnail', 'screenshot', 'preview', 'capture', 'refresh'],
+        run: async () => {
+          if (regeneratingThumbnailProjectPath) {
+            showToast('A thumbnail capture is already in progress.', 'info');
+            return;
+          }
+          if (!currentProject) return;
+          showToast('Regenerating project thumbnail…', 'info');
+          try {
+            const result = await regenerateProjectThumbnail(
+              currentProject.path,
+              currentProject.name
+            );
+            showThumbnailCaptureFeedback(result, showToast);
+          } catch (error) {
+            const message = formatCommandError(asCommandError(error));
+            logger.warn('[useAppCommands] regenerateProjectThumbnail failed', {
+              projectPath: currentProject.path,
+              error: message,
+            });
+            showToast(`Couldn’t regenerate thumbnail: ${message}`, 'error');
+          }
+        },
+      },
+      {
         id: 'ide.finder',
         title: `Reveal in ${fileManagerName()}`,
         icon: <FolderOpenIcon size={14} />,
@@ -440,6 +484,9 @@ export function useAppCommands({
     restart,
     handleStopDevServer,
     isDevServerRunning,
+    regenerateProjectThumbnail,
+    regeneratingThumbnailProjectPath,
+    showToast,
     runFinder,
     runIde,
     ide,

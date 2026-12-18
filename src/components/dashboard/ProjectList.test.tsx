@@ -14,7 +14,13 @@ const mocks = vi.hoisted(() => ({
   getDashboardProjects: vi.fn(),
   getProjectThumbnail: vi.fn(),
   listFolders: vi.fn(),
+  createFolder: vi.fn(),
   getFiledProjectPaths: vi.fn(),
+  getFolderProjects: vi.fn(),
+  moveProjectToFolder: vi.fn(),
+  moveFolder: vi.fn(),
+  dropSettled: vi.fn(),
+  showToast: vi.fn(),
   logger: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() },
 }));
 
@@ -29,15 +35,17 @@ vi.mock('../../lib/project', () => ({
   exportProjectAsTemplate: vi.fn(),
 }));
 
-vi.mock('../../lib/folders', () => ({
+vi.mock('../../lib/folders', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../lib/folders')>()),
   listFolders: mocks.listFolders,
-  createFolder: vi.fn(),
+  createFolder: mocks.createFolder,
   renameFolder: vi.fn(),
   deleteFolder: vi.fn(),
   getFiledProjectPaths: mocks.getFiledProjectPaths,
-  getFolderProjects: vi.fn(),
+  getFolderProjects: mocks.getFolderProjects,
   getFolder: vi.fn(),
-  moveProjectToFolder: vi.fn(),
+  moveProjectToFolder: mocks.moveProjectToFolder,
+  moveFolder: mocks.moveFolder,
 }));
 
 vi.mock('@tauri-apps/api/window', () => ({
@@ -61,7 +69,7 @@ vi.mock('../../contexts/ModalContext', () => ({
   useOpenModal: () => vi.fn(),
 }));
 vi.mock('../../contexts/ToastContext', () => ({
-  useOptionalToast: () => ({ showToast: vi.fn() }),
+  useOptionalToast: () => ({ showToast: mocks.showToast }),
 }));
 vi.mock('../../hooks/useActiveAccount', () => ({
   useActiveAccount: () => ({ activeAccount: null, accounts: [] }),
@@ -98,8 +106,50 @@ vi.mock('../../hooks/useProjectRemovalActions', () => ({
 // The grid is not under test here; stub it so a failing render inside it can
 // never be mistaken for the loading state under test.
 vi.mock('./ProjectGridView', () => ({
-  ProjectGridView: ({ filteredProjects }: { filteredProjects: { name: string }[] }) => (
-    <div data-testid="grid">{filteredProjects.map((p) => p.name).join(',')}</div>
+  ProjectGridView: ({
+    filteredProjects,
+    filteredFolders,
+    totalCount,
+    onDropProjectIntoFolder,
+    onReorderProjects,
+    onOpenFolder,
+  }: {
+    filteredProjects: { name: string }[];
+    filteredFolders: { id: string; name: string }[];
+    totalCount: number;
+    onDropProjectIntoFolder?: (projectPath: string, folderId: string) => Promise<void>;
+    onReorderProjects?: (orderedPaths: string[]) => void;
+    onOpenFolder: (folderId: string) => void;
+  }) => (
+    <div data-testid="grid" data-total-count={totalCount}>
+      {filteredProjects.map((p) => p.name).join(',')}
+      {filteredFolders.map((folder) => (
+        <button key={folder.id} onClick={() => onOpenFolder(folder.id)}>
+          Open folder {folder.name}
+        </button>
+      ))}
+      {onReorderProjects && (
+        <button onClick={() => onReorderProjects(['folder:folder-1', '/p/alpha'])}>
+          Reorder mixed items
+        </button>
+      )}
+      {onDropProjectIntoFolder && (
+        <button
+          onClick={() =>
+            void onDropProjectIntoFolder('/p/alpha', 'folder-1').then(
+              () => {
+                mocks.dropSettled(null);
+              },
+              (error) => {
+                mocks.dropSettled(error);
+              }
+            )
+          }
+        >
+          Drop into folder
+        </button>
+      )}
+    </div>
   ),
 }));
 
@@ -116,9 +166,15 @@ function renderList() {
 
 describe('ProjectList loading state', () => {
   beforeEach(() => {
+    localStorage.clear();
     mocks.getProjectThumbnail.mockResolvedValue(null);
-    mocks.listFolders.mockResolvedValue([]);
-    mocks.getFiledProjectPaths.mockResolvedValue([]);
+    mocks.listFolders.mockReset().mockResolvedValue([]);
+    mocks.createFolder.mockReset().mockResolvedValue({ id: 'new-folder' });
+    mocks.getFiledProjectPaths.mockReset().mockResolvedValue([]);
+    mocks.getFolderProjects.mockReset().mockResolvedValue([]);
+    mocks.moveProjectToFolder.mockReset();
+    mocks.dropSettled.mockReset();
+    mocks.showToast.mockClear();
     mocks.getDashboardProjects.mockReset();
     mocks.logger.error.mockClear();
     mocks.logger.warn.mockClear();
@@ -135,6 +191,178 @@ describe('ProjectList loading state', () => {
     renderList();
     expect(await screen.findByTestId('grid')).toHaveTextContent('alpha');
     expect(screen.queryByText(SPINNER_LABEL)).not.toBeInTheDocument();
+  });
+
+  it('keeps the first project for each exact path before loading thumbnails', async () => {
+    const duplicatePathProjects = Array.from({ length: 6 }, (_, index) => ({
+      name: index === 0 ? 'alpha' : `duplicate-${index}`,
+      path: '/p/alpha',
+      thumbnail: index === 0 ? 'first-thumbnail' : 'later-thumbnail',
+      last_opened: index,
+      is_external: false,
+    }));
+    mocks.getDashboardProjects.mockResolvedValue([
+      ...duplicatePathProjects,
+      {
+        name: 'alpha',
+        path: '/p/other-alpha',
+        thumbnail: 'other-thumbnail',
+        last_opened: 1,
+        is_external: false,
+      },
+    ]);
+
+    renderList();
+
+    expect(await screen.findByTestId('grid')).toHaveAttribute('data-total-count', '2');
+    expect(screen.getByTestId('grid')).toHaveTextContent('alpha');
+    expect(screen.getByTestId('grid')).not.toHaveTextContent('duplicate-5');
+    expect(mocks.getProjectThumbnail.mock.calls).toEqual([['/p/alpha'], ['/p/other-alpha']]);
+  });
+
+  it('moves a dropped project and refreshes without surfacing a loading state', async () => {
+    mocks.getDashboardProjects.mockResolvedValue([
+      { name: 'alpha', path: '/p/alpha', thumbnail: null, last_opened: 2, is_external: false },
+    ]);
+    mocks.moveProjectToFolder.mockResolvedValue(undefined);
+    renderList();
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Drop into folder' }));
+
+    await waitFor(() =>
+      expect(mocks.moveProjectToFolder).toHaveBeenCalledWith('/p/alpha', 'folder-1')
+    );
+    expect(mocks.getDashboardProjects).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText(SPINNER_LABEL)).not.toBeInTheDocument();
+  });
+
+  it('shows direct child folders inside nested folders even when they contain no projects', async () => {
+    localStorage.setItem('ship-studio-project-view-mode', 'list');
+    mocks.getDashboardProjects.mockResolvedValue([]);
+    mocks.listFolders.mockResolvedValue([
+      {
+        id: 'child',
+        name: 'Child',
+        parent_id: 'parent',
+        project_count: 0,
+        preview_thumbnails: [],
+        updated_at: 2,
+      },
+      {
+        id: 'parent',
+        name: 'Parent',
+        parent_id: null,
+        project_count: 0,
+        preview_thumbnails: [],
+        updated_at: 1,
+      },
+    ]);
+    renderList();
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Open folder Parent' }));
+
+    expect(await screen.findByRole('button', { name: 'Open folder Child' })).toBeInTheDocument();
+    expect(screen.getByTestId('grid')).toHaveAttribute('data-total-count', '1');
+    expect(screen.getByText('Parent')).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: 'All Projects' }));
+    expect(await screen.findByRole('button', { name: 'Open folder Parent' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Open folder Child' })).not.toBeInTheDocument();
+  });
+
+  it('creates a new folder under the folder currently being viewed', async () => {
+    mocks.getDashboardProjects.mockResolvedValue([]);
+    mocks.listFolders.mockResolvedValue([
+      {
+        id: 'parent',
+        name: 'Parent',
+        parent_id: null,
+        project_count: 0,
+        preview_thumbnails: [],
+        updated_at: 1,
+      },
+    ]);
+    renderList();
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Open folder Parent' }));
+    await userEvent.click(screen.getByRole('button', { name: 'New Folder' }));
+    await userEvent.type(screen.getByLabelText('Folder name'), 'Nested folder');
+    await userEvent.click(screen.getByRole('button', { name: 'Create' }));
+
+    await waitFor(() =>
+      expect(mocks.createFolder).toHaveBeenCalledWith('Nested folder', 'parent', {
+        description: null,
+        icon: null,
+        color: null,
+      })
+    );
+  });
+
+  it('switches to Manual and persists mixed folder and project order after reordering', async () => {
+    mocks.getDashboardProjects.mockResolvedValue([
+      { name: 'alpha', path: '/p/alpha', thumbnail: null, last_opened: 2, is_external: false },
+    ]);
+    renderList();
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Reorder mixed items' }));
+
+    expect(await screen.findByRole('button', { name: 'Manual' })).toBeInTheDocument();
+    expect(
+      JSON.parse(localStorage.getItem('ship-studio-project-order-v1:default:root') ?? 'null')
+    ).toEqual(['folder:folder-1', '/p/alpha']);
+  });
+
+  it('reports and rejects a failed folder drop', async () => {
+    mocks.getDashboardProjects.mockResolvedValue([
+      { name: 'alpha', path: '/p/alpha', thumbnail: null, last_opened: 2, is_external: false },
+    ]);
+    mocks.moveProjectToFolder.mockRejectedValue(new Error('folder unavailable'));
+    renderList();
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Drop into folder' }));
+
+    await waitFor(() =>
+      expect(mocks.showToast).toHaveBeenCalledWith(
+        expect.stringContaining('folder unavailable'),
+        'error'
+      )
+    );
+    expect(mocks.dropSettled).toHaveBeenCalledWith(
+      expect.objectContaining({ message: 'folder unavailable' })
+    );
+    expect(mocks.getDashboardProjects).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not show the full loading state while a drop refresh is pending', async () => {
+    let resolveRefresh!: (
+      projects: {
+        name: string;
+        path: string;
+        thumbnail: null;
+        last_opened: number;
+        is_external: boolean;
+      }[]
+    ) => void;
+    mocks.getDashboardProjects
+      .mockResolvedValueOnce([
+        { name: 'alpha', path: '/p/alpha', thumbnail: null, last_opened: 2, is_external: false },
+      ])
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRefresh = resolve;
+          })
+      );
+    mocks.moveProjectToFolder.mockResolvedValue(undefined);
+    renderList();
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Drop into folder' }));
+    await waitFor(() => expect(mocks.getDashboardProjects).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText(SPINNER_LABEL)).not.toBeInTheDocument();
+    resolveRefresh([
+      { name: 'alpha', path: '/p/alpha', thumbnail: null, last_opened: 2, is_external: false },
+    ]);
+    await waitFor(() => expect(screen.getByTestId('grid')).toHaveTextContent('alpha'));
   });
 
   it('shows a retryable error instead of an empty grid when the scan rejects', async () => {

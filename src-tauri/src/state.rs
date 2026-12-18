@@ -24,6 +24,11 @@ pub static RESERVED_PORTS: LazyLock<Mutex<HashMap<(String, String), u16>>> =
 pub static RESERVED_PORT_SET: LazyLock<Mutex<HashSet<u16>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
+/// Ports acquired by the managed project lifecycle. Temporary thumbnail
+/// reservations remain unclaimed so late cleanup can release them safely.
+pub static CLAIMED_PROJECT_PORTS: LazyLock<Mutex<HashMap<(String, String), u16>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 // ============ Mobile Preview Sessions ============
 
 /// Which mobile platform a preview targets. Drives the per-platform boot, mirror
@@ -303,6 +308,32 @@ pub fn reserve_port(window_label: &str, project_path: &str, port: u16) -> bool {
     }
 }
 
+/// Claim a candidate port only if this project has no reservation yet.
+/// Returns the effective port and whether this call created the reservation.
+/// The lookup and insert share the same locks so callers can safely clean up
+/// only reservations they actually created.
+pub fn reserve_port_if_unclaimed(
+    window_label: &str,
+    project_path: &str,
+    candidate_port: u16,
+) -> Option<(u16, bool)> {
+    let (Ok(mut ports), Ok(mut port_set)) = (RESERVED_PORTS.lock(), RESERVED_PORT_SET.lock())
+    else {
+        tracing::error!("reserve_port_if_unclaimed: failed to acquire locks");
+        return None;
+    };
+    let key = (window_label.to_string(), project_path.to_string());
+    if let Some(&existing_port) = ports.get(&key) {
+        return Some((existing_port, false));
+    }
+    if port_set.contains(&candidate_port) {
+        return None;
+    }
+    port_set.insert(candidate_port);
+    ports.insert(key, candidate_port);
+    Some((candidate_port, true))
+}
+
 /// Reserve `port` for `(window, project)`, evicting any other holder of that port.
 ///
 /// Used when serve-sim has *physically bound* a port we didn't reserve (it stepped
@@ -390,6 +421,9 @@ pub fn release_port_for_window(window_label: &str) {
                 tracing::info!("Released port {} from ({}, {})", port, key.0, key.1);
             }
         }
+        if let Ok(mut claims) = CLAIMED_PROJECT_PORTS.lock() {
+            claims.retain(|(window, _), _| window != window_label);
+        }
     }
 }
 
@@ -421,7 +455,54 @@ pub fn release_port_for_project(window_label: &str, project_path: &str) {
                 project_path
             );
         }
+        if let Ok(mut claims) = CLAIMED_PROJECT_PORTS.lock() {
+            claims.remove(&(window_label.to_string(), project_path.to_string()));
+        }
     }
+}
+
+/// Mark an existing reservation as owned by the managed project lifecycle.
+pub fn claim_project_port(window_label: &str, project_path: &str, port: u16) -> bool {
+    let ports = RESERVED_PORTS.lock();
+    let claims = CLAIMED_PROJECT_PORTS.lock();
+    if let (Ok(ports), Ok(mut claims)) = (ports, claims) {
+        let key = (window_label.to_string(), project_path.to_string());
+        if ports.get(&key) != Some(&port) {
+            return false;
+        }
+        claims.insert(key, port);
+        return true;
+    }
+    false
+}
+
+/// Release a project reservation only if it still points at `expected_port`.
+/// This keeps delayed cleanup from releasing a reservation claimed by a newer
+/// managed server after the original operation timed out.
+pub fn release_port_for_project_if_matches(
+    window_label: &str,
+    project_path: &str,
+    expected_port: u16,
+) -> bool {
+    let ports_result = RESERVED_PORTS.lock();
+    let claims_result = CLAIMED_PROJECT_PORTS.lock();
+    if let (Ok(mut ports), Ok(claims)) = (ports_result, claims_result) {
+        let key = (window_label.to_string(), project_path.to_string());
+        if ports.get(&key) != Some(&expected_port) {
+            return false;
+        }
+        if claims.get(&key) == Some(&expected_port) {
+            return false;
+        }
+        drop(claims);
+        let Ok(mut port_set) = RESERVED_PORT_SET.lock() else {
+            return false;
+        };
+        ports.remove(&key);
+        port_set.remove(&expected_port);
+        return true;
+    }
+    false
 }
 
 // ============ Background Sessions Registry ============
@@ -544,11 +625,25 @@ pub fn unregister_session(project_path: &str) {
 }
 
 /// Rekey an in-memory session from `old_path` to `new_path` after a folder
-/// rename. Idempotent and safe when no session exists for `old_path`. Active
-/// sessions are blocked from renaming upstream, so in practice this migrates
-/// suspended entries that still display on the rail.
-pub fn rename_session_path(old_path: &str, new_path: &str) {
+/// rename. Idempotent and safe when no session exists for `old_path` or when
+/// the destination already has a session. Active sessions are blocked from
+/// renaming upstream, so in practice this migrates suspended entries.
+pub fn rename_session_path(old_path: &str, new_path: &str) -> bool {
+    if old_path == new_path {
+        return false;
+    }
     if let Ok(mut sessions) = PROJECT_SESSIONS.lock() {
+        // Multiple legacy aliases can resolve to one project. Keep the first
+        // (canonical) record rekeyed there instead of replacing it with a
+        // later alias-owned session.
+        if sessions.contains_key(new_path) {
+            tracing::debug!(
+                old_path = %old_path,
+                new_path = %new_path,
+                "Skipped session rekey to preserve the destination session"
+            );
+            return false;
+        }
         if let Some(session) = sessions.remove(old_path) {
             sessions.insert(new_path.to_string(), session);
             tracing::info!(
@@ -556,8 +651,10 @@ pub fn rename_session_path(old_path: &str, new_path: &str) {
                 old_path,
                 new_path
             );
+            return true;
         }
     }
+    false
 }
 
 /// Snapshot of all current sessions. Used by the rail UI and debugging.
@@ -699,6 +796,42 @@ mod mobile_session_tests {
         assert_eq!(get_reserved_port("win-A", "/tmp/pf-a"), None);
         // cleanup
         release_port_for_project("win-B", "/tmp/pf-b");
+        assert!(!is_port_reserved(port));
+    }
+
+    #[test]
+    fn conditional_port_release_preserves_a_newer_reservation() {
+        let path = "/tmp/port-release-generation";
+        let old_port = 39112;
+        let new_port = 39113;
+        assert!(reserve_port("win-release", path, old_port));
+        assert!(reserve_port("win-release", path, new_port));
+        assert!(claim_project_port("win-release", path, new_port));
+
+        assert!(!release_port_for_project_if_matches(
+            "win-release",
+            path,
+            old_port
+        ));
+        assert_eq!(get_reserved_port("win-release", path), Some(new_port));
+        assert!(!release_port_for_project_if_matches(
+            "win-release",
+            path,
+            new_port
+        ));
+        assert_eq!(get_reserved_port("win-release", path), Some(new_port));
+        release_port_for_project("win-release", path);
+        assert!(!is_port_reserved(new_port));
+    }
+
+    #[test]
+    fn conditional_port_release_cleans_up_an_ownerless_late_reservation() {
+        let path = "/tmp/port-release-late-ownerless";
+        let port = 39114;
+        assert!(reserve_port("win-late", path, port));
+
+        assert!(release_port_for_project_if_matches("win-late", path, port));
+        assert_eq!(get_reserved_port("win-late", path), None);
         assert!(!is_port_reserved(port));
     }
 

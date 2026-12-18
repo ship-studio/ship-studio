@@ -13,8 +13,15 @@ use crate::utils::validate_project_path;
 /// captures that were progressing legitimately and would have failed (or
 /// succeeded) with a far better error on their own (issue #527).
 const CAPTURE_TIMEOUT_SECS: u64 = 420;
+/// Thumbnail navigation gets one bounded retry, followed by short image/font
+/// readiness waits. Keep its total ceiling below the general full-page path.
+const THUMBNAIL_CAPTURE_TIMEOUT_SECS: u64 = 240;
 /// Ceiling for downloading Chromium during self-heal (~130MB).
 const BROWSER_INSTALL_TIMEOUT_SECS: u64 = 600;
+/// Prevent simultaneous screenshot requests from initializing the shared
+/// Playwright directory or installing its dependencies at the same time.
+static PLAYWRIGHT_ENV_SETUP_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 /// Run a capture script, self-healing the failure mode that otherwise bricks
 /// screenshots forever: the playwright npm package is present but its browser
@@ -26,13 +33,21 @@ async fn run_capture_script(
     script_path: &std::path::Path,
     playwright_env: &std::path::Path,
 ) -> Result<std::process::Output, CommandError> {
+    run_capture_script_with_timeout(script_path, playwright_env, CAPTURE_TIMEOUT_SECS).await
+}
+
+async fn run_capture_script_with_timeout(
+    script_path: &std::path::Path,
+    playwright_env: &std::path::Path,
+    timeout_secs: u64,
+) -> Result<std::process::Output, CommandError> {
     let run = || {
         let mut cmd = node_tool_command("node");
         cmd.arg(script_path).current_dir(playwright_env);
         run_with_timeout(
             tokio::process::Command::from(cmd),
             "playwright capture",
-            CAPTURE_TIMEOUT_SECS,
+            timeout_secs,
         )
     };
 
@@ -493,7 +508,8 @@ fn installed_playwright_version(playwright_dir: &std::path::Path) -> Option<(u32
 
 /// Get or create a shared Playwright environment directory.
 /// Installs Playwright and Chromium once, reused for all screenshots.
-pub(super) fn get_playwright_env() -> Result<std::path::PathBuf, CommandError> {
+pub(super) async fn get_playwright_env() -> Result<std::path::PathBuf, CommandError> {
+    let _setup_guard = PLAYWRIGHT_ENV_SETUP_LOCK.lock().await;
     let home = dirs::home_dir().ok_or("Could not determine home directory")?;
     let playwright_dir = home.join(".ship-studio").join("playwright-env");
 
@@ -507,13 +523,16 @@ pub(super) fn get_playwright_env() -> Result<std::path::PathBuf, CommandError> {
                     minor,
                     PLAYWRIGHT_INSTALL_SPEC
                 );
-                let upgrade = node_tool_command("npm")
+                let mut upgrade = node_tool_command("npm");
+                upgrade
                     .args(["install", PLAYWRIGHT_INSTALL_SPEC])
-                    .current_dir(&playwright_dir)
-                    .output()
-                    .map_err(|e| {
-                        CommandError::from(format!("Failed to upgrade playwright: {e}"))
-                    })?;
+                    .current_dir(&playwright_dir);
+                let upgrade = run_with_timeout(
+                    tokio::process::Command::from(upgrade),
+                    "npm install playwright",
+                    BROWSER_INSTALL_TIMEOUT_SECS,
+                )
+                .await?;
                 if !upgrade.status.success() {
                     let stderr = String::from_utf8_lossy(&upgrade.stderr);
                     tracing::warn!(
@@ -555,11 +574,16 @@ pub(super) fn get_playwright_env() -> Result<std::path::PathBuf, CommandError> {
 
     // Install playwright
     tracing::info!("Installing Playwright (this may take a moment on first run)...");
-    let install_output = node_tool_command("npm")
+    let mut install = node_tool_command("npm");
+    install
         .args(["install", PLAYWRIGHT_INSTALL_SPEC])
-        .current_dir(&playwright_dir)
-        .output()
-        .map_err(|e| CommandError::from(format!("Failed to run npm install playwright: {e}")))?;
+        .current_dir(&playwright_dir);
+    let install_output = run_with_timeout(
+        tokio::process::Command::from(install),
+        "npm install playwright",
+        BROWSER_INSTALL_TIMEOUT_SECS,
+    )
+    .await?;
 
     if !install_output.status.success() {
         let stderr = String::from_utf8_lossy(&install_output.stderr);
@@ -568,11 +592,16 @@ pub(super) fn get_playwright_env() -> Result<std::path::PathBuf, CommandError> {
 
     // Install Chromium browser
     tracing::info!("Installing Chromium browser...");
-    let browser_output = node_tool_command("npx")
+    let mut browser_install = node_tool_command("npx");
+    browser_install
         .args(["playwright", "install", "chromium"])
-        .current_dir(&playwright_dir)
-        .output()
-        .map_err(|e| CommandError::from(format!("Failed to install chromium: {e}")))?;
+        .current_dir(&playwright_dir);
+    let browser_output = run_with_timeout(
+        tokio::process::Command::from(browser_install),
+        "npx playwright install chromium",
+        BROWSER_INSTALL_TIMEOUT_SECS,
+    )
+    .await?;
 
     if !browser_output.status.success() {
         let stderr = String::from_utf8_lossy(&browser_output.stderr);
@@ -582,6 +611,283 @@ pub(super) fn get_playwright_env() -> Result<std::path::PathBuf, CommandError> {
 
     tracing::info!("Playwright environment ready");
     Ok(playwright_dir)
+}
+
+const THUMBNAIL_REJECTION_PREFIX: &str = "THUMBNAIL_QUALITY_REJECT:";
+
+/// Capture a fresh desktop visit to the project's homepage for its thumbnail.
+/// The isolated Playwright context has no preview state, cookies, or selection.
+pub(super) async fn capture_thumbnail_with_playwright(
+    url: &str,
+    screenshot_path: &std::path::Path,
+) -> Result<(), CommandError> {
+    ensure_node_supports_playwright().await?;
+    let playwright_env = get_playwright_env().await?;
+    let script = thumbnail_capture_script(url, screenshot_path);
+    let script_file = tempfile::Builder::new()
+        .prefix("thumbnail-capture-")
+        .suffix(".js")
+        .tempfile_in(&playwright_env)
+        .map_err(|e| {
+            crate::utils::classify_fs_error(
+                "create a thumbnail capture script",
+                &playwright_env,
+                &e,
+            )
+        })?;
+    let script_path = script_file.into_temp_path();
+    std::fs::write(&script_path, script).map_err(|e| {
+        crate::utils::classify_fs_error("write a thumbnail capture script", &script_path, &e)
+    })?;
+
+    let output = run_capture_script_with_timeout(
+        &script_path,
+        &playwright_env,
+        THUMBNAIL_CAPTURE_TIMEOUT_SECS,
+    )
+    .await?;
+
+    if output.status.success()
+        && std::fs::metadata(screenshot_path)
+            .map(|metadata| metadata.len() > 0)
+            .unwrap_or(false)
+    {
+        return Ok(());
+    }
+
+    let combined_output = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    if let Some((_, reason)) = combined_output.split_once(THUMBNAIL_REJECTION_PREFIX) {
+        let reason = reason
+            .lines()
+            .next()
+            .unwrap_or("page quality check failed")
+            .trim();
+        return Err(CommandError::expected(format!(
+            "The project homepage wasn't ready for a thumbnail ({reason}). The previous thumbnail was kept."
+        )));
+    }
+
+    Err(capture_script_error(
+        "Project thumbnail capture",
+        url,
+        &output,
+    ))
+}
+
+fn thumbnail_capture_script(url: &str, screenshot_path: &std::path::Path) -> String {
+    const TEMPLATE: &str = r#"
+const { chromium } = require('playwright');
+
+(async () => {
+    let browser;
+    let context;
+    try {
+        browser = await chromium.launch({ args: ['--disable-gpu'] });
+        context = await browser.newContext({
+            viewport: { width: 1280, height: 800 },
+            deviceScaleFactor: 1,
+        });
+        const page = await context.newPage();
+        const homepage = new URL(__THUMBNAIL_URL__);
+        homepage.pathname = '/';
+        homepage.search = '';
+        homepage.hash = '';
+
+        let response;
+        try {
+            response = await page.goto(homepage.href, { waitUntil: 'load', timeout: 60000 });
+        } catch (err) {
+            const message = String((err && err.message) || err);
+            if (!/Timeout|ERR_CONNECTION_REFUSED|ERR_INVALID_HTTP_RESPONSE|ERR_ABORTED/.test(message)) throw err;
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+            response = await page.goto(homepage.href, { waitUntil: 'load', timeout: 120000 });
+        }
+
+        const reject = (reason) => { throw new Error(__THUMBNAIL_REJECTION_PREFIX__ + reason); };
+        if (!response) reject('homepage returned no document');
+        if (response.status() >= 400) reject(`homepage returned HTTP ${response.status()}`);
+
+        const readinessResult = await page.evaluate(async () => {
+            const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+            const isVisibleInViewport = (element) => {
+                const style = getComputedStyle(element);
+                const rect = element.getBoundingClientRect();
+                return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) !== 0 &&
+                    rect.width > 0 && rect.height > 0 && rect.right > 0 && rect.bottom > 0 &&
+                    rect.left < innerWidth && rect.top < innerHeight;
+            };
+
+            const homepageScroller = () => {
+                const main = [...document.querySelectorAll('main, [role="main"]')].find(isVisibleInViewport);
+                if (main) {
+                    const mainRect = main.getBoundingClientRect();
+                    const contentScroller = [...main.querySelectorAll('*')]
+                        .filter((element) => {
+                            const style = getComputedStyle(element);
+                            const rect = element.getBoundingClientRect();
+                            return /(auto|scroll)/.test(style.overflowY) &&
+                                element.scrollHeight > element.clientHeight && element.clientHeight > 0 &&
+                                isVisibleInViewport(element) && rect.width >= mainRect.width * 0.5 &&
+                                rect.height >= mainRect.height * 0.5;
+                        })
+                        .sort((a, b) => b.clientHeight - a.clientHeight)[0];
+                    if (contentScroller) return contentScroller;
+
+                    let candidate = main;
+                    while (candidate && candidate !== document.body) {
+                        const style = getComputedStyle(candidate);
+                        if (/(auto|scroll)/.test(style.overflowY) && candidate.scrollHeight > candidate.clientHeight &&
+                            candidate.clientHeight > 0 && isVisibleInViewport(candidate)) {
+                            return candidate;
+                        }
+                        candidate = candidate.parentElement;
+                    }
+                    // A short main is still the right content target. Resetting
+                    // it is harmless, while falling through could pick a chat
+                    // panel or another independent widget.
+                    return main;
+                }
+                const candidates = [...document.querySelectorAll('body, body *')].filter((element) => {
+                    const style = getComputedStyle(element);
+                    return /(auto|scroll)/.test(style.overflowY) && element.scrollHeight > element.clientHeight &&
+                        element.clientHeight > 0 && isVisibleInViewport(element);
+                });
+                return candidates.sort((a, b) => b.clientHeight - a.clientHeight)[0] ?? null;
+            };
+
+            const resetScroll = () => {
+                history.scrollRestoration = 'manual';
+                document.documentElement.style.setProperty('scroll-behavior', 'auto', 'important');
+                document.body?.style.setProperty('scroll-behavior', 'auto', 'important');
+                window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+                document.documentElement.scrollTop = 0;
+                if (document.body) document.body.scrollTop = 0;
+                const container = homepageScroller();
+                if (container) container.scrollTop = 0;
+            };
+
+            // Start image readiness from the homepage's initial viewport, even
+            // if the app or browser restored a prior scroll position.
+            resetScroll();
+            const visibleImages = [...document.images].filter(isVisibleInViewport);
+            const imageReadiness = Promise.all(visibleImages.map((image) => {
+                if (image.complete) return Promise.resolve();
+                return new Promise((resolve) => {
+                    image.addEventListener('load', resolve, { once: true });
+                    image.addEventListener('error', resolve, { once: true });
+                });
+            }));
+            await Promise.race([imageReadiness, pause(5000)]);
+            await Promise.race([document.fonts?.ready ?? Promise.resolve(), pause(3000)]);
+
+            const visible = (element) => {
+                const style = getComputedStyle(element);
+                const rect = element.getBoundingClientRect();
+                return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) !== 0 &&
+                    rect.width > 0 && rect.height > 0;
+            };
+            const errorOverlaySelectors = [
+                'vite-error-overlay',
+                '#webpack-dev-server-client-overlay',
+                '#webpack-dev-server-client-overlay-div',
+                '.react-error-overlay',
+                '#react-error-overlay',
+                '.gatsby-dev-error-overlay',
+                '[data-nextjs-dialog]',
+                '[data-nextjs-build-error]',
+                'body.neterror',
+                '#main-frame-error',
+                '#error-information-popup-container',
+            ];
+            if (errorOverlaySelectors.some((selector) => [...document.querySelectorAll(selector)].some(visible))) {
+                return { problem: 'a development error overlay is visible' };
+            }
+
+            const nextPortalText = [...document.querySelectorAll('nextjs-portal')]
+                .map((portal) => portal.shadowRoot?.textContent ?? portal.textContent ?? '')
+                .join('\n');
+            const nextErrorText = /failed to compile|compilation (?:failed|error)|unhandled runtime error|internal server error|failed to resolve import|module not found/i;
+            if (nextErrorText.test(nextPortalText)) {
+                return { problem: 'the homepage displays a development or browser error' };
+            }
+
+            const hasText = [...document.querySelectorAll('body, body *')].some((element) =>
+                isVisibleInViewport(element) && element.childElementCount === 0 &&
+                (element.innerText ?? element.textContent ?? '').trim().length > 0
+            );
+            const hasImage = [...document.images].some((image) => isVisibleInViewport(image) && (!image.complete || image.naturalWidth > 0));
+            const hasGraphic = [...document.querySelectorAll('svg, canvas, video, [role="img"]')].some(isVisibleInViewport);
+            const hasBackgroundImage = [...document.querySelectorAll('body, body *')].some((element) =>
+                isVisibleInViewport(element) && /url\(/i.test(getComputedStyle(element).backgroundImage)
+            );
+            if (!hasText && !hasImage && !hasGraphic && !hasBackgroundImage) {
+                return { problem: 'the homepage rendered no visible content' };
+            }
+
+            // Force the final frame to the top and clear browser
+            // selection/focus artifacts before taking the screenshot.
+            resetScroll();
+            window.getSelection()?.removeAllRanges();
+            if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+
+            // The Next.js dev indicator is not an error by itself; errors in
+            // its shadow root were checked above, so hide only the indicator.
+            document.querySelectorAll('nextjs-portal').forEach((portal) => {
+                portal.style.setProperty('display', 'none', 'important');
+            });
+            const container = homepageScroller();
+            return {
+                problem: null,
+                finalScrollY: Math.max(
+                    window.scrollY || 0,
+                    document.documentElement.scrollTop || 0,
+                    document.body?.scrollTop || 0,
+                    container?.scrollTop || 0
+                ),
+            };
+        });
+        if (readinessResult?.problem) reject(readinessResult.problem);
+        if (readinessResult?.finalScrollY !== 0) reject('homepage could not be returned to the top');
+        await page.screenshot({ path: __THUMBNAIL_OUTPUT_PATH__, fullPage: false, animations: 'disabled', caret: 'hide', timeout: 30000 });
+        console.log('Thumbnail screenshot saved');
+    } finally {
+        if (context) await context.close().catch(() => {});
+        if (browser) await browser.close().catch(() => {});
+    }
+})().catch((err) => {
+    console.error(String((err && err.message) || err));
+    process.exit(1);
+});
+"#;
+
+    let values = [
+        ("__THUMBNAIL_URL__", js_string(url)),
+        (
+            "__THUMBNAIL_OUTPUT_PATH__",
+            js_string(&screenshot_path.to_string_lossy()),
+        ),
+        (
+            "__THUMBNAIL_REJECTION_PREFIX__",
+            js_string(THUMBNAIL_REJECTION_PREFIX),
+        ),
+    ];
+    let mut output = String::with_capacity(TEMPLATE.len());
+    let mut remaining = TEMPLATE;
+    while let Some((index, token, value)) = values
+        .iter()
+        .filter_map(|(token, value)| remaining.find(token).map(|index| (index, token, value)))
+        .min_by_key(|(index, _, _)| *index)
+    {
+        output.push_str(&remaining[..index]);
+        output.push_str(value);
+        remaining = &remaining[index + token.len()..];
+    }
+    output.push_str(remaining);
+    output
 }
 
 /// Capture a full-page screenshot using Playwright.
@@ -626,7 +932,7 @@ pub async fn capture_fullpage_playwright(
     }
 
     // Get the shared Playwright environment
-    let playwright_env = get_playwright_env()?;
+    let playwright_env = get_playwright_env().await?;
 
     // Generate timestamped filename
     let timestamp = std::time::SystemTime::now()
@@ -858,7 +1164,7 @@ pub async fn capture_viewport_playwright(
     }
 
     // Get the shared Playwright environment
-    let playwright_env = get_playwright_env()?;
+    let playwright_env = get_playwright_env().await?;
 
     // Generate timestamped filename
     let timestamp = std::time::SystemTime::now()
@@ -1470,5 +1776,67 @@ mod node_version_tests {
         // An unparseable probe must never block captures (issue #440).
         assert_eq!(node_major_version(""), None);
         assert_eq!(node_major_version("command not found"), None);
+    }
+}
+
+#[cfg(test)]
+mod thumbnail_capture_script_tests {
+    use super::thumbnail_capture_script;
+
+    #[test]
+    fn capture_script_uses_a_fresh_desktop_homepage_and_checks_readiness() {
+        let script = thumbnail_capture_script(
+            "http://localhost:5173/nested/page?preview=1#section",
+            std::path::Path::new("/tmp/Oscar's thumbnail.png"),
+        );
+
+        for required in [
+            "browser.newContext({",
+            "viewport: { width: 1280, height: 800 }",
+            "homepage.pathname = '/'",
+            "homepage.search = ''",
+            "behavior: 'instant'",
+            "window.getSelection()?.removeAllRanges()",
+            "document.fonts?.ready",
+            "Promise.race([imageReadiness, pause(5000)])",
+            "vite-error-overlay",
+            "data-nextjs-dialog",
+            "THUMBNAIL_QUALITY_REJECT:",
+        ] {
+            assert!(script.contains(required), "missing {required}");
+        }
+        assert!(script.contains("Oscar's thumbnail.png"));
+    }
+
+    #[test]
+    fn capture_script_does_not_rewrite_placeholder_text_in_the_output_path() {
+        let script = thumbnail_capture_script(
+            "http://localhost:5173",
+            std::path::Path::new("/tmp/__THUMBNAIL_REJECTION_PREFIX__'s thumbnail.png"),
+        );
+
+        assert!(script.contains("\"/tmp/__THUMBNAIL_REJECTION_PREFIX__'s thumbnail.png\""));
+        assert!(!script.contains("__THUMBNAIL_OUTPUT_PATH__"));
+    }
+
+    #[test]
+    fn capture_script_uses_one_visible_homepage_scroller_for_reset_and_verification() {
+        let script = thumbnail_capture_script(
+            "http://localhost:5173",
+            std::path::Path::new("/tmp/thumb.png"),
+        );
+
+        assert_eq!(script.matches("const homepageScroller = () =>").count(), 1);
+        assert!(script.contains(
+            "document.querySelectorAll('main, [role=\"main\"]')].find(isVisibleInViewport)"
+        ));
+        assert!(script.contains("main.querySelectorAll('*')"));
+        assert!(script.contains("rect.width >= mainRect.width * 0.5"));
+        assert!(script.contains("rect.height >= mainRect.height * 0.5"));
+        assert!(script.contains("candidate = candidate.parentElement"));
+        assert!(script.contains("isVisibleInViewport(element)"));
+        assert!(script.contains("const container = homepageScroller()"));
+        assert!(script.contains("container?.scrollTop || 0"));
+        assert!(!script.contains("innerHeight * 0.75"));
     }
 }

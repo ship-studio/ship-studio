@@ -86,6 +86,10 @@ export const baseCommands: CommandMap = {
   get_onboarding_test_mode: { mock: false, forceOnboarding: false },
   get_default_agent_id: 'claude',
   get_reserved_port_for_window: null,
+  find_and_reserve_port_with_ownership: { port: 3100, newly_reserved: true },
+  release_reserved_port: null,
+  release_reserved_port_if_matches: true,
+  project_pty_owns_listener: false,
   get_shipstudio_dir: HARNESS_ROOT,
   get_log_path: '/Users/harness/Library/Logs/ShipStudio',
   log_frontend_event: null,
@@ -94,6 +98,8 @@ export const baseCommands: CommandMap = {
   get_dashboard_projects: projects,
   list_projects: projects,
   get_projects: projects,
+  get_workspace_subpath: null,
+  detect_workspaces: [],
   list_external_projects: [],
   list_folders: [],
   list_pinned_projects: [],
@@ -122,6 +128,12 @@ export const baseCommands: CommandMap = {
   // `null` is the real third state here: never asked. The toggle then reflects
   // default-on, and the explainer runs before the first capture.
   get_thumbnails_enabled: null,
+  get_project_change_fingerprint: '0123456789abcdef',
+  get_project_thumbnail: null,
+  capture_project_thumbnail: {
+    path: `${HARNESS_ROOT}/acme-marketing/.shipstudio/thumbnail.png`,
+    published: true,
+  },
   get_projects_root: `${HARNESS_ROOT}`,
   is_custom_projects_root: false,
   check_ide_availability: { vscode: true, cursor: false },

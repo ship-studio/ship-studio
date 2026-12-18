@@ -15,6 +15,7 @@ import type { RefObject } from 'react';
 import { useScreenshotManagement } from './useScreenshotManagement';
 import type { PreviewHandle } from '../components/preview/Preview';
 import { getThumbnailsEnabled, setThumbnailsEnabled } from '../lib/settings';
+import { getProjectChangeFingerprint } from '../lib/ide';
 
 const invokeMock = vi.fn<(cmd: string, args?: Record<string, unknown>) => Promise<unknown>>();
 vi.mock('@tauri-apps/api/core', () => ({
@@ -34,6 +35,10 @@ vi.mock('../lib/settings', () => ({
   setThumbnailsEnabled: vi.fn().mockResolvedValue(undefined),
 }));
 
+vi.mock('../lib/ide', () => ({
+  getProjectChangeFingerprint: vi.fn(),
+}));
+
 const PROJECT = '/Users/test/ShipStudio/demo';
 
 function makeParams() {
@@ -44,6 +49,13 @@ function makeParams() {
     devServerPort: 3000,
     pasteToActiveTerminal: vi.fn(),
     currentProjectPathRef: { current: PROJECT } as unknown as RefObject<string | null>,
+    withThumbnailServer: vi.fn(
+      async (
+        _projectPath: string,
+        _projectName: string,
+        capture: (port: number) => Promise<void>
+      ) => capture(3101)
+    ),
   };
 }
 
@@ -62,6 +74,7 @@ describe('useScreenshotManagement auto-capture consent gate', () => {
     vi.clearAllMocks();
     vi.useFakeTimers();
     invokeMock.mockResolvedValue('/thumb.png');
+    vi.mocked(getProjectChangeFingerprint).mockResolvedValue('fingerprint-1');
   });
 
   afterEach(() => {
@@ -88,6 +101,32 @@ describe('useScreenshotManagement auto-capture consent gate', () => {
     expect(result.current.showThumbnailConsent).toBe(false);
   });
 
+  it('loads the project root even with an unobstructed mobile preview', async () => {
+    vi.mocked(getThumbnailsEnabled).mockResolvedValue(true);
+    const iframe = document.createElement('iframe');
+    iframe.className = 'preview-iframe';
+    iframe.getBoundingClientRect = () => new DOMRect(0, 0, 375, 600);
+    document.body.appendChild(iframe);
+    const original = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
+    Object.defineProperty(document, 'elementFromPoint', {
+      configurable: true,
+      value: () => iframe,
+    });
+    try {
+      const { result } = renderHook(() => useScreenshotManagement(makeParams()));
+      await triggerAutoCapture(result);
+
+      expect(invokeMock).toHaveBeenCalledExactlyOnceWith('capture_project_thumbnail', {
+        projectPath: PROJECT,
+        url: 'http://localhost:3000',
+      });
+    } finally {
+      iframe.remove();
+      if (original) Object.defineProperty(document, 'elementFromPoint', original);
+      else Reflect.deleteProperty(document, 'elementFromPoint');
+    }
+  });
+
   it('allowed: capture proceeds without asking', async () => {
     vi.mocked(getThumbnailsEnabled).mockResolvedValue(true);
     const { result } = renderHook(() => useScreenshotManagement(makeParams()));
@@ -99,6 +138,200 @@ describe('useScreenshotManagement auto-capture consent gate', () => {
       projectPath: PROJECT,
       url: 'http://localhost:3000',
     });
+  });
+
+  it('starts a verified server, captures the project root, and returns the refreshed image', async () => {
+    const refreshedThumbnail = 'data:image/png;base64,new';
+    invokeMock.mockImplementation((cmd) => {
+      if (cmd === 'get_project_thumbnail') {
+        return Promise.resolve(refreshedThumbnail);
+      }
+      return Promise.resolve({ path: '/thumb.png', published: true });
+    });
+    const params = makeParams();
+    const { result } = renderHook(() => useScreenshotManagement(params));
+    let captureResult: { thumbnailData: string | null; changed: boolean } | null = null;
+
+    await act(async () => {
+      captureResult = await result.current.regenerateProjectThumbnail('/hot/project', 'hot');
+    });
+
+    expect(invokeMock).toHaveBeenNthCalledWith(1, 'capture_project_thumbnail', {
+      projectPath: '/hot/project',
+      url: 'http://localhost:3101',
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(2, 'get_project_thumbnail', {
+      projectPath: '/hot/project',
+    });
+    expect(params.withThumbnailServer).toHaveBeenCalledWith(
+      '/hot/project',
+      'hot',
+      expect.any(Function)
+    );
+    expect(captureResult).toEqual({ thumbnailData: refreshedThumbnail, changed: true });
+    expect(result.current.isRegeneratingThumbnail).toBe(false);
+    expect(getThumbnailsEnabled).not.toHaveBeenCalled();
+  });
+
+  it('reports an unchanged image without claiming a custom thumbnail was regenerated', async () => {
+    const customThumbnail = 'data:image/png;base64,custom';
+    invokeMock.mockImplementation((cmd) =>
+      Promise.resolve(
+        cmd === 'get_project_thumbnail' ? customThumbnail : { path: '/thumb.png', published: false }
+      )
+    );
+    const { result } = renderHook(() => useScreenshotManagement(makeParams()));
+    let captureResult: { thumbnailData: string | null; changed: boolean } | null = null;
+
+    await act(async () => {
+      captureResult = await result.current.regenerateProjectThumbnail(PROJECT, 'demo');
+    });
+
+    expect(captureResult).toEqual({ thumbnailData: customThumbnail, changed: false });
+    expect(invokeMock).toHaveBeenCalledWith('capture_project_thumbnail', {
+      projectPath: PROJECT,
+      url: 'http://localhost:3101',
+    });
+  });
+
+  it('keeps the busy state through server cleanup after reloading the image', async () => {
+    let finishCleanup: (() => void) | undefined;
+    const params = makeParams();
+    params.withThumbnailServer = vi.fn(async (_path, _name, capture) => {
+      await capture(3200);
+      await new Promise<void>((resolve) => {
+        finishCleanup = resolve;
+      });
+    });
+    const { result } = renderHook(() => useScreenshotManagement(params));
+    let capture: Promise<unknown> | undefined;
+
+    act(() => {
+      capture = result.current.regenerateProjectThumbnail(PROJECT, 'demo');
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(invokeMock).toHaveBeenCalledWith('get_project_thumbnail', { projectPath: PROJECT });
+    expect(result.current.regeneratingThumbnailProjectPath).toBe(PROJECT);
+    expect(result.current.isRegeneratingThumbnail).toBe(true);
+
+    await act(async () => {
+      finishCleanup?.();
+      await capture;
+    });
+    expect(result.current.isRegeneratingThumbnail).toBe(false);
+  });
+
+  it('refreshes recurring captures when the project fingerprint changes', async () => {
+    vi.mocked(getThumbnailsEnabled).mockResolvedValue(true);
+    const { result } = renderHook(() => useScreenshotManagement(makeParams()));
+    act(() => result.current.startScreenshotInterval(PROJECT));
+
+    await triggerAutoCapture(result);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+    });
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+
+    vi.mocked(getProjectChangeFingerprint).mockResolvedValueOnce('fingerprint-1');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+    });
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+
+    vi.mocked(getProjectChangeFingerprint).mockResolvedValueOnce('fingerprint-2');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+    });
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+    expect(getProjectChangeFingerprint).toHaveBeenCalledWith(PROJECT);
+  });
+
+  it('retries on a later schedule when the first capture never established a fingerprint', async () => {
+    vi.mocked(getThumbnailsEnabled).mockResolvedValue(true);
+    invokeMock.mockRejectedValue('temporary capture failure');
+    const { result } = renderHook(() => useScreenshotManagement(makeParams()));
+    act(() => result.current.startScreenshotInterval(PROJECT));
+
+    await triggerAutoCapture(result);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(12_000);
+    });
+    expect(invokeMock).toHaveBeenCalledTimes(5);
+
+    invokeMock.mockResolvedValue('/thumb.png');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+    });
+    expect(invokeMock).toHaveBeenCalledTimes(6);
+  });
+
+  it('resumes through the same freshness check after the window becomes visible', async () => {
+    vi.mocked(getThumbnailsEnabled).mockResolvedValue(true);
+    const { result } = renderHook(() => useScreenshotManagement(makeParams()));
+    act(() => result.current.startScreenshotInterval(PROJECT));
+    await triggerAutoCapture(result);
+
+    const originalHidden = Object.getOwnPropertyDescriptor(document, 'hidden');
+    try {
+      Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+      });
+      expect(invokeMock).toHaveBeenCalledTimes(1);
+
+      vi.mocked(getProjectChangeFingerprint).mockResolvedValueOnce('fingerprint-2');
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+      });
+      expect(invokeMock).toHaveBeenCalledTimes(2);
+    } finally {
+      if (originalHidden) Object.defineProperty(document, 'hidden', originalHidden);
+      else Reflect.deleteProperty(document, 'hidden');
+    }
+  });
+
+  it('discards a fingerprint result after the active project session changes', async () => {
+    vi.mocked(getThumbnailsEnabled).mockResolvedValueOnce(null);
+    const { result } = renderHook(() => useScreenshotManagement(makeParams()));
+    act(() => result.current.startScreenshotInterval(PROJECT));
+    await triggerAutoCapture(result);
+    vi.mocked(getThumbnailsEnabled).mockResolvedValue(true);
+    await act(async () => {
+      await result.current.resolveThumbnailConsent(true);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+
+    let resolveFingerprint: ((fingerprint: string) => void) | undefined;
+    vi.mocked(getProjectChangeFingerprint).mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveFingerprint = resolve;
+      })
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+    });
+
+    act(() => result.current.clearScreenshotInterval());
+    await act(async () => {
+      resolveFingerprint?.('fingerprint-2');
+      await Promise.resolve();
+    });
+    expect(invokeMock).toHaveBeenCalledTimes(1);
   });
 
   it('"Allow thumbnails": persists opt-in and runs the deferred capture', async () => {

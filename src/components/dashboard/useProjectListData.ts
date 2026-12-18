@@ -62,9 +62,19 @@ export function useProjectListData(activeAccountId: string | null | undefined) {
         'Loading projects'
       );
 
+      // A workspace scan can return the same project path more than once.
+      // Keep the first result so duplicate rows neither fetch duplicate
+      // thumbnails nor reach the dashboard list.
+      const seenPaths = new Set<string>();
+      const uniqueProjects = projectList.filter((project) => {
+        if (seenPaths.has(project.path)) return false;
+        seenPaths.add(project.path);
+        return true;
+      });
+
       // Load thumbnails for each project
       const projectsWithThumbnails = await Promise.all(
-        projectList.map(async (project) => {
+        uniqueProjects.map(async (project) => {
           let thumbnailData: string | null = null;
           if (project.thumbnail) {
             try {
@@ -100,6 +110,7 @@ export function useProjectListData(activeAccountId: string | null | undefined) {
         setProjects(projectsWithThumbnails);
         setLoadError(null);
       }
+      return true;
     } catch (error) {
       const message = formatCommandError(asCommandError(error));
       // A backend-Expected refusal (e.g. a macOS Full Disk Access / EPERM
@@ -124,10 +135,11 @@ export function useProjectListData(activeAccountId: string | null | undefined) {
             : message
         );
       }
+      return false;
     }
   };
 
-  const loadFolders = async () => {
+  const refreshFolders = useCallback(async () => {
     try {
       // Bounded for the same reason the project scan is, and it is the half
       // that was missed: `loadAll` awaits both, so a folder call that never
@@ -148,12 +160,18 @@ export function useProjectListData(activeAccountId: string | null | undefined) {
         'Loading folder contents'
       );
       setFiledPaths(new Set(paths));
+      return true;
     } catch (error) {
       logger.error('Failed to load folders', {
         error: formatCommandError(asCommandError(error)),
       });
+      return false;
     }
-  };
+  }, []);
+
+  const loadFolders = useCallback(async (): Promise<void> => {
+    await refreshFolders();
+  }, [refreshFolders]);
 
   const loadAll = useCallback(async () => {
     const seq = ++loadSeqRef.current;
@@ -168,7 +186,7 @@ export function useProjectListData(activeAccountId: string | null | undefined) {
       // errors today, and this makes that a belt rather than the only belt.
       if (seq === loadSeqRef.current) setLoading(false);
     }
-  }, []);
+  }, [loadFolders]);
 
   // Load on mount AND whenever the active workspace changes.
   // get_dashboard_projects is scoped to the active workspace server-side, so a
@@ -191,6 +209,7 @@ export function useProjectListData(activeAccountId: string | null | undefined) {
     loadError,
     loadProjects,
     loadFolders,
+    refreshFolders,
     loadAll,
   };
 }

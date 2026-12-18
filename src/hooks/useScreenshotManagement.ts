@@ -11,6 +11,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { logger } from '../lib/logger';
 import { trackEvent } from '../lib/analytics';
 import { getThumbnailsEnabled, setThumbnailsEnabled } from '../lib/settings';
+import { getProjectChangeFingerprint } from '../lib/ide';
 import { decideAutoCapture, isPermissionDenialError } from '../lib/thumbnailGate';
 import {
   asCommandError,
@@ -18,7 +19,6 @@ import {
   isExpectedCommandError,
   isProjectFolderGoneError,
 } from '../lib/errors';
-import { captureThumbnailFromPreview } from '../lib/previewSnapshot';
 
 /** Backend rejection meaning a capture for this project is already running
  *  (the backend's per-project in-flight guard, issue #387). Not a failure —
@@ -47,6 +47,18 @@ interface UseScreenshotManagementParams {
   devServerPort: number | null;
   pasteToActiveTerminal: (text: string) => void;
   currentProjectPathRef: RefObject<string | null>;
+  withThumbnailServer: (
+    projectPath: string,
+    projectName: string,
+    capture: (port: number) => Promise<void>
+  ) => Promise<void>;
+}
+
+/** Image data returned after a manual project-thumbnail capture. */
+export interface ProjectThumbnailCaptureResult {
+  thumbnailData: string | null;
+  /** True only when the returned image data differs from the previous image. */
+  changed: boolean;
 }
 
 export function useScreenshotManagement({
@@ -54,6 +66,7 @@ export function useScreenshotManagement({
   devServerPort,
   pasteToActiveTerminal,
   currentProjectPathRef,
+  withThumbnailServer,
 }: UseScreenshotManagementParams) {
   // Read the port through a ref at capture time. The 5-minute interval and
   // its retry timers hold long-lived closures — a closed-over port would go
@@ -63,6 +76,10 @@ export function useScreenshotManagement({
   devServerPortRef.current = devServerPort;
   // Capture state
   const [isCapturing, setIsCapturing] = useState(false);
+  const [regeneratingThumbnailProjectPath, setRegeneratingThumbnailProjectPath] = useState<
+    string | null
+  >(null);
+  const manualThumbnailCaptureInFlightRef = useRef(false);
   const [isCropMode, setIsCropMode] = useState(false);
   const [isCropCapturing, setIsCropCapturing] = useState(false);
   const [isFullPageCapturing, setIsFullPageCapturing] = useState(false);
@@ -74,6 +91,8 @@ export function useScreenshotManagement({
   // Refs for periodic capture and session tracking
   const screenshotIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const captureSessionIdRef = useRef<number>(0);
+  const capturedFingerprintRef = useRef<{ projectPath: string; fingerprint: string } | null>(null);
+  const pausedProjectPathRef = useRef<string | null>(null);
 
   // First-run consent for auto-capture (#160). The macOS "record screen
   // content" prompt must never appear without context, so the first automatic
@@ -143,9 +162,58 @@ export function useScreenshotManagement({
     setIsCropCapturing(false);
   }, []);
 
+  // Manual capture is separate from scheduled capture: the server helper
+  // verifies readiness and owns temporary startup/cleanup. User intent bypasses
+  // auto-capture consent, scheduling, and retry policy. Comparing returned
+  // image data avoids claiming a locked custom thumbnail was regenerated.
+  const regenerateProjectThumbnail = useCallback(
+    async (
+      projectPath: string,
+      projectName: string
+    ): Promise<ProjectThumbnailCaptureResult | null> => {
+      if (!projectPath.trim() || !projectName.trim()) {
+        throw new Error('A project path and name are required to capture a thumbnail');
+      }
+      if (manualThumbnailCaptureInFlightRef.current) return null;
+
+      manualThumbnailCaptureInFlightRef.current = true;
+      setRegeneratingThumbnailProjectPath(projectPath);
+      try {
+        let thumbnailData: string | null = null;
+        let published = false;
+        await withThumbnailServer(projectPath, projectName, async (port) => {
+          const publication = await invoke<{ path: string; published: boolean }>(
+            'capture_project_thumbnail',
+            {
+              projectPath,
+              url: `http://localhost:${port}`,
+            }
+          );
+          published = publication.published;
+          thumbnailData = await invoke<string | null>('get_project_thumbnail', {
+            projectPath,
+          });
+        });
+        return {
+          thumbnailData,
+          changed: published && thumbnailData !== null,
+        };
+      } finally {
+        manualThumbnailCaptureInFlightRef.current = false;
+        setRegeneratingThumbnailProjectPath(null);
+      }
+    },
+    [withThumbnailServer]
+  );
+
   // Background thumbnail capture with retry logic
   const captureScreenshot = useCallback(
-    async (projectPath: string, sessionId: number, attempt: number = 1) => {
+    async (
+      projectPath: string,
+      sessionId: number,
+      attempt: number = 1,
+      recurring: boolean = false
+    ) => {
       if (captureSessionIdRef.current !== sessionId) {
         logger.info('[Thumbnail] Skipping - session cancelled (project changed)', {
           expectedSession: sessionId,
@@ -184,17 +252,37 @@ export function useScreenshotManagement({
         }
         return;
       }
-      // Preferred path: snapshot the preview straight out of the app's own
-      // webview — no headless browser, none of its failure modes. Falls
-      // through to the headless path when unavailable (non-macOS, preview
-      // hidden/covered, backend error). Never throws.
-      if (await captureThumbnailFromPreview(projectPath)) {
-        logger.info('[Thumbnail] Captured via native webview snapshot', {
-          projectPath,
-          attempt,
-        });
+      if (
+        captureSessionIdRef.current !== sessionId ||
+        currentProjectPathRef.current !== projectPath ||
+        devServerPortRef.current !== port
+      ) {
         return;
       }
+      let captureFingerprint: string | null = null;
+      try {
+        captureFingerprint = await getProjectChangeFingerprint(projectPath);
+      } catch (error) {
+        // Thumbnail capture can still work when freshness metadata cannot be
+        // read. Leaving the baseline unset lets the next scheduled check retry.
+        logger.debug('[Thumbnail] Could not read project change fingerprint', {
+          projectPath,
+          error,
+        });
+      }
+      if (
+        captureSessionIdRef.current !== sessionId ||
+        currentProjectPathRef.current !== projectPath ||
+        devServerPortRef.current !== port
+      ) {
+        return;
+      }
+      const captured = capturedFingerprintRef.current;
+      if (recurring && captured?.projectPath === projectPath) {
+        if (captureFingerprint !== null && captured.fingerprint === captureFingerprint) return;
+      }
+      // Load the dev-server root in a fresh desktop viewport. The live iframe
+      // can be scrolled, resized, selected or covered by editor overlays.
       try {
         logger.info('[Thumbnail] Capturing now', {
           projectPath,
@@ -206,6 +294,14 @@ export function useScreenshotManagement({
           projectPath,
           url: `http://localhost:${port}`,
         });
+        if (
+          captureFingerprint !== null &&
+          captureSessionIdRef.current === sessionId &&
+          currentProjectPathRef.current === projectPath &&
+          devServerPortRef.current === port
+        ) {
+          capturedFingerprintRef.current = { projectPath, fingerprint: captureFingerprint };
+        }
         logger.info('Thumbnail captured successfully', { projectPath, attempt });
       } catch (error) {
         if (isCaptureInFlightError(error)) {
@@ -232,6 +328,7 @@ export function useScreenshotManagement({
             projectPath,
           });
           captureSessionIdRef.current++;
+          pausedProjectPathRef.current = null;
           if (screenshotIntervalRef.current) {
             clearInterval(screenshotIntervalRef.current);
             screenshotIntervalRef.current = null;
@@ -313,9 +410,10 @@ export function useScreenshotManagement({
       if (screenshotIntervalRef.current) {
         clearInterval(screenshotIntervalRef.current);
       }
+      pausedProjectPathRef.current = null;
       screenshotIntervalRef.current = setInterval(() => {
         if (currentProjectPathRef.current === projectPath) {
-          void captureScreenshot(projectPath, captureSessionIdRef.current);
+          void captureScreenshot(projectPath, captureSessionIdRef.current, 1, true);
         }
       }, SCREENSHOT_INTERVAL_MS);
     },
@@ -328,11 +426,11 @@ export function useScreenshotManagement({
       clearInterval(screenshotIntervalRef.current);
       screenshotIntervalRef.current = null;
     }
+    pausedProjectPathRef.current = null;
     captureSessionIdRef.current++;
   }, []);
 
   // Pause screenshot interval when window is backgrounded, resume when visible
-  const pausedProjectPathRef = useRef<string | null>(null);
   useEffect(() => {
     const handleVisibilityChange = () => {
       if (document.hidden) {
@@ -346,12 +444,9 @@ export function useScreenshotManagement({
         // Resume: restart interval if we had one paused
         const projectPath = pausedProjectPathRef.current;
         if (projectPath && currentProjectPathRef.current === projectPath) {
+          startScreenshotInterval(projectPath);
+        } else {
           pausedProjectPathRef.current = null;
-          screenshotIntervalRef.current = setInterval(() => {
-            if (currentProjectPathRef.current === projectPath) {
-              void captureScreenshot(projectPath, captureSessionIdRef.current);
-            }
-          }, SCREENSHOT_INTERVAL_MS);
         }
       }
     };
@@ -360,11 +455,13 @@ export function useScreenshotManagement({
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [captureScreenshot, currentProjectPathRef]);
+  }, [currentProjectPathRef, startScreenshotInterval]);
 
   return {
     // State
     isCapturing,
+    regeneratingThumbnailProjectPath,
+    isRegeneratingThumbnail: regeneratingThumbnailProjectPath !== null,
     isCropMode,
     setIsCropMode,
     isCropCapturing,
@@ -381,6 +478,7 @@ export function useScreenshotManagement({
     handleCropComplete,
     handleCropCancel,
     handlePreviewReady,
+    regenerateProjectThumbnail,
 
     // First-run consent for auto-capture (#160)
     showThumbnailConsent,

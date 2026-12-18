@@ -55,6 +55,9 @@ export const workspaceCommands: CommandMap = {
   // running one would put the preview into a state the machine can't back up.
   get_dev_server_port: null,
   find_and_reserve_port: 3000,
+  find_and_reserve_port_with_ownership: { port: 3000, newly_reserved: true },
+  release_reserved_port: null,
+  release_reserved_port_if_matches: true,
   kill_port: null,
   get_force_static_serve: false,
   detect_project_type_command: 'nextjs',

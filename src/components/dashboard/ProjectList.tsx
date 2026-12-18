@@ -12,7 +12,7 @@
  * @module components/ProjectList
  */
 
-import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   DashboardProject,
@@ -33,22 +33,13 @@ import {
 } from '../../lib/errors';
 import { logger } from '../../lib/logger';
 import { trackEvent, trackError } from '../../lib/analytics';
-import {
-  FolderInfo,
-  Folder,
-  createFolder,
-  renameFolder,
-  deleteFolder,
-  getFiledProjectPaths,
-  getFolderProjects,
-  getFolder,
-  moveProjectToFolder,
-} from '../../lib/folders';
+import { getFiledProjectPaths, getFolderProjects } from '../../lib/folders';
+import type { FolderDetails, FolderInfo } from '../../lib/folders';
 import { DashboardHeader } from './DashboardHeader';
 import { DashboardSearch } from './DashboardSearch';
 import { AgentsPanel } from './AgentsPanel';
 import { MachineToolsPanel } from './MachineToolsPanel';
-import { NewFolderModal } from './NewFolderModal';
+import { DashboardFolderModals } from './DashboardFolderModals';
 import { ProjectGridView } from './ProjectGridView';
 import { RenameProjectModal } from './RenameProjectModal';
 import { SearchAndSort } from './SearchAndSort';
@@ -59,22 +50,31 @@ import { SettingsModal } from './SettingsModal';
 import { ProjectActionConfirmModal } from './ProjectActionConfirmModal';
 import { ProjectListStatus } from './ProjectListStatus';
 import { useProjectListData } from './useProjectListData';
-import { ProjectBulkActionsBar } from './ProjectBulkActionsBar';
 import { ProjectBulkActionConfirm } from './ProjectBulkActionConfirm';
+import { BulkFolderEditModal } from './BulkFolderEditModal';
 import { DashboardPreferencesCard } from './DashboardPreferencesCard';
 import { DashboardCommunityBanner } from './DashboardCommunityBanner';
 import { GitHubCalendar } from './GitHubCalendar';
 import { useModal } from '../../contexts/ModalContext';
 import { useDashboardVisibility } from '../../hooks/useDashboardVisibility';
 import { moveProjectToAccount, getProjectAccountId } from '../../lib/accounts';
+import { showThumbnailCaptureFeedback } from '../../lib/projectThumbnailFeedback';
 import { useActiveAccount } from '../../hooks/useActiveAccount';
-import { useProjectBulkActions } from '../../hooks/useProjectBulkActions';
 import { useProjectViewModeCommands } from '../../hooks/useProjectViewModeCommands';
 import { useProjectRemovalActions } from '../../hooks/useProjectRemovalActions';
 import { useOptionalToast } from '../../contexts/ToastContext';
 import { ProjectSettingsModal } from '../workspace/ProjectSettingsModal';
 import { DashboardWorkspaceChip } from './DashboardWorkspaceChip';
 import { ProjectThumbnailInput } from './ProjectThumbnailInput';
+import { useProjectOrder } from './useProjectOrder';
+import { useDashboardFolderItems } from './useDashboardFolderItems';
+import { useDashboardFolderNavigation } from './useDashboardFolderNavigation';
+import { useDashboardFolderCommands } from './useDashboardFolderCommands';
+import { useMoveDashboardFolder } from './useMoveDashboardFolder';
+import { useDashboardBulkActions } from './useDashboardBulkActions';
+import { useDeleteDashboardFolder } from './useDeleteDashboardFolder';
+import { useDashboardFolderDetails } from './useDashboardFolderDetails';
+import { useDashboardProjectMoves } from './useDashboardProjectMoves';
 import type { ProjectViewMode } from './ProjectGridView';
 
 /** Basic project info for selection callback */
@@ -83,9 +83,6 @@ interface Project {
   path: string;
   thumbnail: string | null;
 }
-
-/** Available sort options for the project list */
-type SortOption = 'last_opened' | 'name';
 
 const PROJECT_VIEW_MODE_STORAGE_KEY = 'ship-studio-project-view-mode';
 
@@ -119,6 +116,13 @@ interface ProjectListProps {
   onTogglePin?: (projectPath: string, pinned: boolean) => void | Promise<void>;
   /** Open the workspace switcher (shown as a chip beside "All Projects"). */
   onSwitchAccount?: () => void;
+  /** Capture a thumbnail for this project. */
+  onRegenerateThumbnail?: (
+    projectPath: string,
+    projectName: string
+  ) => Promise<{ thumbnailData: string | null; changed: boolean } | null>;
+  /** Path with a manual thumbnail capture in progress. */
+  regeneratingThumbnailProjectPath?: string | null;
 }
 
 export function ProjectList({
@@ -134,12 +138,13 @@ export function ProjectList({
   pinnedSet,
   onTogglePin,
   onSwitchAccount,
+  onRegenerateThumbnail,
+  regeneratingThumbnailProjectPath,
 }: ProjectListProps) {
-  /** Hidden <input type="file"> reused across cards. The current upload
-   *  target lives in a ref (not state) so the change handler reads the
-   *  freshest path even if the user clicks fast through several cards. */
+  /** Hidden file input; the ref keeps the current upload target fresh. */
   const thumbnailInputRef = useRef<HTMLInputElement>(null);
   const thumbnailTargetPathRef = useRef<string | null>(null);
+  const thumbnailUploadVersion = useRef(new Map<string, number>());
   const { showToast } = useOptionalToast();
   // Drives a reload whenever the active workspace changes (see the load effect).
   const { activeAccount, accounts } = useActiveAccount();
@@ -153,6 +158,7 @@ export function ProjectList({
     loadError,
     loadProjects,
     loadFolders,
+    refreshFolders,
     loadAll,
   } = useProjectListData(activeAccountId);
   const hasMultipleWorkspaces = accounts.length > 1;
@@ -161,14 +167,28 @@ export function ProjectList({
   const [projectSettingsPort, setProjectSettingsPort] = useState<number | null>(null);
   const projectSettingsModal = useModal('projectSettings');
 
-  const [currentFolderId, setCurrentFolderId] = useState<string | null>(null);
-  const [currentFolder, setCurrentFolder] = useState<Folder | null>(null);
-  const [folderProjectPaths, setFolderProjectPaths] = useState<string[]>([]);
+  const {
+    currentFolderId,
+    setCurrentFolderId,
+    openFolder,
+    currentFolder,
+    folderPath,
+    parentFolderId,
+    parentFolder,
+    childFolders,
+    folderProjectPaths,
+    folderContentsLoading,
+    folderContentsError,
+    navigateUp,
+    refreshCurrentFolderMembership,
+  } = useDashboardFolderNavigation(folders);
+
+  useEffect(() => {
+    setCurrentFolderId(null);
+  }, [activeAccountId, setCurrentFolderId]);
 
   const [showNewFolderModal, setShowNewFolderModal] = useState(false);
   const [renamingFolder, setRenamingFolder] = useState<FolderInfo | null>(null);
-  const [deleteFolderConfirm, setDeleteFolderConfirm] = useState<FolderInfo | null>(null);
-  const [deletingFolder, setDeletingFolder] = useState(false);
 
   const [moveProject, setMoveProject] = useState<DashboardProject | null>(null);
   const [moveProjectFolderId, setMoveProjectFolderId] = useState<string | null>(null);
@@ -194,88 +214,74 @@ export function ProjectList({
     setSlackCtaHidden,
   } = useDashboardVisibility();
 
-  // Search and sort state
-  // NOTE: search filtering now flows through the Cmd+K palette; this is kept
-  // only because downstream grid/folder filters still key off a query string.
-  // It's a constant for now (no setter), so it's a plain const rather than
-  // dead useState.
+  // Search is currently supplied by Cmd+K; the views still accept a query.
   const searchQuery: string = '';
-  const [sortBy, setSortBy] = useState<SortOption>('last_opened');
+  const orderWorkspaceId = activeAccountId ?? 'default';
+  const { sortBy, manualOrder, setSortBy, reorderProjects } = useProjectOrder(
+    orderWorkspaceId,
+    currentFolderId
+  );
+  const { filteredProjects, filteredFolders, totalCount } = useDashboardFolderItems({
+    projects,
+    folders,
+    childFolders,
+    filedPaths,
+    folderProjectPaths,
+    currentFolderId,
+    searchQuery,
+    sortBy,
+    manualOrder,
+  });
   const [projectViewMode, setProjectViewMode] =
     useState<ProjectViewMode>(getInitialProjectViewMode);
+
+  const handleRegenerateThumbnail = useCallback(
+    async (projectPath: string, projectName: string) => {
+      if (!onRegenerateThumbnail || regeneratingThumbnailProjectPath) return;
+      const uploadVersion = thumbnailUploadVersion.current.get(projectPath) ?? 0;
+
+      try {
+        const result = await onRegenerateThumbnail(projectPath, projectName);
+        if (!result) {
+          showThumbnailCaptureFeedback(result, showToast);
+          return;
+        }
+        if (
+          result.thumbnailData &&
+          uploadVersion === (thumbnailUploadVersion.current.get(projectPath) ?? 0)
+        ) {
+          setProjects((previous) =>
+            previous.map((project) =>
+              project.path === projectPath
+                ? { ...project, thumbnailData: result.thumbnailData }
+                : project
+            )
+          );
+        }
+        showThumbnailCaptureFeedback(result, showToast);
+        if (result.changed) await loadFolders();
+      } catch (error) {
+        const message = formatCommandError(asCommandError(error));
+        logger.error('Failed to regenerate project thumbnail', { projectPath, error: message });
+        showToast(`Couldn’t regenerate thumbnail: ${message}`, 'error');
+      }
+    },
+    [loadFolders, onRegenerateThumbnail, regeneratingThumbnailProjectPath, setProjects, showToast]
+  );
 
   // Notify parent when loading state changes
   useEffect(() => {
     onLoadingChange?.(loading);
   }, [loading, onLoadingChange]);
 
-  // Load folder details when navigating into a folder
-  useEffect(() => {
-    if (currentFolderId) {
-      void getFolder(currentFolderId).then((folder) => {
-        setCurrentFolder(folder);
-      });
-      void getFolderProjects(currentFolderId).then((paths) => {
-        setFolderProjectPaths(paths);
-      });
-    } else {
-      setCurrentFolder(null);
-      setFolderProjectPaths([]);
-    }
-  }, [currentFolderId]);
-
-  // Get projects to display based on current folder
-  const displayedProjects = useMemo(() => {
-    if (currentFolderId) {
-      // Show only projects in this folder
-      return projects.filter((p) => folderProjectPaths.includes(p.path));
-    } else {
-      // Show only unfiled projects (not in any folder)
-      return projects.filter((p) => !filedPaths.has(p.path));
-    }
-  }, [projects, currentFolderId, folderProjectPaths, filedPaths]);
-
-  // Filtered and sorted projects
-  const filteredProjects = useMemo(() => {
-    // When searching, search ALL projects (not just displayed ones)
-    // This lets users find projects inside folders from the root view
-    let result = searchQuery ? [...projects] : [...displayedProjects];
-
-    // Filter by search query
-    if (searchQuery) {
-      const query = searchQuery.toLowerCase();
-      result = result.filter(
-        (p) => p.name.toLowerCase().includes(query) || p.path.toLowerCase().includes(query)
-      );
-    }
-
-    // Sort
-    result.sort((a, b) => {
-      switch (sortBy) {
-        case 'name':
-          return a.name.localeCompare(b.name);
-        case 'last_opened':
-        default:
-          if (!a.last_opened && !b.last_opened) return a.name.localeCompare(b.name);
-          if (!a.last_opened) return 1;
-          if (!b.last_opened) return -1;
-          return b.last_opened - a.last_opened;
-      }
-    });
-
-    return result;
-  }, [projects, displayedProjects, searchQuery, sortBy]);
-
-  // Filter folders by search query
-  const filteredFolders = useMemo(() => {
-    if (!searchQuery || currentFolderId) return folders;
-    const query = searchQuery.toLowerCase();
-    return folders.filter((f) => f.name.toLowerCase().includes(query));
-  }, [folders, searchQuery, currentFolderId]);
+  const handleReorderProjects = reorderProjects;
 
   const {
     selectedProjectPaths,
+    selectedFolderIds,
     selectedCount,
+    selectedProjectCount,
+    selectedFolderCount,
     selectedIncludesExternalProject,
     allVisibleSelected,
     someVisibleSelected,
@@ -283,17 +289,25 @@ export function ProjectList({
     bulkActionLoading,
     setBulkConfirm,
     handleToggleProjectSelection,
+    handleToggleFolderSelection,
     handleSelectAllVisible,
-    handleClearProjectSelection,
+    handleClearSelection,
     removeProjectFromSelection,
     handleBeginBulkProjectAction,
     handleBulkProjectAction,
-  } = useProjectBulkActions({
+    folderEditTargets,
+    closeFolderEdit,
+    beginFolderEdit,
+    saveFolderEdit,
+  } = useDashboardBulkActions({
     filteredProjects,
+    filteredFolders,
     pinnedSet,
     onTogglePin,
     loadAll,
+    refreshFolders,
     showToast,
+    viewMode: projectViewMode,
   });
 
   const handleProjectViewModeChange = useCallback(
@@ -301,10 +315,10 @@ export function ProjectList({
       setProjectViewMode(mode);
       localStorage.setItem(PROJECT_VIEW_MODE_STORAGE_KEY, mode);
       if (mode === 'grid') {
-        handleClearProjectSelection();
+        handleClearSelection();
       }
     },
-    [handleClearProjectSelection]
+    [handleClearSelection]
   );
 
   useProjectViewModeCommands(handleProjectViewModeChange);
@@ -383,6 +397,10 @@ export function ProjectList({
       const buf = await file.arrayBuffer();
       const bytes = Array.from(new Uint8Array(buf));
       const dataUrl = await uploadProjectThumbnail(projectPath, bytes);
+      thumbnailUploadVersion.current.set(
+        projectPath,
+        (thumbnailUploadVersion.current.get(projectPath) ?? 0) + 1
+      );
       setProjects((prev) =>
         prev.map((p) =>
           p.path === projectPath
@@ -417,44 +435,56 @@ export function ProjectList({
     }
   };
 
-  const handleCreateFolder = async (name: string) => {
-    await createFolder(name);
-    void trackEvent('folder_created', { $screen_name: 'Dashboard' });
-    await loadFolders();
-  };
+  const { handleCreateFolder, handleRenameFolder } = useDashboardFolderDetails(
+    currentFolderId,
+    loadFolders
+  );
+  const { moveProject: moveDashboardProject, dropProject } = useDashboardProjectMoves({
+    loadProjects,
+    refreshFolders,
+    refreshCurrentFolderMembership,
+    showToast,
+  });
 
-  const handleRenameFolder = async (name: string) => {
+  const handleSaveFolder = async (name: string, details: FolderDetails) => {
     if (!renamingFolder) return;
-    await renameFolder(renamingFolder.id, name);
-    await loadFolders();
+    await handleRenameFolder(renamingFolder, name, details);
   };
 
-  const handleDeleteFolder = async (folder: FolderInfo) => {
-    setDeletingFolder(true);
-    try {
-      await deleteFolder(folder.id);
-      void trackEvent('folder_deleted', { $screen_name: 'Dashboard' });
-      setDeleteFolderConfirm(null);
-      await loadAll();
-    } catch (error) {
-      logger.error('Failed to delete folder', {
-        error: formatCommandError(asCommandError(error)),
-      });
-      alert('Failed to delete folder: ' + formatCommandError(asCommandError(error)));
-    } finally {
-      setDeletingFolder(false);
-    }
-  };
+  const { deleteFolderConfirm, setDeleteFolderConfirm, deletingFolder, handleDeleteFolder } =
+    useDeleteDashboardFolder(currentFolderId, setCurrentFolderId, loadAll);
 
   const handleMoveProject = async (folderId: string | null) => {
     if (!moveProject) return;
-    await moveProjectToFolder(moveProject.path, folderId);
-    void trackEvent('project_moved_to_folder', { $screen_name: 'Dashboard' });
+    await moveDashboardProject(moveProject.path, folderId);
     setMoveProject(null);
     setMoveProjectFolderId(null);
-    // Refresh data without showing the full loading spinner
-    await Promise.all([loadProjects(), loadFolders()]);
   };
+
+  const handleMoveFolder = useMoveDashboardFolder({
+    refreshFolders,
+    refreshCurrentFolderMembership,
+  });
+  const handleOpenNewFolderModal = useCallback(() => setShowNewFolderModal(true), []);
+
+  useDashboardFolderCommands({
+    currentFolderId,
+    parentFolderId,
+    childFolders,
+    projects: filteredProjects,
+    manualOrder,
+    sortBy,
+    regeneratingThumbnailProjectPath: regeneratingThumbnailProjectPath ?? null,
+    onNavigateUp: navigateUp,
+    onCreateFolder: handleOpenNewFolderModal,
+    onEditFolder: setRenamingFolder,
+    onDeleteFolder: setDeleteFolderConfirm,
+    onOpenFolder: openFolder,
+    onMoveFolder: handleMoveFolder,
+    onSetSortBy: setSortBy,
+    onReorderProjects: handleReorderProjects,
+    onRegenerateThumbnail: onRegenerateThumbnail ? handleRegenerateThumbnail : undefined,
+  });
 
   const handleMoveProjectToWorkspace = async (accountId: string) => {
     if (!moveWorkspaceProject) return;
@@ -480,24 +510,30 @@ export function ProjectList({
   };
 
   const handleOpenMoveModal = async (project: DashboardProject) => {
-    // Check if project is currently in a folder
-    const paths = await getFiledProjectPaths();
-    const isInFolder = paths.includes(project.path);
+    try {
+      // Check if project is currently in a folder
+      const paths = await getFiledProjectPaths();
+      const isInFolder = paths.includes(project.path);
+      let containingFolderId: string | null = null;
 
-    if (isInFolder) {
-      // Find which folder it's in
-      for (const folder of folders) {
-        const folderPaths = await getFolderProjects(folder.id);
-        if (folderPaths.includes(project.path)) {
-          setMoveProjectFolderId(folder.id);
-          break;
+      if (isInFolder) {
+        // Find the folder that directly contains this project.
+        for (const folder of folders) {
+          const folderPaths = await getFolderProjects(folder.id);
+          if (folderPaths.includes(project.path)) {
+            containingFolderId = folder.id;
+            break;
+          }
         }
       }
-    } else {
-      setMoveProjectFolderId(null);
-    }
 
-    setMoveProject(project);
+      setMoveProjectFolderId(containingFolderId);
+      setMoveProject(project);
+    } catch (error) {
+      const message = formatCommandError(asCommandError(error));
+      logger.error('Failed to load project folder', { projectPath: project.path, error: message });
+      showToast(`Couldn’t open folder options: ${message}`, 'error');
+    }
   };
 
   const handleDashboardDrag = useCallback((e: React.MouseEvent) => {
@@ -559,10 +595,6 @@ export function ProjectList({
     }
   }, [projectSettingsModal.isOpen]);
 
-  const totalCount = currentFolderId
-    ? filteredProjects.length
-    : filteredFolders.length + filteredProjects.length;
-
   return (
     <div className="dashboard-scroll-container">
       <div
@@ -587,13 +619,6 @@ export function ProjectList({
         <DashboardSearch />
 
         <section className="dashboard-projects-panel">
-          {currentFolderId && currentFolder && (
-            <FolderBreadcrumb
-              folderName={currentFolder.name}
-              onBack={() => setCurrentFolderId(null)}
-            />
-          )}
-
           <SearchAndSort
             title={currentFolderId ? 'Projects' : 'All Projects'}
             totalCount={totalCount}
@@ -606,10 +631,25 @@ export function ProjectList({
             onImportProject={onImportProject}
             isGitHubAuthenticated={isGitHubAuthenticated}
             onGitHubConnectForImport={onGitHubConnectForImport}
+            selectionActions={{
+              selectedCount,
+              selectedProjectCount,
+              selectedFolderCount,
+              selectedIncludesExternalProject,
+              onClear: handleClearSelection,
+              onEditFolders: beginFolderEdit,
+              onRemoveProjects: () => handleBeginBulkProjectAction('remove'),
+              onDeleteProjects: () => handleBeginBulkProjectAction('delete'),
+            }}
             titleAccessory={
-              !currentFolderId && hasMultipleWorkspaces && activeAccount && onSwitchAccount ? (
-                <DashboardWorkspaceChip account={activeAccount} onSwitch={onSwitchAccount} />
-              ) : undefined
+              <>
+                {hasMultipleWorkspaces && activeAccount && onSwitchAccount && (
+                  <DashboardWorkspaceChip account={activeAccount} onSwitch={onSwitchAccount} />
+                )}
+                {currentFolderId && projectViewMode === 'list' && (
+                  <FolderBreadcrumb folderPath={folderPath} onNavigate={setCurrentFolderId} />
+                )}
+              </>
             }
           />
 
@@ -622,28 +662,25 @@ export function ProjectList({
             />
           ) : (
             <>
-              {projectViewMode === 'list' && (
-                <ProjectBulkActionsBar
-                  selectedCount={selectedCount}
-                  selectedIncludesExternalProject={selectedIncludesExternalProject}
-                  onClear={handleClearProjectSelection}
-                  onRemove={() => handleBeginBulkProjectAction('remove')}
-                  onDelete={() => handleBeginBulkProjectAction('delete')}
-                />
-              )}
-
               <ProjectGridView
                 viewMode={projectViewMode}
                 currentFolderId={currentFolderId}
+                currentFolder={currentFolder}
+                parentFolder={parentFolder}
+                folderContentsLoading={folderContentsLoading}
+                folderContentsError={folderContentsError}
+                onRetryFolderContents={refreshCurrentFolderMembership}
                 searchQuery={searchQuery}
                 totalCount={totalCount}
                 filteredFolders={filteredFolders}
                 filteredProjects={filteredProjects}
                 selectedProjectPaths={selectedProjectPaths}
+                selectedFolderIds={selectedFolderIds}
                 allVisibleSelected={allVisibleSelected}
                 someVisibleSelected={someVisibleSelected}
                 onSelectAllVisible={handleSelectAllVisible}
                 onToggleProjectSelection={handleToggleProjectSelection}
+                onToggleFolderSelection={handleToggleFolderSelection}
                 onSelectProject={onSelectProject}
                 onOpenProjectSettings={(project) => void handleOpenProjectSettings(project)}
                 onDeleteProject={setDeleteConfirm}
@@ -655,13 +692,27 @@ export function ProjectList({
                 onOpenMoveWorkspaceModal={(project) => void handleOpenMoveWorkspaceModal(project)}
                 onExportAsTemplate={(path) => void handleExportAsTemplate(path)}
                 onUploadThumbnail={handleUploadThumbnail}
+                onRegenerateThumbnail={
+                  onRegenerateThumbnail
+                    ? (projectPath, projectName) =>
+                        void handleRegenerateThumbnail(projectPath, projectName)
+                    : undefined
+                }
+                regeneratingThumbnailProjectPath={regeneratingThumbnailProjectPath}
                 onRemoveProject={setRemoveConfirm}
-                onOpenFolder={setCurrentFolderId}
+                onOpenFolder={openFolder}
+                onNavigateUp={navigateUp}
+                onNavigateRoot={() => setCurrentFolderId(null)}
                 onRenameFolder={setRenamingFolder}
                 onDeleteFolder={setDeleteFolderConfirm}
                 pinnedSet={pinnedSet}
                 onTogglePin={onTogglePin}
                 onCreateProject={onCreateProject}
+                onReorderProjects={handleReorderProjects}
+                onDropProjectIntoFolder={(path, folderId) => dropProject(path, folderId)}
+                onDropProjectToRoot={(path) => dropProject(path, null)}
+                manualOrder={sortBy === 'manual' ? manualOrder : undefined}
+                onMoveFolder={handleMoveFolder}
               />
             </>
           )}
@@ -685,22 +736,23 @@ export function ProjectList({
           onChange={(event) => void handleThumbnailFileSelected(event)}
         />
 
-        {/* New Folder Modal */}
-        <NewFolderModal
-          isOpen={showNewFolderModal}
-          onClose={() => setShowNewFolderModal(false)}
+        <DashboardFolderModals
+          isCreateOpen={showNewFolderModal}
+          onCloseCreate={() => setShowNewFolderModal(false)}
           onCreate={handleCreateFolder}
+          editingFolder={renamingFolder}
+          onCloseEdit={() => setRenamingFolder(null)}
+          onSaveEdit={handleSaveFolder}
         />
 
-        {/* Rename Folder Modal */}
-        <NewFolderModal
-          isOpen={renamingFolder !== null}
-          onClose={() => setRenamingFolder(null)}
-          onCreate={handleRenameFolder}
-          initialName={renamingFolder?.name || ''}
-          title="Rename Folder"
-          buttonLabel="Rename"
-        />
+        {folderEditTargets && (
+          <BulkFolderEditModal
+            key={folderEditTargets.map((folder) => folder.id).join(':')}
+            folders={folderEditTargets}
+            onClose={closeFolderEdit}
+            onSave={saveFolderEdit}
+          />
+        )}
 
         {/* Move to Folder Modal */}
         <MoveFolderModal
@@ -712,6 +764,7 @@ export function ProjectList({
           onSelect={handleMoveProject}
           projectName={moveProject?.name || ''}
           currentFolderId={moveProjectFolderId}
+          parentFolderId={currentFolderId}
         />
 
         {/* Move to Workspace Modal */}

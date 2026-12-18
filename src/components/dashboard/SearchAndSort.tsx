@@ -9,6 +9,8 @@ import { Button } from '../primitives/Button';
 import { IconButton } from '../primitives/IconButton';
 import { Tabs, TabsList, TabsTab } from '../primitives/Tabs';
 import { Dropdown, DropdownItem } from '../primitives/Dropdown';
+import { ProjectBulkActionsBar } from './ProjectBulkActionsBar';
+import type { ProjectBulkActionsBarProps } from './ProjectBulkActionsBar';
 import {
   ChevronIcon,
   CheckIcon,
@@ -21,11 +23,12 @@ import {
 import type { ProjectViewMode } from './ProjectGridView';
 
 /** Dashboard project sort keys. */
-export type SortOption = 'last_opened' | 'name';
+export type SortOption = 'last_opened' | 'name' | 'manual';
 
 const SORT_LABELS: Record<SortOption, string> = {
   last_opened: 'Last opened',
   name: 'Name',
+  manual: 'Manual',
 };
 
 /** Props for the dashboard section controls row. */
@@ -45,6 +48,8 @@ export interface SearchAndSortProps {
   onGitHubConnectForImport?: () => void;
   /** Optional element rendered just after the title (e.g. a workspace chip). */
   titleAccessory?: React.ReactNode;
+  /** Replaces creation controls while list items are selected. */
+  selectionActions?: ProjectBulkActionsBarProps;
 }
 
 /**
@@ -64,6 +69,7 @@ export function SearchAndSort({
   isGitHubAuthenticated = true,
   onGitHubConnectForImport,
   titleAccessory,
+  selectionActions,
 }: SearchAndSortProps) {
   return (
     <div className="dashboard-section-header">
@@ -80,50 +86,58 @@ export function SearchAndSort({
       </div>
       <div className="dashboard-section-controls">
         <div className="dashboard-section-actions-left">
-          <Button
-            variant="primary"
-            size="default"
-            width="hug"
-            className="dashboard-action-button text-style-control-semibold"
-            leftIcon={<PlusIcon size={14} />}
-            data-education-id="new-project-button"
-            onClick={onCreateProject}
-          >
-            New Project
-          </Button>
+          {selectionActions && selectionActions.selectedCount > 0 ? (
+            <ProjectBulkActionsBar {...selectionActions} />
+          ) : (
+            <>
+              <Button
+                variant="primary"
+                size="default"
+                width="hug"
+                className="dashboard-action-button text-style-control-semibold"
+                leftIcon={<PlusIcon size={14} />}
+                data-education-id="new-project-button"
+                onClick={onCreateProject}
+              >
+                New Project
+              </Button>
 
-          {onImportProject && (
-            <Button
-              variant="default"
-              size="default"
-              width="hug"
-              className="dashboard-action-button text-style-control-semibold"
-              leftIcon={<PullIcon size={14} />}
-              data-education-id="import-button"
-              onClick={() => {
-                if (isGitHubAuthenticated) {
-                  onImportProject();
-                } else if (onGitHubConnectForImport) {
-                  onGitHubConnectForImport();
-                }
-              }}
-              title={!isGitHubAuthenticated ? 'Connect GitHub to import repositories' : undefined}
-            >
-              Import
-            </Button>
+              {onImportProject && (
+                <Button
+                  variant="default"
+                  size="default"
+                  width="hug"
+                  className="dashboard-action-button text-style-control-semibold"
+                  leftIcon={<PullIcon size={14} />}
+                  data-education-id="import-button"
+                  onClick={() => {
+                    if (isGitHubAuthenticated) {
+                      onImportProject();
+                    } else if (onGitHubConnectForImport) {
+                      onGitHubConnectForImport();
+                    }
+                  }}
+                  title={
+                    !isGitHubAuthenticated ? 'Connect GitHub to import repositories' : undefined
+                  }
+                >
+                  Import
+                </Button>
+              )}
+
+              <IconButton
+                variant="default"
+                size="default"
+                width="hug"
+                className="new-folder-btn"
+                data-education-id="new-folder-button"
+                onClick={onNewFolder}
+                title="New Folder"
+                aria-label="New Folder"
+                icon={<FolderPlusIcon size={14} />}
+              />
+            </>
           )}
-
-          <IconButton
-            variant="default"
-            size="default"
-            width="hug"
-            className="new-folder-btn"
-            data-education-id="new-folder-button"
-            onClick={onNewFolder}
-            title="New Folder"
-            aria-label="New Folder"
-            icon={<FolderPlusIcon size={14} />}
-          />
         </div>
 
         <div className="dashboard-section-actions-right">

@@ -37,6 +37,7 @@ use crate::utils::{
 };
 use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 // ============ Helper Functions ============
@@ -481,6 +482,7 @@ pub async fn list_projects() -> Result<Vec<ProjectInfo>, CommandError> {
     }
 
     let mut projects = Vec::new();
+    let mut seen_paths = HashSet::new();
     let entries = read_projects_dir(&shipstudio_dir)?;
 
     for entry in entries {
@@ -493,19 +495,22 @@ pub async fn list_projects() -> Result<Vec<ProjectInfo>, CommandError> {
         let path = entry.path();
         if is_valid_project(&path) {
             let canonical = canonical_or_original(&path);
+            if !seen_paths.insert(canonical.clone()) {
+                continue;
+            }
             if removed_projects.contains_path(&canonical) {
                 warn_project_excluded(&path, "listed in removed-projects.json registry");
                 continue;
             }
 
-            let thumbnail_path = path.join(".shipstudio").join("thumbnail.png");
+            let thumbnail_path = canonical.join(".shipstudio").join("thumbnail.png");
             let thumbnail = if thumbnail_path.exists() {
                 Some(thumbnail_path.to_string_lossy().to_string())
             } else {
                 None
             };
 
-            let metadata_path = path.join(".shipstudio").join("project.json");
+            let metadata_path = canonical.join(".shipstudio").join("project.json");
             let metadata = if metadata_path.exists() {
                 std::fs::read_to_string(&metadata_path)
                     .ok()
@@ -526,7 +531,7 @@ pub async fn list_projects() -> Result<Vec<ProjectInfo>, CommandError> {
 
             projects.push(ProjectInfo {
                 name: entry.file_name().to_string_lossy().to_string(),
-                path: path.to_string_lossy().to_string(),
+                path: canonical.to_string_lossy().to_string(),
                 thumbnail,
                 last_opened,
             });
@@ -540,19 +545,23 @@ pub async fn list_projects() -> Result<Vec<ProjectInfo>, CommandError> {
         for ext in &ext_config.projects {
             let ext_path = std::path::Path::new(&ext.path);
             if ext_path.exists() && is_valid_project(ext_path) {
+                let canonical = canonical_or_original(ext_path);
+                if !seen_paths.insert(canonical.clone()) {
+                    continue;
+                }
                 let name = ext_path
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| "external".to_string());
 
-                let thumbnail_path = ext_path.join(".shipstudio").join("thumbnail.png");
+                let thumbnail_path = canonical.join(".shipstudio").join("thumbnail.png");
                 let thumbnail = if thumbnail_path.exists() {
                     Some(thumbnail_path.to_string_lossy().to_string())
                 } else {
                     None
                 };
 
-                let metadata_path = ext_path.join(".shipstudio").join("project.json");
+                let metadata_path = canonical.join(".shipstudio").join("project.json");
                 let metadata = if metadata_path.exists() {
                     std::fs::read_to_string(&metadata_path)
                         .ok()
@@ -575,7 +584,7 @@ pub async fn list_projects() -> Result<Vec<ProjectInfo>, CommandError> {
 
                 projects.push(ProjectInfo {
                     name,
-                    path: ext_path.to_string_lossy().to_string(),
+                    path: canonical.to_string_lossy().to_string(),
                     thumbnail,
                     last_opened,
                 });
@@ -644,6 +653,7 @@ fn collect_dashboard_projects(
 ) -> Result<(Vec<DashboardProject>, Vec<PathBuf>), CommandError> {
     let mut projects = Vec::new();
     let mut scan_paths: Vec<PathBuf> = Vec::new();
+    let mut seen_paths = HashMap::<PathBuf, usize>::new();
 
     if !root.exists() {
         return Ok((projects, scan_paths));
@@ -672,8 +682,17 @@ fn collect_dashboard_projects(
             ) else {
                 continue;
             };
-            projects.push(project);
-            scan_paths.push(path);
+            let duplicate_index = seen_paths.get(&canonical).copied();
+            if let Some(index) = duplicate_index {
+                if should_prefer_dashboard_path(&scan_paths[index], &path) {
+                    projects[index] = project;
+                    scan_paths[index] = path;
+                }
+            } else {
+                seen_paths.insert(canonical, projects.len());
+                projects.push(project);
+                scan_paths.push(path);
+            }
         } else if path.is_dir() && !entry.file_name().to_string_lossy().starts_with('.') {
             warn_project_excluded(&path, "not recognized as a project (no project markers)");
         }
@@ -682,6 +701,7 @@ fn collect_dashboard_projects(
     // Append external projects
     for path in &inputs.external_paths {
         if path.exists() && is_valid_project(path) {
+            let canonical = canonical_or_original(path);
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -689,8 +709,17 @@ fn collect_dashboard_projects(
             let Some(project) = build_dashboard_project(path, name, true, inputs) else {
                 continue;
             };
-            projects.push(project);
-            scan_paths.push(path.clone());
+            let duplicate_index = seen_paths.get(&canonical).copied();
+            if let Some(index) = duplicate_index {
+                if should_prefer_dashboard_path(&scan_paths[index], path) {
+                    projects[index] = project;
+                    scan_paths[index] = path.clone();
+                }
+            } else {
+                seen_paths.insert(canonical, projects.len());
+                projects.push(project);
+                scan_paths.push(path.clone());
+            }
         } else {
             warn_project_excluded(
                 path,
@@ -700,6 +729,19 @@ fn collect_dashboard_projects(
     }
 
     Ok((projects, scan_paths))
+}
+
+/// Prefer a non-symlink path over a symlink alias when both identify the same
+/// project. Since managed projects are scanned before external projects,
+/// keeping ties also preserves managed classification when both paths are
+/// the same kind of path.
+fn should_prefer_dashboard_path(existing: &Path, candidate: &Path) -> bool {
+    let is_symlink = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false)
+    };
+    is_symlink(existing) && !is_symlink(candidate)
 }
 
 /// Build one dashboard row from a project directory. `None` when the project
@@ -754,7 +796,10 @@ fn build_dashboard_project(
 
     Some(DashboardProject {
         name,
-        path: path.to_string_lossy().to_string(),
+        // Folder membership APIs return canonical paths too. Using the same
+        // identity here keeps dashboard folder filtering consistent when a
+        // saved alias is no longer one of the paths being scanned.
+        path: canonical_or_original(path).to_string_lossy().to_string(),
         thumbnail,
         last_opened: metadata.as_ref().and_then(|m| m.last_opened),
         // Read straight off `.git/HEAD` — no subprocess, so it belongs in this
@@ -1323,6 +1368,75 @@ fn validate_project_name(name: &str) -> Result<String, CommandError> {
     Ok(trimmed.to_string())
 }
 
+/// Return true only when `path` still resolves to the given canonical project.
+/// Rename uses this before moving the directory, while symlink aliases can
+/// still be resolved to their target.
+fn is_live_project_alias(path: &str, canonical_project: &Path) -> bool {
+    dunce::canonicalize(path).is_ok_and(|resolved| resolved == canonical_project)
+}
+
+/// Collect each live spelling of a project path once, preserving registry
+/// order. State registries can contain legacy entries keyed by a symlink alias.
+fn live_project_aliases<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+    canonical_project: &Path,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    paths
+        .into_iter()
+        .filter(|path| is_live_project_alias(path, canonical_project))
+        .filter(|path| seen.insert((*path).to_string()))
+        .map(str::to_string)
+        .collect()
+}
+
+fn rekey_session_aliases(session_aliases: &[String], canonical_path: &str, new_path: &str) {
+    let owner = session_aliases
+        .iter()
+        .find(|path| path.as_str() == canonical_path)
+        .or_else(|| session_aliases.first())
+        .and_then(|path| crate::state::get_session(path))
+        .map(|session| session.owning_window_label);
+    let Some(owner) = owner else { return };
+
+    // Move the canonical key first, then an alias only if it has the same
+    // owner. This preserves the canonical record and never drops another
+    // window's session if legacy aliases disagree.
+    let mut paths = session_aliases.to_vec();
+    paths.sort_by_key(|path| path != canonical_path);
+    let mut rekeyed = false;
+    for path in &paths {
+        if crate::state::get_session(path)
+            .is_some_and(|session| session.owning_window_label == owner)
+        {
+            rekeyed |= crate::state::rename_session_path(path, new_path);
+        }
+    }
+
+    // A successful move makes the remaining same-owner alias keys stale.
+    if rekeyed {
+        for path in session_aliases {
+            if path != new_path
+                && crate::state::get_session(path)
+                    .is_some_and(|session| session.owning_window_label == owner)
+            {
+                crate::state::unregister_session(path);
+            }
+        }
+    }
+}
+
+fn session_aliases_have_owner_conflict(session_aliases: &[String]) -> bool {
+    let aliases: HashSet<_> = session_aliases.iter().map(String::as_str).collect();
+    crate::state::list_sessions()
+        .into_iter()
+        .filter(|(path, _)| aliases.contains(path.as_str()))
+        .map(|(_, session)| session.owning_window_label)
+        .collect::<HashSet<_>>()
+        .len()
+        > 1
+}
+
 /// Renames a project's directory on disk and rekeys all path-keyed stores.
 ///
 /// Only ~/ShipStudio projects can be renamed (external projects are rejected,
@@ -1341,8 +1455,7 @@ pub async fn rename_project(
 ) -> Result<String, CommandError> {
     // Canonicalize FIRST (resolves symlinks and `..`); `Path::starts_with` is
     // lexical, so checking the raw `old_path` would let `~/ShipStudio/../../foo`
-    // escape the sandbox and rename arbitrary directories. State stores are
-    // still keyed by the original `old_path` string the frontend passed.
+    // escape the sandbox and rename arbitrary directories.
     // `canonicalize_tagged` classifies a vanished folder as
     // `CommandError::Expected` instead of a raw IO error (#877).
     let project_path = canonicalize_tagged(&old_path, "rename_project")?;
@@ -1368,42 +1481,12 @@ pub async fn rename_project(
     // Validate + normalize the requested name.
     let new_name = validate_project_name(&new_name)?;
 
-    // The rename UI only exists on the dashboard, so if the window registry
-    // says *this* window owns the project, the entry is stale — the user
-    // navigated back to the dashboard, which never unregisters (hot-session
-    // contract). Clear it and continue. A *different* window owning it means
-    // the project may genuinely be on screen there: refuse.
-    if let Some(owning_label) = crate::state::get_window_for_project(&old_path) {
-        if owning_label != window.label() {
-            return Err(
-                "This project is open in another window. Close that window, then rename."
-                    .to_string()
-                    .into(),
-            );
-        }
-        crate::state::unregister_project_window(&old_path);
-    }
-
-    // A hot background session (PTYs / dev server kept alive by the rail)
-    // would have the folder moved out from under its live processes. Suspend
-    // it first — same teardown as the rail's close button; the pin survives
-    // and is rekeyed below, so the user can cold-start it at the new path.
-    if let Some(session) = crate::state::get_session(&old_path) {
-        if session.status == crate::state::SessionStatus::Active {
-            let killed = sessions::suspend_session_internal(&old_path).await;
-            tracing::info!(
-                "Suspended hot session before rename: project={}, killed_ptys={}",
-                old_path,
-                killed
-            );
-        }
-    }
-
     // Destination is a sibling directory with the new name.
     let parent = project_path
         .parent()
         .ok_or("Invalid project path (no parent)")?;
     let new_path = parent.join(&new_name);
+    let canonical_old_path = project_path.to_string_lossy().into_owned();
 
     // No-op if the name didn't actually change.
     if new_path.as_path() == project_path {
@@ -1417,6 +1500,59 @@ pub async fn rename_project(
         )));
     }
 
+    // Resolve every live spelling before moving the directory. Older state
+    // entries can still be keyed by a symlink alias even though dashboard rows
+    // now use the canonical path.
+    let open_windows = crate::state::get_open_project_windows();
+    if open_windows
+        .iter()
+        .any(|(path, label)| is_live_project_alias(path, project_path) && label != window.label())
+    {
+        return Err(
+            "This project is open in another window. Close that window, then rename."
+                .to_string()
+                .into(),
+        );
+    }
+    let current_window_aliases = live_project_aliases(
+        open_windows
+            .iter()
+            .filter(|(_, label)| label == window.label())
+            .map(|(path, _)| path.as_str()),
+        project_path,
+    );
+    let session_aliases = live_project_aliases(
+        crate::state::list_sessions()
+            .iter()
+            .map(|(path, _)| path.as_str()),
+        project_path,
+    );
+    if session_aliases_have_owner_conflict(&session_aliases) {
+        return Err("This project has session records owned by different windows. Close the other window before renaming.".into());
+    }
+
+    // Normalize persisted aliases while they still resolve. If the filesystem
+    // rename fails, these entries still point at the unchanged project.
+    pins::prepare_pinned_path_for_rename(&canonical_old_path)?;
+    crate::commands::folders::prepare_project_path_for_rename(&canonical_old_path)?;
+
+    // A hot background session (PTYs / dev server kept alive by the rail)
+    // would have the folder moved out from under its live processes. Suspend
+    // every legacy alias entry before moving it.
+    for session_path in &session_aliases {
+        if matches!(
+            crate::state::get_session(session_path),
+            Some(session) if session.status == crate::state::SessionStatus::Active
+        ) {
+            let killed = sessions::suspend_session_internal(session_path).await;
+            tracing::info!(
+                "Suspended hot session before rename: project={}, killed_ptys={}",
+                session_path,
+                killed
+            );
+        }
+    }
+
     // Robust rename: retry transient Windows file locks (antivirus, Search
     // indexer, a just-suspended session's children still winding down) with
     // the same backoff schedule delete_project uses — a single unretried
@@ -1425,23 +1561,35 @@ pub async fn rename_project(
     {
         let src = project_path.to_path_buf();
         let dst = new_path.clone();
-        tokio::task::spawn_blocking(move || rename_robust(&src, &dst))
+        let rename_result = tokio::task::spawn_blocking(move || rename_robust(&src, &dst))
             .await
-            .map_err(|e| format!("Project rename task failed: {e}"))?
-            .map_err(|e| format!("Failed to rename project: {e}"))?;
+            .map_err(|e| format!("Project rename task failed: {e}"))
+            .and_then(|result| result.map_err(|e| format!("Failed to rename project: {e}")));
+        if let Err(error) = rename_result {
+            return Err(error.into());
+        }
     }
 
     let new_path_str = new_path.to_string_lossy().to_string();
 
+    // The dashboard's current-window registration is stale by design after
+    // returning to the dashboard. Remove all matching aliases only after the
+    // move succeeds, so a failed rename leaves the live window state intact.
+    for alias in current_window_aliases {
+        crate::state::unregister_project_window(&alias);
+    }
+
     // Rekey path-keyed stores. Best-effort: the rename already succeeded, so a
     // store hiccup must not surface as a hard failure — log and continue.
-    if let Err(e) = pins::rename_pinned_path(&old_path, &new_path_str) {
+    if let Err(e) = pins::rename_pinned_path(&canonical_old_path, &new_path_str) {
         tracing::warn!(error = %e, "Failed to rekey pins after project rename");
     }
-    if let Err(e) = crate::commands::folders::rename_project_path(&old_path, &new_path_str) {
+    if let Err(e) =
+        crate::commands::folders::rename_project_path(&canonical_old_path, &new_path_str)
+    {
         tracing::warn!(error = %e, "Failed to rekey folder membership after project rename");
     }
-    crate::state::rename_session_path(&old_path, &new_path_str);
+    rekey_session_aliases(&session_aliases, &canonical_old_path, &new_path_str);
 
     tracing::info!("Renamed project: {} -> {}", old_path, new_path_str);
     Ok(new_path_str)
@@ -1479,13 +1627,19 @@ pub struct MoveReport {
 
 /// Whether a project path is open in a window or has an active hot session.
 fn is_project_open(path: &str) -> bool {
-    if crate::state::get_window_for_project(path).is_some() {
+    let canonical = canonical_or_original(Path::new(path));
+    if crate::state::get_open_project_windows()
+        .iter()
+        .any(|(registered_path, _)| is_live_project_alias(registered_path, &canonical))
+    {
         return true;
     }
-    matches!(
-        crate::state::get_session(path),
-        Some(s) if s.status == crate::state::SessionStatus::Active
-    )
+    crate::state::list_sessions()
+        .iter()
+        .any(|(registered_path, session)| {
+            session.status == crate::state::SessionStatus::Active
+                && is_live_project_alias(registered_path, &canonical)
+        })
 }
 
 /// Recursively copy a directory tree (cross-volume fallback for [`move_dir`]).
@@ -1525,6 +1679,13 @@ fn move_dir(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> 
     Ok(())
 }
 
+/// A project child symlink points at a directory that moving the link itself
+/// cannot relocate. Leave it in place so its target and path-keyed metadata
+/// remain together.
+fn is_project_symlink(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+}
+
 /// Bucket immediate project subfolders of `from` by movable / collision / open.
 /// Hidden dirs (e.g. the `.shipstudio` app-config dir, which stays at the default
 /// root regardless of where projects live) are skipped.
@@ -1544,7 +1705,7 @@ fn scan_movable(
             continue;
         }
         let path = entry.path();
-        if !is_valid_project(&path) {
+        if !is_valid_project(&path) || is_project_symlink(&path) {
             continue;
         }
         let src_str = path.to_string_lossy().to_string();
@@ -1605,7 +1766,9 @@ pub async fn move_projects_to_root(from: String, to: String) -> Result<MoveRepor
     if !to_dir.is_dir() {
         return Err((format!("Destination folder doesn't exist: {to}")).into());
     }
-    if dunce::canonicalize(from_dir).ok() == dunce::canonicalize(to_dir).ok() {
+    let canonical_from_dir = dunce::canonicalize(from_dir)?;
+    let canonical_to_dir = dunce::canonicalize(to_dir)?;
+    if canonical_from_dir == canonical_to_dir {
         return Ok(MoveReport {
             moved: vec![],
             skipped: vec![],
@@ -1625,7 +1788,24 @@ pub async fn move_projects_to_root(from: String, to: String) -> Result<MoveRepor
         if !is_valid_project(&src) {
             continue;
         }
-        let src_str = src.to_string_lossy().to_string();
+        if is_project_symlink(&src) {
+            skipped.push(SkippedProject {
+                name,
+                reason: "project directory is a symlink — move the target directly".into(),
+            });
+            continue;
+        }
+        let canonical_src = match dunce::canonicalize(&src) {
+            Ok(path) => path,
+            Err(error) => {
+                skipped.push(SkippedProject {
+                    name,
+                    reason: format!("could not resolve project path: {error}"),
+                });
+                continue;
+            }
+        };
+        let src_str = canonical_src.to_string_lossy().to_string();
         if is_project_open(&src_str) {
             skipped.push(SkippedProject {
                 name,
@@ -1641,9 +1821,40 @@ pub async fn move_projects_to_root(from: String, to: String) -> Result<MoveRepor
             });
             continue;
         }
+
+        let session_aliases = live_project_aliases(
+            crate::state::list_sessions()
+                .iter()
+                .map(|(path, _)| path.as_str()),
+            &canonical_src,
+        );
+        if session_aliases_have_owner_conflict(&session_aliases) {
+            skipped.push(SkippedProject {
+                name,
+                reason: "session records are owned by different windows".into(),
+            });
+            continue;
+        }
+        // Normalize persisted aliases while they still resolve. If either
+        // store cannot be prepared, leave this project in its source root.
+        if let Err(error) = pins::prepare_pinned_path_for_rename(&src_str) {
+            skipped.push(SkippedProject {
+                name,
+                reason: format!("could not prepare pin data for move: {error}"),
+            });
+            continue;
+        }
+        if let Err(error) = crate::commands::folders::prepare_project_path_for_rename(&src_str) {
+            skipped.push(SkippedProject {
+                name,
+                reason: format!("could not prepare folder membership for move: {error}"),
+            });
+            continue;
+        }
+
         match move_dir(&src, &dst) {
             Ok(()) => {
-                let dst_str = dst.to_string_lossy().to_string();
+                let dst_str = canonical_to_dir.join(&name).to_string_lossy().to_string();
                 // Rekey path-keyed stores (best-effort; the move already succeeded).
                 if let Err(e) = pins::rename_pinned_path(&src_str, &dst_str) {
                     tracing::warn!(error = %e, "Failed to rekey pins after project move");
@@ -1651,7 +1862,7 @@ pub async fn move_projects_to_root(from: String, to: String) -> Result<MoveRepor
                 if let Err(e) = crate::commands::folders::rename_project_path(&src_str, &dst_str) {
                     tracing::warn!(error = %e, "Failed to rekey folder membership after project move");
                 }
-                crate::state::rename_session_path(&src_str, &dst_str);
+                rekey_session_aliases(&session_aliases, &src_str, &dst_str);
                 moved.push(name);
             }
             Err(e) => skipped.push(SkippedProject { name, reason: e }),
@@ -2272,6 +2483,476 @@ mod scan_tests {
         );
         assert_eq!(projects[0].last_opened, Some(2_000));
         assert_eq!(projects[2].last_opened, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_deduplicates_managed_and_external_paths_by_canonical_identity() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("managed");
+        let external_root = tmp.path().join("external");
+        std::fs::create_dir_all(&root).expect("managed root");
+        std::fs::create_dir_all(&external_root).expect("external root");
+
+        let managed = root.join("Vinyl Alliance");
+        let distinct_same_name = external_root.join("Vinyl Alliance");
+        make_synthetic_project(&managed, Some(10), None);
+        make_synthetic_project(&distinct_same_name, Some(20), None);
+
+        let alias = external_root.join("managed-alias");
+        std::os::unix::fs::symlink(&managed, &alias).expect("project alias");
+
+        let mut inputs = empty_inputs();
+        inputs.external_paths = vec![alias.clone(), managed.clone(), distinct_same_name.clone()];
+        let (projects, scan_paths) =
+            collect_dashboard_projects(&root, &inputs).expect("collect projects");
+
+        assert_eq!(projects.len(), 2);
+        assert_eq!(scan_paths.len(), 2);
+        assert_eq!(
+            projects
+                .iter()
+                .filter(|p| p.name == "Vinyl Alliance")
+                .count(),
+            2
+        );
+        assert_eq!(
+            projects.iter().filter(|p| p.is_external).count(),
+            1,
+            "the managed path and its symlink alias should produce only the managed row"
+        );
+        assert!(scan_paths.iter().any(|path| path == &managed));
+        assert!(scan_paths.iter().any(|path| path == &distinct_same_name));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_prefers_real_external_path_over_managed_symlink_alias() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("managed");
+        let external = tmp.path().join("external").join("Alpha");
+        std::fs::create_dir_all(&root).expect("managed root");
+        make_synthetic_project(&external, Some(10), None);
+
+        let managed_alias = root.join("Alpha alias");
+        std::os::unix::fs::symlink(&external, &managed_alias).expect("managed alias");
+
+        let mut inputs = empty_inputs();
+        inputs.external_paths.push(external.clone());
+
+        let (projects, scan_paths) =
+            collect_dashboard_projects(&root, &inputs).expect("collect projects");
+
+        assert_eq!(projects.len(), 1);
+        assert_eq!(
+            projects[0].path,
+            dunce::canonicalize(&external)
+                .expect("canonical external project")
+                .to_string_lossy()
+        );
+        assert!(projects[0].is_external);
+        assert_eq!(scan_paths, vec![external]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_exposes_canonical_path_for_folder_membership() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("projects");
+        std::fs::create_dir_all(&root).expect("projects root");
+        let real_project = tmp.path().join("external").join("Project");
+        make_synthetic_project(&real_project, Some(10), None);
+        let project_alias = root.join("Project alias");
+        std::os::unix::fs::symlink(&real_project, &project_alias).expect("project alias");
+
+        // Folder membership stores canonical project paths, so the dashboard
+        // row must expose the target path even when the scanned entry is an alias.
+        let (projects, scan_paths) =
+            collect_dashboard_projects(&root, &empty_inputs()).expect("collect projects");
+
+        assert_eq!(projects.len(), 1, "only scanned projects are exposed");
+        assert_eq!(
+            projects[0].path,
+            dunce::canonicalize(&real_project)
+                .expect("canonical project")
+                .to_string_lossy()
+        );
+        assert_eq!(scan_paths, vec![project_alias]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_state_keyed_by_symlink_alias_is_found_and_rekeyed() {
+        let _session_guard = super::sessions::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path().join("project");
+        std::fs::create_dir(&project).expect("project");
+        let alias = tmp.path().join("project-alias");
+        std::os::unix::fs::symlink(&project, &alias).expect("project alias");
+        let canonical = dunce::canonicalize(&project).expect("canonical project");
+        let alias = alias.to_string_lossy().into_owned();
+        let renamed = tmp.path().join("renamed").to_string_lossy().into_owned();
+
+        crate::state::register_project_window(alias.clone(), "rename-alias-test".into());
+        crate::state::register_session(&alias, "rename-alias-test")
+            .expect("register alias session");
+
+        let session_aliases = live_project_aliases(
+            crate::state::list_sessions()
+                .iter()
+                .map(|(path, _)| path.as_str()),
+            &canonical,
+        );
+        let open_aliases = live_project_aliases(
+            crate::state::get_open_project_windows()
+                .iter()
+                .map(|(path, _)| path.as_str()),
+            &canonical,
+        );
+        assert_eq!(session_aliases, vec![alias.clone()]);
+        assert_eq!(open_aliases, vec![alias.clone()]);
+        assert!(is_project_open(&canonical.to_string_lossy()));
+
+        crate::state::mark_session_suspended(&alias);
+        rekey_session_aliases(&session_aliases, &canonical.to_string_lossy(), &renamed);
+        assert_eq!(
+            crate::state::get_session(&renamed).map(|session| session.status),
+            Some(crate::state::SessionStatus::Suspended)
+        );
+
+        crate::state::unregister_session(&renamed);
+        crate::state::unregister_project_window(&alias);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_session_survives_alias_rekey_on_failure_and_success() {
+        let _session_guard = super::sessions::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path().join("project");
+        std::fs::create_dir(&project).expect("project");
+        let alias = tmp.path().join("project-alias");
+        std::os::unix::fs::symlink(&project, &alias).expect("project alias");
+        let canonical = dunce::canonicalize(&project)
+            .expect("canonical project")
+            .to_string_lossy()
+            .into_owned();
+        let alias = alias.to_string_lossy().into_owned();
+        let renamed = tmp.path().join("renamed").to_string_lossy().into_owned();
+
+        crate::state::register_session(&canonical, "window-b").expect("register canonical session");
+        crate::state::register_session(&alias, "window-a").expect("register alias session");
+        crate::state::mark_session_suspended(&canonical);
+        crate::state::mark_session_suspended(&alias);
+        let aliases = live_project_aliases(
+            crate::state::list_sessions()
+                .iter()
+                .map(|(path, _)| path.as_str()),
+            Path::new(&canonical),
+        );
+        assert_eq!(aliases.len(), 2, "both session records are included");
+
+        // The failed-rename path rekeys to the same canonical key. It must
+        // leave both the canonical record and the alias record intact.
+        rekey_session_aliases(&aliases, &canonical, &canonical);
+        assert_eq!(
+            crate::state::get_session(&canonical).map(|session| session.owning_window_label),
+            Some("window-b".into())
+        );
+        assert_eq!(
+            crate::state::get_session(&alias).map(|session| session.owning_window_label),
+            Some("window-a".into())
+        );
+
+        // On success the canonical record reaches the new key first, so the
+        // alias record cannot replace it there either.
+        rekey_session_aliases(&aliases, &canonical, &renamed);
+        assert_eq!(
+            crate::state::get_session(&renamed).map(|session| session.owning_window_label),
+            Some("window-b".into())
+        );
+        assert_eq!(
+            crate::state::get_session(&alias).map(|session| session.owning_window_label),
+            Some("window-a".into()),
+            "rekeying must preserve a session owned by another window"
+        );
+        crate::state::unregister_session(&canonical);
+        crate::state::unregister_session(&renamed);
+        crate::state::unregister_session(&alias);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn root_migration_rejects_distinct_alias_session_owners_before_moving() {
+        let _session_guard = super::sessions::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let source_root = tmp.path().join("source");
+        let destination_root = tmp.path().join("destination");
+        std::fs::create_dir(&source_root).expect("source root");
+        std::fs::create_dir(&destination_root).expect("destination root");
+        let project = source_root.join("App");
+        std::fs::create_dir(&project).expect("project directory");
+        std::fs::write(project.join("Cargo.toml"), "").expect("project marker");
+        let alias = tmp.path().join("App alias");
+        std::os::unix::fs::symlink(&project, &alias).expect("project alias");
+        let canonical = dunce::canonicalize(&project)
+            .expect("canonical project")
+            .to_string_lossy()
+            .into_owned();
+        let alias = alias.to_string_lossy().into_owned();
+        let destination = destination_root.join("App");
+
+        crate::state::register_session(&canonical, "closed-window")
+            .expect("register canonical session");
+        crate::state::register_session(&alias, "other-window").expect("register alias session");
+        crate::state::mark_session_suspended(&canonical);
+        crate::state::mark_session_suspended(&alias);
+        struct RemoveSessions(String, String);
+        impl Drop for RemoveSessions {
+            fn drop(&mut self) {
+                crate::state::unregister_session(&self.0);
+                crate::state::unregister_session(&self.1);
+            }
+        }
+        let _remove_sessions = RemoveSessions(canonical.clone(), alias.clone());
+
+        let report = move_projects_to_root(
+            source_root.to_string_lossy().into_owned(),
+            destination_root.to_string_lossy().into_owned(),
+        )
+        .await
+        .expect("move report");
+
+        assert!(report.moved.is_empty());
+        assert_eq!(report.skipped.len(), 1);
+        assert!(report.skipped[0].reason.contains("different windows"));
+        assert!(project.is_dir(), "conflicting owners must prevent the move");
+        assert!(!destination.exists());
+        assert_eq!(
+            crate::state::get_session(&canonical).map(|session| session.owning_window_label),
+            Some("closed-window".into())
+        );
+        assert_eq!(
+            crate::state::get_session(&alias).map(|session| session.owning_window_label),
+            Some("other-window".into())
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn root_migration_via_symlink_rekeys_canonical_project_data() {
+        let _session_guard = super::sessions::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _pins_guard = super::pins::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        *super::pins::TEST_PATH_OVERRIDE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(tmp.path().join("pins.json"));
+        *crate::commands::folders::FOLDER_CONFIG_PATH_OVERRIDE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(tmp.path().join("folders.json"));
+        struct RestorePathOverrides;
+        impl Drop for RestorePathOverrides {
+            fn drop(&mut self) {
+                *super::pins::TEST_PATH_OVERRIDE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                *crate::commands::folders::FOLDER_CONFIG_PATH_OVERRIDE
+                    .get_or_init(|| Mutex::new(None))
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+        }
+        let _restore_paths = RestorePathOverrides;
+
+        let real_source_root = tmp.path().join("real-source-root");
+        let alias_source_root = tmp.path().join("AliasRoot");
+        let destination_root = tmp.path().join("destination-root");
+        std::fs::create_dir(&real_source_root).expect("real source root");
+        std::os::unix::fs::symlink(&real_source_root, &alias_source_root)
+            .expect("source root alias");
+        std::fs::create_dir(&destination_root).expect("destination root");
+        let real_project = real_source_root.join("App");
+        std::fs::create_dir(&real_project).expect("project directory");
+        std::fs::write(real_project.join("Cargo.toml"), "").expect("project marker");
+        let alias_project = alias_source_root.join("App");
+        let canonical_source = dunce::canonicalize(&real_project)
+            .expect("canonical source project")
+            .to_string_lossy()
+            .into_owned();
+        let canonical_destination = dunce::canonicalize(&destination_root)
+            .expect("canonical destination root")
+            .join("App")
+            .to_string_lossy()
+            .into_owned();
+        let alias_project = alias_project.to_string_lossy().into_owned();
+
+        let saved_session = super::pins::LastSession {
+            tab_session_ids: vec!["resume-after-root-migration".into()],
+            active_tab_index: 0,
+            last_agent: Some("codex".into()),
+            suspended_at: Some(123),
+        };
+        super::pins::write_pins(&super::pins::PinsFile {
+            pinned_paths: vec![alias_project.clone()],
+            last_sessions: std::collections::HashMap::from([(
+                alias_project.clone(),
+                saved_session.clone(),
+            )]),
+        })
+        .expect("write pin fixture");
+        let folder = crate::commands::folders::create_folder("Work".into(), None, None)
+            .await
+            .expect("create folder fixture");
+        crate::commands::folders::move_project_to_folder(alias_project, Some(folder.id.clone()))
+            .await
+            .expect("file project by its root alias");
+
+        crate::state::register_session(&canonical_source, "closed-window")
+            .expect("register canonical in-memory session");
+        crate::state::mark_session_suspended(&canonical_source);
+        struct RemoveSession(String, String);
+        impl Drop for RemoveSession {
+            fn drop(&mut self) {
+                crate::state::unregister_session(&self.0);
+                crate::state::unregister_session(&self.1);
+            }
+        }
+        let _remove_sessions =
+            RemoveSession(canonical_source.clone(), canonical_destination.clone());
+
+        let report = move_projects_to_root(
+            alias_source_root.to_string_lossy().into_owned(),
+            destination_root.to_string_lossy().into_owned(),
+        )
+        .await
+        .expect("move projects between roots");
+
+        assert_eq!(report.moved, vec!["App"]);
+        assert!(report.skipped.is_empty());
+        assert!(!real_project.exists());
+        assert!(std::path::Path::new(&canonical_destination).is_dir());
+        let pins = super::pins::read_pins();
+        assert_eq!(pins.pinned_paths, vec![canonical_destination.clone()]);
+        assert_eq!(
+            pins.last_sessions
+                .get(&canonical_destination)
+                .expect("saved pin session follows project")
+                .tab_session_ids,
+            saved_session.tab_session_ids
+        );
+        assert_eq!(
+            crate::commands::folders::get_folder_projects(folder.id)
+                .await
+                .expect("read folder membership"),
+            vec![canonical_destination.clone()]
+        );
+        assert_eq!(
+            crate::state::get_session(&canonical_destination)
+                .map(|session| session.owning_window_label),
+            Some("closed-window".into())
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn root_migration_skips_symlinked_project_children() {
+        let _pins_guard = super::pins::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        *super::pins::TEST_PATH_OVERRIDE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(tmp.path().join("pins.json"));
+        struct RestorePinsPath;
+        impl Drop for RestorePinsPath {
+            fn drop(&mut self) {
+                *super::pins::TEST_PATH_OVERRIDE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+        }
+        let _restore_pins_path = RestorePinsPath;
+
+        let real_source_root = tmp.path().join("real-source-root");
+        let alias_source_root = tmp.path().join("AliasRoot");
+        let destination_root = tmp.path().join("destination-root");
+        let external_target = tmp.path().join("external-target");
+        std::fs::create_dir(&real_source_root).expect("real source root");
+        std::fs::create_dir(&destination_root).expect("destination root");
+        std::fs::create_dir(real_source_root.join("real-child")).expect("real project");
+        std::fs::write(real_source_root.join("real-child/.gitignore"), "")
+            .expect("real project marker");
+        std::fs::create_dir(&external_target).expect("external target");
+        std::fs::write(external_target.join(".gitignore"), "").expect("target marker");
+        std::os::unix::fs::symlink(&real_source_root, &alias_source_root)
+            .expect("source root alias");
+        let linked_child = alias_source_root.join("linked-child");
+        std::os::unix::fs::symlink(&external_target, &linked_child).expect("project child alias");
+
+        let canonical_target = dunce::canonicalize(&external_target)
+            .expect("canonical linked target")
+            .to_string_lossy()
+            .into_owned();
+        super::pins::write_pins(&super::pins::PinsFile {
+            pinned_paths: vec![canonical_target.clone()],
+            last_sessions: Default::default(),
+        })
+        .expect("write pin fixture");
+
+        let preview = list_movable_projects(
+            alias_source_root.to_string_lossy().into_owned(),
+            destination_root.to_string_lossy().into_owned(),
+        )
+        .await
+        .expect("preview migration");
+        assert_eq!(preview.movable, vec!["real-child"]);
+        assert!(preview.collisions.is_empty());
+        assert!(preview.open.is_empty());
+
+        let report = move_projects_to_root(
+            alias_source_root.to_string_lossy().into_owned(),
+            destination_root.to_string_lossy().into_owned(),
+        )
+        .await
+        .expect("move projects");
+
+        assert_eq!(report.moved, vec!["real-child"]);
+        assert_eq!(
+            report.skipped.len(),
+            1,
+            "the symlinked project child is reported as skipped"
+        );
+        assert_eq!(report.skipped[0].name, "linked-child");
+        assert_eq!(
+            report.skipped[0].reason,
+            "project directory is a symlink — move the target directly"
+        );
+        assert!(
+            external_target.is_dir(),
+            "the symlink target stays in place"
+        );
+        assert!(linked_child.is_symlink(), "the child link stays in place");
+        assert!(destination_root.join("real-child").is_dir());
+        assert_eq!(
+            super::pins::read_pins().pinned_paths,
+            vec![canonical_target],
+            "skipping the symlink must leave target metadata keyed to the target"
+        );
     }
 
     #[test]

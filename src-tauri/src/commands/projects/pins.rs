@@ -14,12 +14,19 @@
 
 use crate::errors::CommandError;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 
 /// Process-wide lock for serializing pins.json read-modify-write operations.
 static PINS_FILE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+#[cfg(test)]
+pub(super) static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+#[cfg(test)]
+pub(super) static TEST_PATH_OVERRIDE: LazyLock<Mutex<Option<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(None));
 
 /// Per-pin session metadata persisted across app restarts.
 ///
@@ -57,6 +64,15 @@ pub struct PinsFile {
 
 /// Returns the absolute path to `pins.json` for the current OS.
 pub(crate) fn get_pins_file_path() -> PathBuf {
+    #[cfg(test)]
+    if let Some(path) = TEST_PATH_OVERRIDE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+    {
+        return path;
+    }
+
     #[cfg(target_os = "macos")]
     {
         dirs::home_dir()
@@ -79,9 +95,7 @@ pub(crate) fn get_pins_file_path() -> PathBuf {
     }
 }
 
-/// Read pins from disk. Returns an empty `PinsFile` if the file does not
-/// exist or is malformed (legacy installs / corruption recovery).
-pub fn read_pins() -> PinsFile {
+fn read_pins_from_disk() -> PinsFile {
     let path = get_pins_file_path();
     if !path.exists() {
         return PinsFile::default();
@@ -90,6 +104,60 @@ pub fn read_pins() -> PinsFile {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
+}
+
+/// Resolve a live symlink alias to the project's stable path. Preserve paths
+/// that no longer exist so stale entries remain removable and diagnosable.
+fn canonical_pin_path(path: &str) -> String {
+    dunce::canonicalize(path)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string())
+}
+
+/// Collapse aliases in display order and merge per-pin metadata under the same
+/// canonical key. A canonical metadata key wins; otherwise the lexically first
+/// alias wins, making recovery deterministic when old files contain duplicates.
+fn normalize_pins(pins: &mut PinsFile) {
+    let mut seen = HashSet::new();
+    pins.pinned_paths = std::mem::take(&mut pins.pinned_paths)
+        .into_iter()
+        .map(|path| canonical_pin_path(&path))
+        .filter(|path| seen.insert(path.clone()))
+        .collect();
+
+    let mut sessions: Vec<_> = std::mem::take(&mut pins.last_sessions)
+        .into_iter()
+        .collect();
+    sessions.sort_by(|(left, _), (right, _)| left.cmp(right));
+
+    let mut normalized_sessions = HashMap::<String, (bool, LastSession)>::new();
+    for (path, session) in sessions {
+        let canonical = canonical_pin_path(&path);
+        let is_canonical_key = path == canonical;
+        match normalized_sessions.entry(canonical) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((is_canonical_key, session));
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                if is_canonical_key && !entry.get().0 {
+                    entry.insert((true, session));
+                }
+            }
+        }
+    }
+    pins.last_sessions = normalized_sessions
+        .into_iter()
+        .map(|(path, (_, session))| (path, session))
+        .collect();
+}
+
+/// Read pins from disk. Returns an empty `PinsFile` if the file does not
+/// exist or is malformed (legacy installs / corruption recovery). Live aliases
+/// are exposed as canonical paths so they match dashboard rows.
+pub fn read_pins() -> PinsFile {
+    let mut pins = read_pins_from_disk();
+    normalize_pins(&mut pins);
+    pins
 }
 
 /// Write pins to disk, creating the parent directory if needed.
@@ -122,15 +190,41 @@ where
     Ok(result)
 }
 
+/// Resolve persisted pin aliases while their symlinks still exist, before a
+/// project directory is moved or renamed. This leaves a failed move pointing
+/// at the unchanged project and lets `rename_pinned_path` rekey the stable path
+/// after success. No file is written when this project has no pin data.
+pub fn prepare_pinned_path_for_rename(project_path: &str) -> Result<(), CommandError> {
+    let canonical = dunce::canonicalize(project_path)
+        .map_err(|error| format!("Failed to resolve project path before rename: {error}"))?;
+    let _guard = PINS_FILE_LOCK
+        .lock()
+        .map_err(|_| "pins file lock poisoned")?;
+    let mut pins = read_pins_from_disk();
+    let has_project_entry = pins
+        .pinned_paths
+        .iter()
+        .chain(pins.last_sessions.keys())
+        .any(|path| dunce::canonicalize(path).is_ok_and(|path| path == canonical));
+    if !has_project_entry {
+        return Ok(());
+    }
+
+    normalize_pins(&mut pins);
+    write_pins(&pins)?;
+    Ok(())
+}
+
 // ============ Tauri Commands ============
 
 /// Add a project to the pinned list. Idempotent — repeated calls are no-ops.
 ///
 /// **Invariant guard:** this is the only path that grows `pinned_paths`.
-/// It deduplicates by path so the same project can never appear twice.
+/// It deduplicates by canonical project identity so aliases cannot add duplicates.
 #[tauri::command]
 #[tracing::instrument]
 pub async fn pin_project(project_path: String) -> Result<Vec<String>, CommandError> {
+    let project_path = canonical_pin_path(&project_path);
     with_pins_locked(|pins| {
         if !pins.pinned_paths.iter().any(|p| p == &project_path) {
             pins.pinned_paths.push(project_path.clone());
@@ -147,6 +241,7 @@ pub async fn pin_project(project_path: String) -> Result<Vec<String>, CommandErr
 #[tauri::command]
 #[tracing::instrument]
 pub async fn unpin_project(project_path: String) -> Result<Vec<String>, CommandError> {
+    let project_path = canonical_pin_path(&project_path);
     with_pins_locked(|pins| {
         let before = pins.pinned_paths.len();
         pins.pinned_paths.retain(|p| p != &project_path);
@@ -189,8 +284,11 @@ pub async fn list_pinned_projects() -> Result<Vec<String>, CommandError> {
 #[tauri::command]
 #[tracing::instrument]
 pub async fn reorder_pins(ordered_paths: Vec<String>) -> Result<Vec<String>, CommandError> {
+    let ordered_paths: Vec<String> = ordered_paths
+        .iter()
+        .map(|path| canonical_pin_path(path))
+        .collect();
     with_pins_locked(|pins| -> Result<Vec<String>, CommandError> {
-        use std::collections::HashSet;
         let current: HashSet<&String> = pins.pinned_paths.iter().collect();
         let proposed: HashSet<&String> = ordered_paths.iter().collect();
 
@@ -222,6 +320,7 @@ pub async fn save_pin_session(
     project_path: String,
     session: LastSession,
 ) -> Result<(), CommandError> {
+    let project_path = canonical_pin_path(&project_path);
     with_pins_locked(|pins| {
         // Only save sessions for currently pinned projects — avoids leaking
         // stale data for unpinned projects.
@@ -240,6 +339,7 @@ pub async fn save_pin_session(
 /// Read per-pin session metadata, or `None` if not yet saved.
 #[tracing::instrument]
 pub async fn get_pin_session(project_path: String) -> Result<Option<LastSession>, CommandError> {
+    let project_path = canonical_pin_path(&project_path);
     Ok(read_pins().last_sessions.get(&project_path).cloned())
 }
 
@@ -248,11 +348,9 @@ pub async fn get_pin_session(project_path: String) -> Result<Option<LastSession>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
     /// Tests share global filesystem state (~/Library/.../pins.json), so
     /// serialize them to avoid interference. We snapshot+restore the file.
-    static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     struct PinsSnapshot {
         original: Option<String>,
@@ -467,6 +565,140 @@ mod tests {
         // Renaming a path that was never pinned must not create an entry.
         rename_pinned_path("/tmp/never-pinned", "/tmp/whatever").unwrap();
         assert!(list_pinned_projects().await.unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_pin_aliases_match_canonical_rows_and_unpin_together() {
+        let _g = TEST_LOCK.lock().unwrap();
+        let _snap = PinsSnapshot::capture();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path().join("project");
+        std::fs::create_dir(&project).expect("project directory");
+        let alias = tmp.path().join("project-alias");
+        std::os::unix::fs::symlink(&project, &alias).expect("project alias");
+        let canonical = dunce::canonicalize(&project)
+            .expect("canonical project")
+            .to_string_lossy()
+            .into_owned();
+        let alias = alias.to_string_lossy().into_owned();
+
+        pin_project(alias.clone()).await.unwrap();
+        save_pin_session(
+            alias.clone(),
+            LastSession {
+                tab_session_ids: vec!["resume-alias".into()],
+                active_tab_index: 1,
+                last_agent: Some("codex".into()),
+                suspended_at: Some(42),
+            },
+        )
+        .await
+        .unwrap();
+        pin_project(canonical.clone()).await.unwrap();
+
+        assert_eq!(
+            list_pinned_projects().await.unwrap(),
+            vec![canonical.clone()]
+        );
+        assert_eq!(
+            get_pin_session(alias)
+                .await
+                .unwrap()
+                .unwrap()
+                .tab_session_ids,
+            vec!["resume-alias"]
+        );
+
+        unpin_project(canonical.clone()).await.unwrap();
+        assert!(list_pinned_projects().await.unwrap().is_empty());
+        assert!(get_pin_session(canonical).await.unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normalizing_legacy_pin_aliases_keeps_order_and_session_metadata() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path().join("project");
+        std::fs::create_dir(&project).expect("project directory");
+        let alias = tmp.path().join("project-alias");
+        std::os::unix::fs::symlink(&project, &alias).expect("project alias");
+        let canonical = dunce::canonicalize(&project)
+            .expect("canonical project")
+            .to_string_lossy()
+            .into_owned();
+        let alias = alias.to_string_lossy().into_owned();
+        let next = tmp.path().join("next").to_string_lossy().into_owned();
+        let session = LastSession {
+            tab_session_ids: vec!["kept-session".into()],
+            active_tab_index: 2,
+            last_agent: Some("claude-code".into()),
+            suspended_at: Some(19),
+        };
+        let mut pins = PinsFile {
+            pinned_paths: vec![alias.clone(), next.clone(), canonical.clone()],
+            last_sessions: HashMap::from([(alias, session.clone())]),
+        };
+
+        normalize_pins(&mut pins);
+
+        assert_eq!(pins.pinned_paths, vec![canonical.clone(), next]);
+        let retained = pins
+            .last_sessions
+            .get(&canonical)
+            .expect("alias session metadata");
+        assert_eq!(retained.tab_session_ids, session.tab_session_ids);
+        assert_eq!(retained.active_tab_index, session.active_tab_index);
+        assert_eq!(retained.last_agent, session.last_agent);
+        assert_eq!(retained.suspended_at, session.suspended_at);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_prepares_symlink_pin_alias_before_target_moves() {
+        let _g = TEST_LOCK.lock().unwrap();
+        let _snap = PinsSnapshot::capture();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path().join("project");
+        std::fs::create_dir(&project).expect("project directory");
+        let alias = tmp.path().join("project-alias");
+        std::os::unix::fs::symlink(&project, &alias).expect("project alias");
+        let canonical = dunce::canonicalize(&project)
+            .expect("canonical project")
+            .to_string_lossy()
+            .into_owned();
+        let alias = alias.to_string_lossy().into_owned();
+        let new_path = PathBuf::from(&canonical)
+            .parent()
+            .expect("project parent")
+            .join("renamed")
+            .to_string_lossy()
+            .into_owned();
+        let session = LastSession {
+            tab_session_ids: vec!["resume-after-rename".into()],
+            active_tab_index: 0,
+            last_agent: Some("codex".into()),
+            suspended_at: Some(73),
+        };
+        write_pins(&PinsFile {
+            pinned_paths: vec![alias.clone()],
+            last_sessions: HashMap::from([(alias, session.clone())]),
+        })
+        .expect("write legacy pin fixture");
+
+        prepare_pinned_path_for_rename(&canonical).expect("resolve alias before move");
+        std::fs::rename(&project, &new_path).expect("move project directory");
+        rename_pinned_path(&canonical, &new_path).expect("rekey pin after move");
+
+        let pins = read_pins();
+        assert_eq!(pins.pinned_paths, vec![new_path.clone()]);
+        let retained = pins
+            .last_sessions
+            .get(&new_path)
+            .expect("session metadata follows project");
+        assert_eq!(retained.tab_session_ids, session.tab_session_ids);
+        assert_eq!(retained.last_agent, session.last_agent);
+        assert_eq!(retained.suspended_at, session.suspended_at);
     }
 
     #[tokio::test]

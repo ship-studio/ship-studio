@@ -1,0 +1,114 @@
+.folder-modal {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-lg);
+  padding: var(--spacing-xl);
+}
+
+.folder-modal .form-group {
+  margin: 0;
+}
+
+.folder-modal .form-group label span,
+.folder-modal-fieldset legend span {
+  margin-inline-start: var(--spacing-xs);
+  color: var(--text-muted);
+  font-size: var(--font-size-body-sm);
+  font-weight: 400;
+}
+
+.folder-modal-counter {
+  margin-top: var(--spacing-xs);
+  color: var(--text-muted);
+  font-size: var(--font-size-body-sm);
+  text-align: end;
+}
+
+.folder-modal-fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.folder-modal-fieldset legend {
+  margin-bottom: var(--spacing-sm);
+  color: var(--text-primary);
+  font-size: var(--font-size-body-md);
+  font-weight: 500;
+}
+
+.folder-modal-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--spacing-sm);
+}
+
+.folder-modal-option {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--control-height-standard);
+  height: var(--control-height-standard);
+  padding: 0 var(--spacing-sm);
+  border: var(--border-width-default) solid var(--border-default);
+  border-radius: var(--radius-control);
+  background: var(--surface-control);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition:
+    background-color var(--transition-interaction),
+    border-color var(--transition-interaction),
+    color var(--transition-interaction),
+    transform var(--transition-interaction);
+}
+
+.folder-modal-option:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.folder-modal-option[aria-pressed='true'] {
+  border-color: var(--accent-focus);
+  background: var(--surface-panel);
+  color: var(--text-primary);
+  box-shadow: 0 0 0 var(--border-width-default) var(--accent-focus);
+}
+
+.folder-modal-option:focus-visible {
+  outline: var(--focus-ring-width) solid var(--accent-focus);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.folder-modal-option:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.folder-modal-none {
+  font-size: var(--font-size-body-sm);
+}
+
+.folder-modal-icon-option {
+  width: var(--control-height-standard);
+  padding: 0;
+}
+
+.folder-modal-color-option {
+  position: relative;
+  width: var(--control-height-standard);
+  min-width: var(--control-height-standard);
+  padding: 0;
+}
+
+.folder-modal-color-option::before {
+  width: var(--spacing-lg);
+  height: var(--spacing-lg);
+  border-radius: var(--radius-pill);
+  background: var(--folder-swatch-color);
+  content: '';
+}
+
+.folder-modal .modal-actions {
+  margin: 0;
+}
