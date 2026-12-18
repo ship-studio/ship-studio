@@ -503,14 +503,14 @@ pub async fn list_projects() -> Result<Vec<ProjectInfo>, CommandError> {
                 continue;
             }
 
-            let thumbnail_path = path.join(".shipstudio").join("thumbnail.png");
+            let thumbnail_path = canonical.join(".shipstudio").join("thumbnail.png");
             let thumbnail = if thumbnail_path.exists() {
                 Some(thumbnail_path.to_string_lossy().to_string())
             } else {
                 None
             };
 
-            let metadata_path = path.join(".shipstudio").join("project.json");
+            let metadata_path = canonical.join(".shipstudio").join("project.json");
             let metadata = if metadata_path.exists() {
                 std::fs::read_to_string(&metadata_path)
                     .ok()
@@ -531,7 +531,7 @@ pub async fn list_projects() -> Result<Vec<ProjectInfo>, CommandError> {
 
             projects.push(ProjectInfo {
                 name: entry.file_name().to_string_lossy().to_string(),
-                path: path.to_string_lossy().to_string(),
+                path: canonical.to_string_lossy().to_string(),
                 thumbnail,
                 last_opened,
             });
@@ -546,7 +546,7 @@ pub async fn list_projects() -> Result<Vec<ProjectInfo>, CommandError> {
             let ext_path = std::path::Path::new(&ext.path);
             if ext_path.exists() && is_valid_project(ext_path) {
                 let canonical = canonical_or_original(ext_path);
-                if !seen_paths.insert(canonical) {
+                if !seen_paths.insert(canonical.clone()) {
                     continue;
                 }
                 let name = ext_path
@@ -554,14 +554,14 @@ pub async fn list_projects() -> Result<Vec<ProjectInfo>, CommandError> {
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| "external".to_string());
 
-                let thumbnail_path = ext_path.join(".shipstudio").join("thumbnail.png");
+                let thumbnail_path = canonical.join(".shipstudio").join("thumbnail.png");
                 let thumbnail = if thumbnail_path.exists() {
                     Some(thumbnail_path.to_string_lossy().to_string())
                 } else {
                     None
                 };
 
-                let metadata_path = ext_path.join(".shipstudio").join("project.json");
+                let metadata_path = canonical.join(".shipstudio").join("project.json");
                 let metadata = if metadata_path.exists() {
                     std::fs::read_to_string(&metadata_path)
                         .ok()
@@ -584,7 +584,7 @@ pub async fn list_projects() -> Result<Vec<ProjectInfo>, CommandError> {
 
                 projects.push(ProjectInfo {
                     name,
-                    path: ext_path.to_string_lossy().to_string(),
+                    path: canonical.to_string_lossy().to_string(),
                     thumbnail,
                     last_opened,
                 });
@@ -1368,6 +1368,34 @@ fn validate_project_name(name: &str) -> Result<String, CommandError> {
     Ok(trimmed.to_string())
 }
 
+/// Return true only when `path` still resolves to the given canonical project.
+/// Rename uses this before moving the directory, while symlink aliases can
+/// still be resolved to their target.
+fn is_live_project_alias(path: &str, canonical_project: &Path) -> bool {
+    dunce::canonicalize(path).is_ok_and(|resolved| resolved == canonical_project)
+}
+
+/// Collect each live spelling of a project path once, preserving registry
+/// order. State registries can contain legacy entries keyed by a symlink alias.
+fn live_project_aliases<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+    canonical_project: &Path,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    paths
+        .into_iter()
+        .filter(|path| is_live_project_alias(path, canonical_project))
+        .filter(|path| seen.insert((*path).to_string()))
+        .map(str::to_string)
+        .collect()
+}
+
+fn rekey_session_aliases(session_aliases: &[String], new_path: &str) {
+    for session_path in session_aliases {
+        crate::state::rename_session_path(session_path, new_path);
+    }
+}
+
 /// Renames a project's directory on disk and rekeys all path-keyed stores.
 ///
 /// Only ~/ShipStudio projects can be renamed (external projects are rejected,
@@ -1386,8 +1414,7 @@ pub async fn rename_project(
 ) -> Result<String, CommandError> {
     // Canonicalize FIRST (resolves symlinks and `..`); `Path::starts_with` is
     // lexical, so checking the raw `old_path` would let `~/ShipStudio/../../foo`
-    // escape the sandbox and rename arbitrary directories. State stores are
-    // still keyed by the original `old_path` string the frontend passed.
+    // escape the sandbox and rename arbitrary directories.
     // `canonicalize_tagged` classifies a vanished folder as
     // `CommandError::Expected` instead of a raw IO error (#877).
     let project_path = canonicalize_tagged(&old_path, "rename_project")?;
@@ -1413,42 +1440,12 @@ pub async fn rename_project(
     // Validate + normalize the requested name.
     let new_name = validate_project_name(&new_name)?;
 
-    // The rename UI only exists on the dashboard, so if the window registry
-    // says *this* window owns the project, the entry is stale — the user
-    // navigated back to the dashboard, which never unregisters (hot-session
-    // contract). Clear it and continue. A *different* window owning it means
-    // the project may genuinely be on screen there: refuse.
-    if let Some(owning_label) = crate::state::get_window_for_project(&old_path) {
-        if owning_label != window.label() {
-            return Err(
-                "This project is open in another window. Close that window, then rename."
-                    .to_string()
-                    .into(),
-            );
-        }
-        crate::state::unregister_project_window(&old_path);
-    }
-
-    // A hot background session (PTYs / dev server kept alive by the rail)
-    // would have the folder moved out from under its live processes. Suspend
-    // it first — same teardown as the rail's close button; the pin survives
-    // and is rekeyed below, so the user can cold-start it at the new path.
-    if let Some(session) = crate::state::get_session(&old_path) {
-        if session.status == crate::state::SessionStatus::Active {
-            let killed = sessions::suspend_session_internal(&old_path).await;
-            tracing::info!(
-                "Suspended hot session before rename: project={}, killed_ptys={}",
-                old_path,
-                killed
-            );
-        }
-    }
-
     // Destination is a sibling directory with the new name.
     let parent = project_path
         .parent()
         .ok_or("Invalid project path (no parent)")?;
     let new_path = parent.join(&new_name);
+    let canonical_old_path = project_path.to_string_lossy().into_owned();
 
     // No-op if the name didn't actually change.
     if new_path.as_path() == project_path {
@@ -1462,6 +1459,64 @@ pub async fn rename_project(
         )));
     }
 
+    // Resolve every live spelling before moving the directory. Older state
+    // entries can still be keyed by a symlink alias even though dashboard rows
+    // now use the canonical path.
+    let open_windows = crate::state::get_open_project_windows();
+    if open_windows
+        .iter()
+        .any(|(path, label)| is_live_project_alias(path, project_path) && label != window.label())
+    {
+        return Err(
+            "This project is open in another window. Close that window, then rename."
+                .to_string()
+                .into(),
+        );
+    }
+    let current_window_aliases = live_project_aliases(
+        open_windows
+            .iter()
+            .filter(|(_, label)| label == window.label())
+            .map(|(path, _)| path.as_str()),
+        project_path,
+    );
+    let mut session_aliases = live_project_aliases(
+        crate::state::list_sessions()
+            .iter()
+            .map(|(path, _)| path.as_str()),
+        project_path,
+    );
+    session_aliases.sort();
+    if let Some(canonical_index) = session_aliases
+        .iter()
+        .position(|path| path == &canonical_old_path)
+    {
+        let canonical_session_path = session_aliases.remove(canonical_index);
+        session_aliases.push(canonical_session_path);
+    }
+
+    // Normalize persisted aliases while they still resolve. If the filesystem
+    // rename fails, these entries still point at the unchanged project.
+    pins::prepare_pinned_path_for_rename(&canonical_old_path)?;
+    crate::commands::folders::prepare_project_path_for_rename(&canonical_old_path)?;
+
+    // A hot background session (PTYs / dev server kept alive by the rail)
+    // would have the folder moved out from under its live processes. Suspend
+    // every legacy alias entry before moving it.
+    for session_path in &session_aliases {
+        if matches!(
+            crate::state::get_session(session_path),
+            Some(session) if session.status == crate::state::SessionStatus::Active
+        ) {
+            let killed = sessions::suspend_session_internal(session_path).await;
+            tracing::info!(
+                "Suspended hot session before rename: project={}, killed_ptys={}",
+                session_path,
+                killed
+            );
+        }
+    }
+
     // Robust rename: retry transient Windows file locks (antivirus, Search
     // indexer, a just-suspended session's children still winding down) with
     // the same backoff schedule delete_project uses — a single unretried
@@ -1470,23 +1525,39 @@ pub async fn rename_project(
     {
         let src = project_path.to_path_buf();
         let dst = new_path.clone();
-        tokio::task::spawn_blocking(move || rename_robust(&src, &dst))
+        let rename_result = tokio::task::spawn_blocking(move || rename_robust(&src, &dst))
             .await
-            .map_err(|e| format!("Project rename task failed: {e}"))?
-            .map_err(|e| format!("Failed to rename project: {e}"))?;
+            .map_err(|e| format!("Project rename task failed: {e}"))
+            .and_then(|result| result.map_err(|e| format!("Failed to rename project: {e}")));
+        if let Err(error) = rename_result {
+            // The directory is still at its original canonical path. Sessions
+            // were already suspended, so collapse legacy aliases back onto
+            // the dashboard's stable key before returning the failure.
+            rekey_session_aliases(&session_aliases, &canonical_old_path);
+            return Err(error.into());
+        }
     }
 
     let new_path_str = new_path.to_string_lossy().to_string();
 
+    // The dashboard's current-window registration is stale by design after
+    // returning to the dashboard. Remove all matching aliases only after the
+    // move succeeds, so a failed rename leaves the live window state intact.
+    for alias in current_window_aliases {
+        crate::state::unregister_project_window(&alias);
+    }
+
     // Rekey path-keyed stores. Best-effort: the rename already succeeded, so a
     // store hiccup must not surface as a hard failure — log and continue.
-    if let Err(e) = pins::rename_pinned_path(&old_path, &new_path_str) {
+    if let Err(e) = pins::rename_pinned_path(&canonical_old_path, &new_path_str) {
         tracing::warn!(error = %e, "Failed to rekey pins after project rename");
     }
-    if let Err(e) = crate::commands::folders::rename_project_path(&old_path, &new_path_str) {
+    if let Err(e) =
+        crate::commands::folders::rename_project_path(&canonical_old_path, &new_path_str)
+    {
         tracing::warn!(error = %e, "Failed to rekey folder membership after project rename");
     }
-    crate::state::rename_session_path(&old_path, &new_path_str);
+    rekey_session_aliases(&session_aliases, &new_path_str);
 
     tracing::info!("Renamed project: {} -> {}", old_path, new_path_str);
     Ok(new_path_str)
@@ -1524,13 +1595,19 @@ pub struct MoveReport {
 
 /// Whether a project path is open in a window or has an active hot session.
 fn is_project_open(path: &str) -> bool {
-    if crate::state::get_window_for_project(path).is_some() {
+    let canonical = canonical_or_original(Path::new(path));
+    if crate::state::get_open_project_windows()
+        .iter()
+        .any(|(registered_path, _)| is_live_project_alias(registered_path, &canonical))
+    {
         return true;
     }
-    matches!(
-        crate::state::get_session(path),
-        Some(s) if s.status == crate::state::SessionStatus::Active
-    )
+    crate::state::list_sessions()
+        .iter()
+        .any(|(registered_path, session)| {
+            session.status == crate::state::SessionStatus::Active
+                && is_live_project_alias(registered_path, &canonical)
+        })
 }
 
 /// Recursively copy a directory tree (cross-volume fallback for [`move_dir`]).
@@ -1686,6 +1763,7 @@ pub async fn move_projects_to_root(from: String, to: String) -> Result<MoveRepor
             });
             continue;
         }
+
         match move_dir(&src, &dst) {
             Ok(()) => {
                 let dst_str = dst.to_string_lossy().to_string();
@@ -2412,6 +2490,49 @@ mod scan_tests {
                 .to_string_lossy()
         );
         assert_eq!(scan_paths, vec![project_alias]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_state_keyed_by_symlink_alias_is_found_and_rekeyed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path().join("project");
+        std::fs::create_dir(&project).expect("project");
+        let alias = tmp.path().join("project-alias");
+        std::os::unix::fs::symlink(&project, &alias).expect("project alias");
+        let canonical = dunce::canonicalize(&project).expect("canonical project");
+        let alias = alias.to_string_lossy().into_owned();
+        let renamed = tmp.path().join("renamed").to_string_lossy().into_owned();
+
+        crate::state::register_project_window(alias.clone(), "rename-alias-test".into());
+        crate::state::register_session(&alias, "rename-alias-test")
+            .expect("register alias session");
+
+        let session_aliases = live_project_aliases(
+            crate::state::list_sessions()
+                .iter()
+                .map(|(path, _)| path.as_str()),
+            &canonical,
+        );
+        let open_aliases = live_project_aliases(
+            crate::state::get_open_project_windows()
+                .iter()
+                .map(|(path, _)| path.as_str()),
+            &canonical,
+        );
+        assert_eq!(session_aliases, vec![alias.clone()]);
+        assert_eq!(open_aliases, vec![alias.clone()]);
+        assert!(is_project_open(&canonical.to_string_lossy()));
+
+        crate::state::mark_session_suspended(&alias);
+        rekey_session_aliases(&session_aliases, &renamed);
+        assert_eq!(
+            crate::state::get_session(&renamed).map(|session| session.status),
+            Some(crate::state::SessionStatus::Suspended)
+        );
+
+        crate::state::unregister_session(&renamed);
+        crate::state::unregister_project_window(&alias);
     }
 
     #[test]

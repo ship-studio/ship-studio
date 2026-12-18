@@ -144,6 +144,44 @@ fn remove_project_aliases(folders: &mut [Folder], project_path: &str) {
     }
 }
 
+/// Replace live aliases for one project with its canonical path before a
+/// directory move makes those aliases unresolvable. Returns whether the saved
+/// folder membership changed.
+fn canonicalize_project_path_aliases(folders: &mut [Folder], canonical: &PathBuf) -> bool {
+    let canonical_string = canonical.to_string_lossy().into_owned();
+    let mut changed = false;
+    for folder in folders {
+        let mut folder_changed = false;
+        for path in &mut folder.project_paths {
+            if dunce::canonicalize(&*path).is_ok_and(|resolved| resolved == *canonical)
+                && *path != canonical_string
+            {
+                *path = canonical_string.clone();
+                folder_changed = true;
+                changed = true;
+            }
+        }
+        if folder_changed {
+            folder.updated_at = now_ms();
+        }
+    }
+    changed
+}
+
+fn rekey_project_paths(folders: &mut [Folder], old_path: &str, new_path: &str) -> bool {
+    let mut changed = false;
+    for folder in folders {
+        for path in &mut folder.project_paths {
+            if path == old_path {
+                *path = new_path.to_string();
+                folder.updated_at = now_ms();
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 /// A folder id that isn't in folders.json — typically a stale UI list after
 /// the folder was deleted from another window. Names the operation and the id:
 /// a bare "Folder not found" from four call sites collapsed every report onto
@@ -261,6 +299,20 @@ fn save_folder_config(config: &FolderConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// Resolve saved folder aliases while their symlinks still exist, before a
+/// project directory is moved. If the move later fails, membership still
+/// points to the unchanged canonical project path.
+pub fn prepare_project_path_for_rename(project_path: &str) -> Result<(), CommandError> {
+    let canonical = dunce::canonicalize(project_path)
+        .map_err(|error| format!("Failed to resolve project path before rename: {error}"))?;
+    let _guard = lock_folder_config();
+    let mut config = load_folder_config()?;
+    if canonicalize_project_path_aliases(&mut config.folders, &canonical) {
+        save_folder_config(&config)?;
+    }
+    Ok(())
+}
+
 /// Rekey a project's path from `old_path` to `new_path` across all folders
 /// after a folder rename, preserving folder membership. No-op (and no write)
 /// if the project isn't filed in any folder. Not a Tauri command — called
@@ -268,17 +320,7 @@ fn save_folder_config(config: &FolderConfig) -> Result<(), String> {
 pub fn rename_project_path(old_path: &str, new_path: &str) -> Result<(), CommandError> {
     let _guard = lock_folder_config();
     let mut config = load_folder_config()?;
-    let mut changed = false;
-    for folder in &mut config.folders {
-        for p in &mut folder.project_paths {
-            if p == old_path {
-                *p = new_path.to_string();
-                folder.updated_at = now_ms();
-                changed = true;
-            }
-        }
-    }
-    if changed {
+    if rekey_project_paths(&mut config.folders, old_path, new_path) {
         save_folder_config(&config)?;
     }
     Ok(())
@@ -564,8 +606,9 @@ pub async fn get_folder(folder_id: String) -> Result<Option<Folder>, CommandErro
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_folder_update, effective_folder_project_paths, folder_not_found,
-        promote_child_folders, remove_project_aliases, validate_folder_parent, FolderDetails,
+        apply_folder_update, canonicalize_project_path_aliases, effective_folder_project_paths,
+        folder_not_found, promote_child_folders, rekey_project_paths, remove_project_aliases,
+        validate_folder_parent, FolderDetails,
     };
     use crate::types::Folder;
 
@@ -659,6 +702,36 @@ mod tests {
 
         remove_project_aliases(&mut folders, &project.to_string_lossy());
         assert!(folders.iter().all(|folder| folder.project_paths.is_empty()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_resolves_folder_alias_before_rekeying_membership() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let project = tmp.path().join("project");
+        std::fs::create_dir(&project).expect("project");
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&project, &alias).expect("alias");
+        let canonical = dunce::canonicalize(&project).expect("canonical project");
+        let mut folder = folder("work", None);
+        folder
+            .project_paths
+            .push(alias.to_string_lossy().into_owned());
+        let mut folders = vec![folder];
+
+        assert!(canonicalize_project_path_aliases(&mut folders, &canonical));
+        assert_eq!(
+            folders[0].project_paths,
+            vec![canonical.to_string_lossy().into_owned()]
+        );
+
+        let new_path = tmp.path().join("renamed").to_string_lossy().into_owned();
+        assert!(rekey_project_paths(
+            &mut folders,
+            &canonical.to_string_lossy(),
+            &new_path
+        ));
+        assert_eq!(folders[0].project_paths, vec![new_path]);
     }
 
     #[test]
