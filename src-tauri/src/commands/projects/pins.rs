@@ -21,6 +21,13 @@ use std::sync::{LazyLock, Mutex};
 /// Process-wide lock for serializing pins.json read-modify-write operations.
 static PINS_FILE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
+#[cfg(test)]
+pub(super) static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+#[cfg(test)]
+pub(super) static TEST_PATH_OVERRIDE: LazyLock<Mutex<Option<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(None));
+
 /// Per-pin session metadata persisted across app restarts.
 ///
 /// On launch, pinned projects start in a "suspended" state. When the user
@@ -57,6 +64,15 @@ pub struct PinsFile {
 
 /// Returns the absolute path to `pins.json` for the current OS.
 pub(crate) fn get_pins_file_path() -> PathBuf {
+    #[cfg(test)]
+    if let Some(path) = TEST_PATH_OVERRIDE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+    {
+        return path;
+    }
+
     #[cfg(target_os = "macos")]
     {
         dirs::home_dir()
@@ -175,9 +191,9 @@ where
 }
 
 /// Resolve persisted pin aliases while their symlinks still exist, before a
-/// project directory is moved. This leaves a failed rename pointing at the
-/// unchanged project and lets `rename_pinned_path` rekey the stable path after
-/// a successful move. No file is written when this project has no pin data.
+/// project directory is moved or renamed. This leaves a failed move pointing
+/// at the unchanged project and lets `rename_pinned_path` rekey the stable path
+/// after success. No file is written when this project has no pin data.
 pub fn prepare_pinned_path_for_rename(project_path: &str) -> Result<(), CommandError> {
     let canonical = dunce::canonicalize(project_path)
         .map_err(|error| format!("Failed to resolve project path before rename: {error}"))?;
@@ -332,11 +348,9 @@ pub async fn get_pin_session(project_path: String) -> Result<Option<LastSession>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
     /// Tests share global filesystem state (~/Library/.../pins.json), so
     /// serialize them to avoid interference. We snapshot+restore the file.
-    static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     struct PinsSnapshot {
         original: Option<String>,

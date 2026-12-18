@@ -91,12 +91,25 @@ fn apply_folder_update(folder: &mut Folder, name: Option<String>, details: Optio
 
 /// Get the path to the global folders config file
 fn get_folders_config_path() -> Result<PathBuf, String> {
+    #[cfg(test)]
+    if let Some(path) = FOLDER_CONFIG_PATH_OVERRIDE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+    {
+        return Ok(path);
+    }
+
     let home = dirs::home_dir().ok_or("Could not find home directory")?;
     Ok(home
         .join("ShipStudio")
         .join(".shipstudio")
         .join("folders.json"))
 }
+
+#[cfg(test)]
+pub(crate) static FOLDER_CONFIG_PATH_OVERRIDE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 
 /// Serialize every folder-config read/modify/write sequence across Tauri windows.
 static FOLDER_CONFIG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -300,8 +313,8 @@ fn save_folder_config(config: &FolderConfig) -> Result<(), String> {
 }
 
 /// Resolve saved folder aliases while their symlinks still exist, before a
-/// project directory is moved. If the move later fails, membership still
-/// points to the unchanged canonical project path.
+/// project directory is moved or renamed. If the move later fails, membership
+/// still points to the unchanged canonical project path.
 pub fn prepare_project_path_for_rename(project_path: &str) -> Result<(), CommandError> {
     let canonical = dunce::canonicalize(project_path)
         .map_err(|error| format!("Failed to resolve project path before rename: {error}"))?;

@@ -25,6 +25,14 @@ use crate::state::{
 };
 use serde::Serialize;
 
+#[cfg(test)]
+use std::sync::{LazyLock, Mutex};
+
+/// Shared fixture lock for tests that reset or inspect the process-wide
+/// project-session registry, including tests in the parent projects module.
+#[cfg(test)]
+pub(super) static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
 /// Frontend-facing view of a project session.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -257,14 +265,11 @@ fn read_process_rss(pid: u32) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-    use std::sync::OnceLock;
-
-    /// Tests share global PROJECT_SESSIONS state, so serialize them.
-    static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
     fn lock() -> std::sync::MutexGuard<'static, ()> {
-        TEST_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
+        TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Wipe the registry so each test starts clean.
