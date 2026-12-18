@@ -1391,29 +1391,50 @@ fn live_project_aliases<'a>(
 }
 
 fn rekey_session_aliases(session_aliases: &[String], canonical_path: &str, new_path: &str) {
-    // Rekey the canonical record first. rename_session_path preserves an
-    // existing destination, so later legacy aliases cannot replace it.
-    let mut rekeyed = session_aliases.iter().any(|path| path == canonical_path)
-        && crate::state::rename_session_path(canonical_path, new_path);
-    let mut aliases: Vec<_> = session_aliases
+    let owner = session_aliases
         .iter()
-        .filter(|path| path.as_str() != canonical_path)
-        .collect();
-    aliases.sort();
-    for session_path in aliases {
-        rekeyed |= crate::state::rename_session_path(session_path, new_path);
+        .find(|path| path.as_str() == canonical_path)
+        .or_else(|| session_aliases.first())
+        .and_then(|path| crate::state::get_session(path))
+        .map(|session| session.owning_window_label);
+    let Some(owner) = owner else { return };
+
+    // Move the canonical key first, then an alias only if it has the same
+    // owner. This preserves the canonical record and never drops another
+    // window's session if legacy aliases disagree.
+    let mut paths = session_aliases.to_vec();
+    paths.sort_by_key(|path| path != canonical_path);
+    let mut rekeyed = false;
+    for path in &paths {
+        if crate::state::get_session(path)
+            .is_some_and(|session| session.owning_window_label == owner)
+        {
+            rekeyed |= crate::state::rename_session_path(path, new_path);
+        }
     }
 
-    // A successful directory move makes the remaining alias keys stale. Drop
-    // them only after one record reached the destination; on a failed move,
-    // the destination is still the canonical source and every record stays.
+    // A successful move makes the remaining same-owner alias keys stale.
     if rekeyed {
-        for session_path in session_aliases {
-            if session_path != new_path {
-                crate::state::unregister_session(session_path);
+        for path in session_aliases {
+            if path != new_path
+                && crate::state::get_session(path)
+                    .is_some_and(|session| session.owning_window_label == owner)
+            {
+                crate::state::unregister_session(path);
             }
         }
     }
+}
+
+fn session_aliases_have_owner_conflict(session_aliases: &[String]) -> bool {
+    let aliases: HashSet<_> = session_aliases.iter().map(String::as_str).collect();
+    crate::state::list_sessions()
+        .into_iter()
+        .filter(|(path, _)| aliases.contains(path.as_str()))
+        .map(|(_, session)| session.owning_window_label)
+        .collect::<HashSet<_>>()
+        .len()
+        > 1
 }
 
 /// Renames a project's directory on disk and rekeys all path-keyed stores.
@@ -1506,6 +1527,9 @@ pub async fn rename_project(
             .map(|(path, _)| path.as_str()),
         project_path,
     );
+    if session_aliases_have_owner_conflict(&session_aliases) {
+        return Err("This project has session records owned by different windows. Close the other window before renaming.".into());
+    }
 
     // Normalize persisted aliases while they still resolve. If the filesystem
     // rename fails, these entries still point at the unchanged project.
@@ -1542,10 +1566,6 @@ pub async fn rename_project(
             .map_err(|e| format!("Project rename task failed: {e}"))
             .and_then(|result| result.map_err(|e| format!("Failed to rename project: {e}")));
         if let Err(error) = rename_result {
-            // The directory is still at its original canonical path. Leave
-            // both canonical and alias records in place if the canonical key
-            // already owns a different session record.
-            rekey_session_aliases(&session_aliases, &canonical_old_path, &canonical_old_path);
             return Err(error.into());
         }
     }
@@ -1808,6 +1828,13 @@ pub async fn move_projects_to_root(from: String, to: String) -> Result<MoveRepor
                 .map(|(path, _)| path.as_str()),
             &canonical_src,
         );
+        if session_aliases_have_owner_conflict(&session_aliases) {
+            skipped.push(SkippedProject {
+                name,
+                reason: "session records are owned by different windows".into(),
+            });
+            continue;
+        }
         // Normalize persisted aliases while they still resolve. If either
         // store cannot be prepared, leave this project in its source root.
         if let Err(error) = pins::prepare_pinned_path_for_rename(&src_str) {
@@ -2648,9 +2675,73 @@ mod scan_tests {
             crate::state::get_session(&renamed).map(|session| session.owning_window_label),
             Some("window-b".into())
         );
-        assert!(crate::state::get_session(&alias).is_none());
+        assert_eq!(
+            crate::state::get_session(&alias).map(|session| session.owning_window_label),
+            Some("window-a".into()),
+            "rekeying must preserve a session owned by another window"
+        );
         crate::state::unregister_session(&canonical);
         crate::state::unregister_session(&renamed);
+        crate::state::unregister_session(&alias);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn root_migration_rejects_distinct_alias_session_owners_before_moving() {
+        let _session_guard = super::sessions::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let source_root = tmp.path().join("source");
+        let destination_root = tmp.path().join("destination");
+        std::fs::create_dir(&source_root).expect("source root");
+        std::fs::create_dir(&destination_root).expect("destination root");
+        let project = source_root.join("App");
+        std::fs::create_dir(&project).expect("project directory");
+        std::fs::write(project.join("Cargo.toml"), "").expect("project marker");
+        let alias = tmp.path().join("App alias");
+        std::os::unix::fs::symlink(&project, &alias).expect("project alias");
+        let canonical = dunce::canonicalize(&project)
+            .expect("canonical project")
+            .to_string_lossy()
+            .into_owned();
+        let alias = alias.to_string_lossy().into_owned();
+        let destination = destination_root.join("App");
+
+        crate::state::register_session(&canonical, "closed-window")
+            .expect("register canonical session");
+        crate::state::register_session(&alias, "other-window").expect("register alias session");
+        crate::state::mark_session_suspended(&canonical);
+        crate::state::mark_session_suspended(&alias);
+        struct RemoveSessions(String, String);
+        impl Drop for RemoveSessions {
+            fn drop(&mut self) {
+                crate::state::unregister_session(&self.0);
+                crate::state::unregister_session(&self.1);
+            }
+        }
+        let _remove_sessions = RemoveSessions(canonical.clone(), alias.clone());
+
+        let report = move_projects_to_root(
+            source_root.to_string_lossy().into_owned(),
+            destination_root.to_string_lossy().into_owned(),
+        )
+        .await
+        .expect("move report");
+
+        assert!(report.moved.is_empty());
+        assert_eq!(report.skipped.len(), 1);
+        assert!(report.skipped[0].reason.contains("different windows"));
+        assert!(project.is_dir(), "conflicting owners must prevent the move");
+        assert!(!destination.exists());
+        assert_eq!(
+            crate::state::get_session(&canonical).map(|session| session.owning_window_label),
+            Some("closed-window".into())
+        );
+        assert_eq!(
+            crate::state::get_session(&alias).map(|session| session.owning_window_label),
+            Some("other-window".into())
+        );
     }
 
     #[cfg(unix)]
