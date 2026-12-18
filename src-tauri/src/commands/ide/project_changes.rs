@@ -43,29 +43,36 @@ const GENERATED_DIRS: &[&str] = &[
     "__pycache__",
 ];
 
-fn include_entry(entry: &DirEntry, include_build_assets: bool) -> bool {
+fn include_entry(entry: &DirEntry, static_assets_root: Option<&Path>) -> bool {
     if entry.depth() == 0 {
         return true;
     }
     let is_generated_directory = entry.file_type().is_some_and(|kind| kind.is_dir())
         && GENERATED_DIRS.contains(&entry.file_name().to_string_lossy().as_ref());
-    !(is_generated_directory
-        && !(include_build_assets && entry.file_name().to_string_lossy() == "build"))
+    let is_static_asset_directory = matches!(
+        entry.file_name().to_string_lossy().as_ref(),
+        "build" | "dist"
+    );
+    let is_in_static_workspace =
+        static_assets_root.is_some_and(|root| entry.path().starts_with(root));
+    !(is_generated_directory && !(is_static_asset_directory && is_in_static_workspace))
 }
 
 fn fingerprint_project(root: &Path) -> Result<String, CommandError> {
-    // `build/` is authored content for projects served by the static server,
-    // including generic projects explicitly opted into static serving. Keep
-    // excluding it for detected frameworks where it is generated output.
-    let project_type = crate::commands::projects::detect_project_type(root);
+    // Resolve and classify the same workspace that the dev server uses. Static
+    // workspaces serve authored files from build/ and dist/; framework builds
+    // remain generated output even when the repo root is forced static.
+    let workspace = crate::utils::resolve_workspace_path(root);
+    let project_type = crate::commands::projects::detect_project_type(&workspace);
     let force_static_serve = std::fs::read_to_string(root.join(".shipstudio/project.json"))
         .ok()
         .and_then(|contents| serde_json::from_str::<ProjectMetadata>(&contents).ok())
         .and_then(|metadata| metadata.force_static_serve)
         .unwrap_or(false);
-    let include_build_assets = project_type == ProjectType::Statichtml
+    let include_static_assets = project_type == ProjectType::Statichtml
         || (force_static_serve
             && matches!(project_type, ProjectType::Generic | ProjectType::Unknown));
+    let static_assets_root = include_static_assets.then_some(workspace);
     let walker = WalkBuilder::new(root)
         .hidden(false)
         .ignore(false)
@@ -75,7 +82,7 @@ fn fingerprint_project(root: &Path) -> Result<String, CommandError> {
         .parents(false)
         .max_depth(Some(MAX_SCAN_DEPTH))
         .sort_by_file_name(|left, right| left.cmp(right))
-        .filter_entry(move |entry| include_entry(entry, include_build_assets))
+        .filter_entry(move |entry| include_entry(entry, static_assets_root.as_deref()))
         .build();
 
     let mut hasher = DefaultHasher::new();
@@ -144,6 +151,7 @@ mod tests {
     fn fingerprint_skips_generated_files() {
         let project = tempfile::tempdir().expect("temporary project directory");
         fs::write(project.path().join("index.html"), "<main />").expect("source file");
+        fs::write(project.path().join("package.json"), "{}").expect("project manifest");
         let before = fingerprint_project(project.path()).expect("initial fingerprint");
 
         fs::create_dir_all(project.path().join("node_modules/pkg")).expect("generated directory");
@@ -169,6 +177,56 @@ mod tests {
         .unwrap();
         fs::create_dir_all(project.path().join("build")).unwrap();
         let stylesheet = project.path().join("build/site.css");
+        fs::write(&stylesheet, "body { color: red }").unwrap();
+        let before = fingerprint_project(project.path()).expect("initial fingerprint");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        fs::write(&stylesheet, "body { color: blue }").unwrap();
+        let after = fingerprint_project(project.path()).expect("updated fingerprint");
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn static_site_fingerprint_includes_served_dist_assets() {
+        let project = tempfile::tempdir().expect("temporary project directory");
+        fs::write(
+            project.path().join("index.html"),
+            "<link href='/dist/site.css'>",
+        )
+        .unwrap();
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        let stylesheet = project.path().join("dist/site.css");
+        fs::write(&stylesheet, "body { color: red }").unwrap();
+        let before = fingerprint_project(project.path()).expect("initial fingerprint");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        fs::write(&stylesheet, "body { color: blue }").unwrap();
+        let after = fingerprint_project(project.path()).expect("updated fingerprint");
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn fingerprint_uses_selected_static_workspace_for_asset_exclusions() {
+        let project = tempfile::tempdir().expect("temporary project directory");
+        fs::write(
+            project.path().join("package.json"),
+            r#"{"dependencies":{"next":"1"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            project.path().join("next.config.js"),
+            "module.exports = {};",
+        )
+        .unwrap();
+        let workspace = project.path().join("apps/site");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("index.html"), "<main>Static site</main>").unwrap();
+        fs::create_dir_all(project.path().join(".shipstudio")).unwrap();
+        fs::write(
+            project.path().join(".shipstudio/project.json"),
+            r#"{"workspace_subpath":"apps/site"}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(workspace.join("dist")).unwrap();
+        let stylesheet = workspace.join("dist/site.css");
         fs::write(&stylesheet, "body { color: red }").unwrap();
         let before = fingerprint_project(project.path()).expect("initial fingerprint");
         std::thread::sleep(std::time::Duration::from_millis(2));
@@ -219,8 +277,10 @@ mod tests {
         )
         .unwrap();
         fs::create_dir_all(project.path().join("build")).unwrap();
+        fs::create_dir_all(project.path().join("dist")).unwrap();
         let before = fingerprint_project(project.path()).expect("initial fingerprint");
         fs::write(project.path().join("build/site.css"), "generated").unwrap();
+        fs::write(project.path().join("dist/site.css"), "generated").unwrap();
         let after = fingerprint_project(project.path()).expect("updated fingerprint");
         assert_eq!(before, after);
     }

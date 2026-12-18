@@ -711,7 +711,7 @@ const { chromium } = require('playwright');
         if (!response) reject('homepage returned no document');
         if (response.status() >= 400) reject(`homepage returned HTTP ${response.status()}`);
 
-        const readinessProblem = await page.evaluate(async () => {
+        const readinessResult = await page.evaluate(async () => {
             const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
             const isVisibleInViewport = (element) => {
                 const style = getComputedStyle(element);
@@ -721,11 +721,27 @@ const { chromium } = require('playwright');
                     rect.left < innerWidth && rect.top < innerHeight;
             };
 
-            const mainScrollContainer = () => {
+            const homepageScroller = () => {
+                const main = [...document.querySelectorAll('main, [role="main"]')].find(isVisibleInViewport);
+                if (main) {
+                    let candidate = main;
+                    while (candidate && candidate !== document.body) {
+                        const style = getComputedStyle(candidate);
+                        if (/(auto|scroll)/.test(style.overflowY) && candidate.scrollHeight > candidate.clientHeight &&
+                            candidate.clientHeight > 0 && isVisibleInViewport(candidate)) {
+                            return candidate;
+                        }
+                        candidate = candidate.parentElement;
+                    }
+                    // A short main is still the right content target. Resetting
+                    // it is harmless, while falling through could pick a chat
+                    // panel or another independent widget.
+                    return main;
+                }
                 const candidates = [...document.querySelectorAll('body, body *')].filter((element) => {
                     const style = getComputedStyle(element);
                     return /(auto|scroll)/.test(style.overflowY) && element.scrollHeight > element.clientHeight &&
-                        element.clientHeight > 0;
+                        element.clientHeight > 0 && isVisibleInViewport(element);
                 });
                 return candidates.sort((a, b) => b.clientHeight - a.clientHeight)[0] ?? null;
             };
@@ -737,7 +753,7 @@ const { chromium } = require('playwright');
                 window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
                 document.documentElement.scrollTop = 0;
                 if (document.body) document.body.scrollTop = 0;
-                const container = mainScrollContainer();
+                const container = homepageScroller();
                 if (container) container.scrollTop = 0;
             };
 
@@ -775,7 +791,7 @@ const { chromium } = require('playwright');
                 '#error-information-popup-container',
             ];
             if (errorOverlaySelectors.some((selector) => [...document.querySelectorAll(selector)].some(visible))) {
-                return 'a development error overlay is visible';
+                return { problem: 'a development error overlay is visible' };
             }
 
             const nextPortalText = [...document.querySelectorAll('nextjs-portal')]
@@ -783,7 +799,7 @@ const { chromium } = require('playwright');
                 .join('\n');
             const nextErrorText = /failed to compile|compilation (?:failed|error)|unhandled runtime error|internal server error|failed to resolve import|module not found/i;
             if (nextErrorText.test(nextPortalText)) {
-                return 'the homepage displays a development or browser error';
+                return { problem: 'the homepage displays a development or browser error' };
             }
 
             const hasText = [...document.querySelectorAll('body, body *')].some((element) =>
@@ -796,7 +812,7 @@ const { chromium } = require('playwright');
                 isVisibleInViewport(element) && /url\(/i.test(getComputedStyle(element).backgroundImage)
             );
             if (!hasText && !hasImage && !hasGraphic && !hasBackgroundImage) {
-                return 'the homepage rendered no visible content';
+                return { problem: 'the homepage rendered no visible content' };
             }
 
             // Force the final frame to the top and clear browser
@@ -810,19 +826,19 @@ const { chromium } = require('playwright');
             document.querySelectorAll('nextjs-portal').forEach((portal) => {
                 portal.style.setProperty('display', 'none', 'important');
             });
-            return null;
+            const container = homepageScroller();
+            return {
+                problem: null,
+                finalScrollY: Math.max(
+                    window.scrollY || 0,
+                    document.documentElement.scrollTop || 0,
+                    document.body?.scrollTop || 0,
+                    container?.scrollTop || 0
+                ),
+            };
         });
-        if (readinessProblem) reject(readinessProblem);
-
-        const finalScrollY = await page.evaluate(() => {
-            const container = [...document.querySelectorAll('body, body *')].filter((element) => {
-                const style = getComputedStyle(element);
-                return /(auto|scroll)/.test(style.overflowY) && element.scrollHeight > element.clientHeight &&
-                    element.clientHeight > 0;
-            }).sort((a, b) => b.clientHeight - a.clientHeight)[0];
-            return window.scrollY || document.documentElement.scrollTop || document.body?.scrollTop || container?.scrollTop || 0;
-        });
-        if (finalScrollY !== 0) reject('homepage could not be returned to the top');
+        if (readinessResult?.problem) reject(readinessResult.problem);
+        if (readinessResult?.finalScrollY !== 0) reject('homepage could not be returned to the top');
         await page.screenshot({ path: __THUMBNAIL_OUTPUT_PATH__, fullPage: false, animations: 'disabled', caret: 'hide', timeout: 30000 });
         console.log('Thumbnail screenshot saved');
     } finally {
@@ -1791,13 +1807,20 @@ mod thumbnail_capture_script_tests {
     }
 
     #[test]
-    fn capture_script_resets_and_verifies_short_scroll_containers() {
+    fn capture_script_uses_one_visible_homepage_scroller_for_reset_and_verification() {
         let script = thumbnail_capture_script(
             "http://localhost:5173",
             std::path::Path::new("/tmp/thumb.png"),
         );
 
-        assert_eq!(script.matches("element.clientHeight > 0").count(), 2);
+        assert_eq!(script.matches("const homepageScroller = () =>").count(), 1);
+        assert!(script.contains(
+            "document.querySelectorAll('main, [role=\"main\"]')].find(isVisibleInViewport)"
+        ));
+        assert!(script.contains("candidate = candidate.parentElement"));
+        assert!(script.contains("isVisibleInViewport(element)"));
+        assert!(script.contains("const container = homepageScroller()"));
+        assert!(script.contains("container?.scrollTop || 0"));
         assert!(!script.contains("innerHeight * 0.75"));
     }
 }
