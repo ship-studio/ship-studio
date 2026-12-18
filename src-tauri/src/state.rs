@@ -421,9 +421,9 @@ pub fn release_port_for_window(window_label: &str) {
                 tracing::info!("Released port {} from ({}, {})", port, key.0, key.1);
             }
         }
-    }
-    if let Ok(mut claims) = CLAIMED_PROJECT_PORTS.lock() {
-        claims.retain(|(window, _), _| window != window_label);
+        if let Ok(mut claims) = CLAIMED_PROJECT_PORTS.lock() {
+            claims.retain(|(window, _), _| window != window_label);
+        }
     }
 }
 
@@ -455,9 +455,9 @@ pub fn release_port_for_project(window_label: &str, project_path: &str) {
                 project_path
             );
         }
-    }
-    if let Ok(mut claims) = CLAIMED_PROJECT_PORTS.lock() {
-        claims.remove(&(window_label.to_string(), project_path.to_string()));
+        if let Ok(mut claims) = CLAIMED_PROJECT_PORTS.lock() {
+            claims.remove(&(window_label.to_string(), project_path.to_string()));
+        }
     }
 }
 
@@ -806,6 +806,17 @@ mod mobile_session_tests {
         assert_eq!(get_reserved_port("win-release", path), Some(new_port));
         release_port_for_project("win-release", path);
         assert!(!is_port_reserved(new_port));
+    }
+
+    #[test]
+    fn conditional_port_release_cleans_up_an_ownerless_late_reservation() {
+        let path = "/tmp/port-release-late-ownerless";
+        let port = 39114;
+        assert!(reserve_port("win-late", path, port));
+
+        assert!(release_port_for_project_if_matches("win-late", path, port));
+        assert_eq!(get_reserved_port("win-late", path), None);
+        assert!(!is_port_reserved(port));
     }
 
     #[test]

@@ -98,6 +98,8 @@ export const baseCommands: CommandMap = {
   get_dashboard_projects: projects,
   list_projects: projects,
   get_projects: projects,
+  get_workspace_subpath: null,
+  detect_workspaces: [],
   list_external_projects: [],
   list_folders: [],
   list_pinned_projects: [],

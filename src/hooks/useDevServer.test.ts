@@ -717,35 +717,90 @@ describe('useDevServer', () => {
     });
 
     it('resolves the selected workspace once and starts from its directory', async () => {
-      const { detectWorkspaces, getWorkspaceSubpath, startDevServer } =
+      const { detectWorkspaces, getGenericDevCommand, getWorkspaceSubpath, startDevServer } =
         await import('../lib/project');
       const { detectProjectType } = await import('../lib/static-server');
       const { invoke } = await import('@tauri-apps/api/core');
       vi.mocked(getWorkspaceSubpath).mockResolvedValue('apps/web');
-      vi.mocked(detectProjectType).mockResolvedValue('nextjs');
-      vi.mocked(invoke).mockResolvedValue(null as never);
-      vi.mocked(startDevServer).mockImplementation((_cwd, port, _label, onOutput) => {
-        onOutput?.(`  ➜  Local: http://localhost:${port}/\n`);
+      vi.mocked(detectProjectType).mockResolvedValue('generic');
+      vi.mocked(getGenericDevCommand).mockResolvedValue({
+        custom: 'node server.js',
+        packageScript: null,
+      });
+      vi.mocked(invoke).mockImplementation(
+        (command) =>
+          Promise.resolve(
+            command === 'get_reserved_port_for_window'
+              ? null
+              : command === 'project_pty_owns_listener'
+          ) as never
+      );
+      vi.mocked(startDevServer).mockImplementation((_cwd, _port, _label, _onOutput) => {
         return Promise.resolve({
           pty: { kill: vi.fn() } as never,
           stop: vi.fn().mockResolvedValue(undefined),
         } as never);
       });
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ type: 'opaque' }));
-      const { result } = renderDevServerHook(() => useDevServer(null));
+      const { result } = renderHook(() => useDevServer(null));
+      const capture = vi.fn().mockResolvedValue(undefined);
 
       await act(async () => {
-        await result.current.withThumbnailServer('/repo', 'repo', vi.fn());
+        await result.current.withThumbnailServer('/repo', 'repo', capture);
       });
 
       expect(getWorkspaceSubpath).toHaveBeenCalledOnce();
       expect(detectWorkspaces).not.toHaveBeenCalled();
       expect(startDevServer).toHaveBeenCalledWith(
         '/repo/apps/web',
-        expect.any(Number),
+        3100,
         'main',
-        expect.any(Function)
+        expect.any(Function),
+        'node server.js'
       );
+      expect(invoke).toHaveBeenCalledWith(
+        'project_pty_owns_listener',
+        expect.objectContaining({
+          windowLabel: 'main',
+          projectPath: '/repo/apps/web',
+        })
+      );
+      expect(capture).toHaveBeenCalledOnce();
+    });
+
+    it('uses the registered workspace cwd when reusing a managed quiet server', async () => {
+      const { getGenericDevCommand, getWorkspaceSubpath, startDevServer } =
+        await import('../lib/project');
+      const { detectProjectType } = await import('../lib/static-server');
+      const { invoke } = await import('@tauri-apps/api/core');
+      vi.mocked(getWorkspaceSubpath).mockResolvedValue('apps/web');
+      vi.mocked(detectProjectType).mockResolvedValue('generic');
+      vi.mocked(getGenericDevCommand).mockResolvedValue({
+        custom: 'node server.js',
+        packageScript: null,
+      });
+      vi.mocked(invoke).mockImplementation(
+        (command) => Promise.resolve(command === 'project_pty_owns_listener') as never
+      );
+      vi.mocked(startDevServer).mockResolvedValue({
+        pty: { kill: vi.fn() } as never,
+        stop: vi.fn().mockResolvedValue(undefined),
+      } as never);
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ type: 'opaque' }));
+
+      const { result } = renderHook(() => useDevServer(null));
+      const capture = vi.fn().mockResolvedValue(undefined);
+      await act(async () => {
+        await result.current.startServerForProject('/repo', 'repo', 3100, 'main');
+        await result.current.withThumbnailServer('/repo', 'repo', capture);
+      });
+
+      expect(invoke).toHaveBeenCalledWith('project_pty_owns_listener', {
+        windowLabel: 'main',
+        projectPath: '/repo/apps/web',
+        port: 3100,
+      });
+      expect(capture).toHaveBeenCalledWith(3100);
     });
 
     it('does not reserve a dev port for a static thumbnail server', async () => {
@@ -1254,6 +1309,37 @@ describe('useDevServer', () => {
       });
 
       expect(releaseReservedPortIfMatches).not.toHaveBeenCalled();
+    });
+
+    it('releases an ownerless reservation delivered after the thumbnail timeout', async () => {
+      const { detectProjectType } = await import('../lib/static-server');
+      const { findAndReservePortWithOwnership, releaseReservedPortIfMatches } =
+        await import('../lib/window');
+      vi.mocked(detectProjectType).mockResolvedValue('nextjs');
+      let resolveReservation!: (value: { port: number; newly_reserved: boolean }) => void;
+      vi.mocked(findAndReservePortWithOwnership).mockReturnValue(
+        new Promise((resolve) => (resolveReservation = resolve))
+      );
+      vi.useFakeTimers();
+
+      const { result } = renderHook(() => useDevServer(null));
+      let operation!: Promise<void>;
+      act(() => {
+        operation = result.current.withThumbnailServer('/late-ownerless', 'project', vi.fn());
+      });
+      const rejection = expect(operation).rejects.toThrow('port reservation timed out');
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_001);
+      });
+      await rejection;
+
+      resolveReservation({ port: 3101, newly_reserved: true });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(releaseReservedPortIfMatches).toHaveBeenCalledWith('/late-ownerless', 3101);
     });
 
     it('does not release an existing reservation borrowed by thumbnail startup', async () => {

@@ -169,6 +169,8 @@ export interface ProjectDevServerSnapshot {
 /** All the per-project server state we track in the map. */
 interface ProjectServerState {
   handle: DevServerHandle | null;
+  /** Effective cwd used to spawn the server's PTY, including a selected workspace. */
+  devServerCwd: string | null;
   serverInstanceId: number | null;
   /** Invalidates in-flight detection/spawn work when Stop is clicked. */
   startGeneration: number;
@@ -267,6 +269,7 @@ function safePtyResize(handle: DevServerHandle | null, cols: number, rows: numbe
 function makeState(): ProjectServerState {
   return {
     handle: null,
+    devServerCwd: null,
     serverInstanceId: null,
     startGeneration: 0,
     starting: false,
@@ -744,6 +747,7 @@ export function useDevServer(currentProjectPath: string | null) {
           ? await resolveThumbnailDevServerCwd(projectPath)
           : await resolveDevServerCwd(projectPath));
       if (!isCurrentStart()) return s.type;
+      s.devServerCwd = cwd;
       if (cwd !== projectPath) {
         logger.info('[OpenProject] Using workspace subpath as dev server cwd', {
           projectPath,
@@ -1420,7 +1424,7 @@ export function useDevServer(currentProjectPath: string | null) {
             processOwnedListener = await withTimeout(
               invoke<boolean>('project_pty_owns_listener', {
                 windowLabel: getWindowLabel(),
-                projectPath,
+                projectPath: afterProbe.devServerCwd ?? projectPath,
                 port,
               }),
               remaining(),

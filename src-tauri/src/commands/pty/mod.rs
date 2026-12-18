@@ -272,7 +272,9 @@ pub fn release_reserved_port_if_matches(
     project_path: String,
     port: u16,
 ) -> Result<bool, CommandError> {
-    crate::utils::validate_project_path(&project_path)?;
+    // This only removes an in-memory reservation keyed by the exact path. The
+    // project may already have been renamed or deleted, so filesystem
+    // validation here would prevent late timeout cleanup from releasing it.
     Ok(crate::state::release_port_for_project_if_matches(
         &window_label,
         &project_path,
