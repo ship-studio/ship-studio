@@ -813,6 +813,20 @@ describe('describeProcessError — npm network blips (issue #883)', () => {
     expect(describeProcessError('getaddrinfo EAI_AGAIN registry.npmjs.org').expected).toBe(true);
   });
 
+  it('recognizes npm output with terminal colors (issue #1256)', () => {
+    const info = describeProcessError(
+      'npm \x1b[31merror\x1b[39m \x1b[94mnetwork\x1b[39m If you are behind a proxy, please make sure'
+    );
+    expect(info.expected).toBe(true);
+    expect(info.message).toContain('network');
+  });
+
+  it('shows an unrecognized message without color codes', () => {
+    expect(describeProcessError('\x1b[31msomething new\x1b[0m')).toEqual(
+      describeProcessError('something new')
+    );
+  });
+
   it('does not false-positive on unrelated text', () => {
     expect(describeProcessError('npm error code ERESOLVE').expected).toBe(true); // sanity: still its own branch
     expect(describeProcessError(new Error('segfault in importer')).expected).toBe(false);

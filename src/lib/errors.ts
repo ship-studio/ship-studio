@@ -7,6 +7,8 @@
  * When you add a new variant in Rust, add it here too.
  */
 
+import { stripAnsi } from './ansi';
+
 export type CommandError =
   | { type: 'Timeout'; cmd: string; secs: number }
   | { type: 'Process'; cmd: string; exit_code: number; stderr: string }
@@ -544,12 +546,14 @@ export function describeProcessError(
   err: unknown,
   extraExitCodeMessages?: Record<number, string>
 ): ProcessErrorInfo {
-  const msg =
+  const raw =
     err instanceof Error
       ? err.message
       : typeof err === 'string'
         ? err
         : formatCommandError(asCommandError(err));
+  // Terminal output has color codes between words, which break the matches below (issue #1256).
+  const msg = stripAnsi(raw);
   const lower = msg.toLowerCase();
   // Git-over-SSH auth failure. `gh repo clone` wraps git and exits with its
   // own code 1, so the exit-code-128 mapping below never matches — the raw
