@@ -6,6 +6,10 @@ describe('stripAnsi', () => {
     expect(stripAnsi('\x1b[32mfoo\x1b[0m')).toBe('foo');
   });
 
+  it('removes SGR codes with colon parameters', () => {
+    expect(stripAnsi('a\x1b[4:3mb\x1b[38:2::255:0:0mc\x1b[0m')).toBe('abc');
+  });
+
   it('removes cursor-move / erase CSI sequences', () => {
     expect(stripAnsi('a\x1b[2Kb')).toBe('ab');
   });

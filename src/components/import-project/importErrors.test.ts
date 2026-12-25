@@ -36,6 +36,14 @@ describe('describeImportError', () => {
     expect(describeImportError(catalog).expected).toBe(true);
   });
 
+  it('recognizes npm output with color codes', () => {
+    const raw =
+      'Process exited with code 1\n\nnpm error Unsupported\x1b[0m URL Type "\x1b[4:3mworkspace:\x1b[0m": workspace:*';
+    const info = describeImportError(raw);
+    expect(info.expected).toBe(true);
+    expect(info.message).toContain('pnpm');
+  });
+
   it('recognizes preinstall guards that refuse non-pnpm installers (issue #707)', () => {
     const raw =
       'Process exited with code 1\n\n> workspace@0.0.0 preinstall\n> sh -c \'rm -f package-lock.json yarn.lock; case "$npm_config_user_agent" in pnpm/*) ;; *) echo "Use pnpm instead" >&2; exit 1 ;; esac\'\nUse pnpm instead\nnpm error code 1';

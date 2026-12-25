@@ -10,6 +10,7 @@
  * @module components/import-project/importErrors
  */
 
+import { stripAnsi } from '../../lib/ansi';
 import {
   asCommandError,
   describeProcessError,
@@ -33,7 +34,7 @@ export function describeImportError(err: unknown): ProcessErrorInfo {
       : typeof err === 'string'
         ? err
         : formatCommandError(asCommandError(err));
-  const lower = msg.toLowerCase();
+  const lower = stripAnsi(msg).toLowerCase();
 
   // Illegal filename characters during checkout: git-for-windows refuses to
   // create files whose names contain " : < > | ? * with "error: invalid path
