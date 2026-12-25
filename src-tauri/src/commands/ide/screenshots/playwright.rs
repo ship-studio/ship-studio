@@ -185,6 +185,16 @@ fn browser_install_error(output: &std::process::Output) -> CommandError {
              so you can delete it.",
         );
     }
+    // Playwright ships no Chromium build for this OS version (e.g. "ERROR:
+    // Playwright does not support chromium on mac13"), so every retry fails
+    // the same way until the OS is updated (issue #1207).
+    if combined.contains("Playwright does not support chromium on") {
+        return CommandError::expected(
+            "The screenshot browser couldn't be installed because Playwright doesn't support \
+             Chromium on this version of your operating system. Update your operating system \
+             (on a Mac, to macOS 14 or later), then try again.",
+        );
+    }
     if combined.contains("EACCES") || combined.contains("EPERM") {
         return CommandError::expected(
             "The screenshot browser couldn't be downloaded — Ship Studio wasn't allowed to \
@@ -1307,6 +1317,21 @@ mod capture_error_tests {
         match err {
             CommandError::Expected { message } => {
                 assert!(message.contains("lock"), "got: {message}")
+            }
+            other => panic!("expected Expected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unsupported_os_install_failure_is_expected_with_update_guidance() {
+        // Issue #1207: the exact output from the report. Retrying can't help,
+        // so the message has to point at the OS version instead.
+        let err = browser_install_error(&failed_output(
+            "Failed to install browsers\nError: ERROR: Playwright does not support chromium on mac13",
+        ));
+        match err {
+            CommandError::Expected { message } => {
+                assert!(message.contains("macOS 14"), "got: {message}")
             }
             other => panic!("expected Expected, got {other:?}"),
         }
