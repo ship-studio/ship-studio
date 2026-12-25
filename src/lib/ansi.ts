@@ -15,7 +15,7 @@ export function stripAnsi(input: string): string {
   return (
     input
       // eslint-disable-next-line no-control-regex
-      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+      .replace(/\x1b\[[0-9:;?]*[ -/]*[@-~]/g, '')
       // eslint-disable-next-line no-control-regex
       .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g, '')
       // eslint-disable-next-line no-control-regex
