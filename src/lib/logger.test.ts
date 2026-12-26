@@ -253,6 +253,39 @@ describe('Logger', () => {
       expect(mockReportError).toHaveBeenCalledTimes(1);
     });
 
+    it('does not evict buffered warnings when newer warnings arrive during a failed immediate send', async () => {
+      let rejectInvoke!: (error: Error) => void;
+      mockInvoke.mockImplementationOnce(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectInvoke = reject;
+          })
+      );
+
+      logger.error('failed immediate send');
+      for (let index = 1; index <= 49; index += 1) {
+        logger.warn(`warning ${index}`);
+      }
+
+      rejectInvoke(new Error('backend down'));
+      await vi.waitFor(() => {
+        expect(mockInvoke).toHaveBeenCalledTimes(2);
+      });
+      logger.warn('warning 50');
+
+      await logger.flush();
+
+      expect(mockInvoke).toHaveBeenCalledTimes(52);
+      for (let index = 1; index <= 50; index += 1) {
+        expect(mockInvoke).toHaveBeenCalledWith('log_frontend_event', {
+          level: 'warn',
+          message: `warning ${index}`,
+          context: null,
+        });
+      }
+      expect(mockReportError).toHaveBeenCalledTimes(1);
+    });
+
     it.each(['destroy', 'beforeunload'] as const)(
       'retries an immediate send that fails after %s',
       async (teardown) => {
@@ -267,6 +300,7 @@ describe('Logger', () => {
               rejectInvoke = reject;
             })
         );
+        mockInvoke.mockRejectedValueOnce(new Error('backend still down'));
 
         logger.error('late failure');
         expect(mockInvoke).toHaveBeenCalledTimes(1);
@@ -287,6 +321,8 @@ describe('Logger', () => {
           context: null,
         });
         expect(mockReportError).toHaveBeenCalledTimes(1);
+        await logger.flush();
+        expect(mockInvoke).toHaveBeenCalledTimes(2);
         logger.destroy();
       }
     );

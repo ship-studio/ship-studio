@@ -21,6 +21,7 @@ interface LogEntry {
 
 class Logger {
   private buffer: LogEntry[] = [];
+  private bufferGeneration = 0;
   private maxBuffer = 50;
   private flushInterval: ReturnType<typeof setInterval> | null = null;
   private lifecycleGeneration = 0;
@@ -116,10 +117,18 @@ class Logger {
     // other levels are buffered for the periodic flush.
     if (level === 'error') {
       const lifecycleGeneration = this.lifecycleGeneration;
+      const bufferGeneration = this.bufferGeneration;
       void this.sendToBackend(entry).then((sent) => {
         if (!sent) {
-          this.enqueue(entry);
-          if (this.lifecycleGeneration !== lifecycleGeneration) void this.flush();
+          if (
+            this.lifecycleGeneration !== lifecycleGeneration ||
+            this.bufferGeneration !== bufferGeneration ||
+            this.buffer.length >= this.maxBuffer
+          ) {
+            void this.sendToBackend(entry);
+          } else {
+            this.enqueue(entry);
+          }
         }
       });
       this.forwardToAdminAgent(entry, reportSource);
@@ -129,6 +138,7 @@ class Logger {
   }
 
   private enqueue(entry: LogEntry) {
+    this.bufferGeneration += 1;
     this.buffer.push(entry);
     if (this.buffer.length > this.maxBuffer) {
       this.buffer.shift();
