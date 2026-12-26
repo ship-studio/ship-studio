@@ -188,6 +188,72 @@ describe('Logger', () => {
     });
   });
 
+  describe('error delivery', () => {
+    beforeEach(async () => {
+      mockInvoke.mockResolvedValue(undefined);
+      await logger.flush();
+      vi.clearAllMocks();
+    });
+
+    it('sends an error once when the immediate send succeeds', async () => {
+      logger.error('boom');
+
+      await vi.waitFor(() => {
+        expect(mockInvoke).toHaveBeenCalledTimes(1);
+      });
+      await logger.flush();
+
+      expect(mockInvoke).toHaveBeenCalledTimes(1);
+      expect(mockInvoke).toHaveBeenCalledWith('log_frontend_event', {
+        level: 'error',
+        message: 'boom',
+        context: null,
+      });
+      expect(mockReportError).toHaveBeenCalledTimes(1);
+    });
+
+    it('queues a failed immediate send and retries it once on flush', async () => {
+      mockInvoke.mockRejectedValueOnce(new Error('backend down'));
+
+      logger.error('retry me');
+
+      await vi.waitFor(() => {
+        expect(mockInvoke).toHaveBeenCalledTimes(1);
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      await logger.flush();
+      expect(mockInvoke).toHaveBeenCalledTimes(2);
+
+      await logger.flush();
+      expect(mockInvoke).toHaveBeenCalledTimes(2);
+      expect(mockReportError).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not duplicate an error when flush overlaps an in-flight immediate send', async () => {
+      let resolveInvoke!: () => void;
+      mockInvoke.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveInvoke = resolve;
+          })
+      );
+
+      logger.error('in flight');
+      expect(mockInvoke).toHaveBeenCalledTimes(1);
+
+      await logger.flush();
+      expect(mockInvoke).toHaveBeenCalledTimes(1);
+
+      resolveInvoke();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      await logger.flush();
+      expect(mockInvoke).toHaveBeenCalledTimes(1);
+      expect(mockReportError).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe('admin agent forwarding', () => {
     it('forwards error logs to reportError with stack and context', () => {
       const err = new Error('forward me');

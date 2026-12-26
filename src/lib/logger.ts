@@ -109,16 +109,22 @@ class Logger {
       }
     }
 
-    // Buffer for backend transmission
+    // Errors are sent immediately and only buffered if that send fails;
+    // other levels are buffered for the periodic flush.
+    if (level === 'error') {
+      void this.sendToBackend(entry).then((sent) => {
+        if (!sent) this.enqueue(entry);
+      });
+      this.forwardToAdminAgent(entry, reportSource);
+    } else {
+      this.enqueue(entry);
+    }
+  }
+
+  private enqueue(entry: LogEntry) {
     this.buffer.push(entry);
     if (this.buffer.length > this.maxBuffer) {
       this.buffer.shift();
-    }
-
-    // Immediately send errors to backend, and report them to the admin agent
-    if (level === 'error') {
-      void this.sendToBackend(entry);
-      this.forwardToAdminAgent(entry, reportSource);
     }
   }
 
@@ -144,15 +150,17 @@ class Logger {
     });
   }
 
-  private async sendToBackend(entry: LogEntry) {
+  private async sendToBackend(entry: LogEntry): Promise<boolean> {
     try {
       await invoke('log_frontend_event', {
         level: entry.level,
         message: entry.message,
         context: entry.context ? JSON.stringify(entry.context) : null,
       });
+      return true;
     } catch {
       // Silently fail - don't create infinite loops
+      return false;
     }
   }
 
