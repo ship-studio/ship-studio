@@ -86,3 +86,48 @@ it('filters the Add catalog by element label and HTML tag, and restores it when 
   expect(screen.getByRole('button', { name: /^Heading 1,/ })).toBeInTheDocument();
   expect(screen.getByRole('button', { name: /^Image,/ })).toBeInTheDocument();
 });
+
+it('keeps the catalog searchable when Edit mode is off and enables editing only on request', () => {
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      disconnect() {}
+    }
+  );
+  const onEnableEdit = vi.fn();
+  render(
+    <AddPanel
+      dock={undefined}
+      docked={false}
+      visible
+      editorSupported
+      editModeActive={false}
+      projectType="astro"
+      busy={false}
+      selection={null}
+      onToggleDocked={vi.fn()}
+      onClose={vi.fn()}
+      onInsert={vi.fn()}
+      onToast={vi.fn()}
+      onBeginInsertDrag={vi.fn()}
+      onUpdateInsertDrag={vi.fn()}
+      onFinishInsertDrag={vi.fn()}
+      onEnableEdit={onEnableEdit}
+    />
+  );
+
+  expect(screen.getByRole('searchbox', { name: 'Search elements' })).toBeInTheDocument();
+  expect(screen.getByRole('heading', { name: 'HTML' })).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: /^Heading 1,/ })).toBeDisabled();
+  expect(onEnableEdit).not.toHaveBeenCalled();
+
+  fireEvent.change(screen.getByRole('searchbox', { name: 'Search elements' }), {
+    target: { value: 'image' },
+  });
+  expect(screen.getByRole('button', { name: /^Image,/ })).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: /^Heading 1,/ })).toBeNull();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Turn on Edit mode' }));
+  expect(onEnableEdit).toHaveBeenCalledOnce();
+});

@@ -308,7 +308,7 @@ export function AddPanel({
   const toggleGroupSet = (names: string[], hasExpanded: boolean) =>
     setGroupSet(names, !hasExpanded);
   useCommands(() => {
-    if (!editorSupported || !editModeActive || visibleGroupCount === 0) return [];
+    if (!editorSupported || visibleGroupCount === 0) return [];
     return [
       {
         id: 'add.expandAll',
@@ -339,7 +339,6 @@ export function AddPanel({
   }, [
     allHtmlExpanded,
     allAstroExpanded,
-    editModeActive,
     editorSupported,
     hasHtmlExpandedGroups,
     hasAstroExpandedGroups,
@@ -595,7 +594,7 @@ export function AddPanel({
               />
             </span>
           </div>
-          {editorSupported && editModeActive && (
+          {editorSupported && (
             <div className="ss-add-panel__search-wrap">
               <SearchField
                 className="ss-add-panel__search"
@@ -611,17 +610,18 @@ export function AddPanel({
               <p className="ss-add-panel__status" role="status">
                 Element insertion is unavailable for this project.
               </p>
-            ) : !editModeActive ? (
-              <>
-                <p className="ss-add-panel__status" role="status">
-                  Edit mode is off. Turn it on to add elements.
-                </p>
-                <Button variant="secondary" onClick={onEnableEdit}>
-                  Turn on Edit mode
-                </Button>
-              </>
             ) : (
               <>
+                {!editModeActive && (
+                  <>
+                    <p className="ss-add-panel__status" role="status">
+                      Turn on Edit mode to insert elements.
+                    </p>
+                    <Button variant="secondary" size="compact" onClick={onEnableEdit}>
+                      Turn on Edit mode
+                    </Button>
+                  </>
+                )}
                 {htmlGroups.length > 0 && (
                   <div className="ss-add-panel__catalog-heading">
                     <h2 className="ss-add-panel__catalog-title">HTML</h2>
