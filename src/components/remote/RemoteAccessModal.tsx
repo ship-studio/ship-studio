@@ -79,10 +79,8 @@ export function RemoteAccessModal({ isOpen, onClose }: RemoteAccessModalProps) {
   const { execute: loadAudit } = audit;
   useEffect(() => {
     if (!isOpen) return;
-    void loadStatus();
     void loadProjects();
-    void loadAudit();
-  }, [isOpen, loadStatus, loadProjects, loadAudit]);
+  }, [isOpen, loadProjects]);
 
   usePolling(
     async () => {
