@@ -1,5 +1,5 @@
 /**
- * One rule in the cascade, as a card (Stacki anatomy):
+ * One rule in the cascade, as a card:
  *   ┌ @  (wrap rule in an at-rule — top-level editable cards)
  *   │ [selector chip]                                   🗑 (delete)
  *   └ @  (add a nested at-rule inside the rule)

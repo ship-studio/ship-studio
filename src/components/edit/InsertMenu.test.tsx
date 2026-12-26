@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import { ELEMENT_KINDS } from '../../lib/edit-structure';
+import { QUICK_INSERT_ELEMENT_KINDS } from '../../lib/edit-structure';
 import { InsertMenu } from './InsertMenu';
 
 function renderMenu(insideDisabled = false) {
@@ -20,7 +20,7 @@ describe('InsertMenu', () => {
 
     expect(screen.getByRole('tablist', { name: 'Placement' })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: 'Inside' })).toHaveAttribute('aria-selected', 'true');
-    expect(screen.getAllByRole('option')).toHaveLength(ELEMENT_KINDS.length);
+    expect(screen.getAllByRole('option')).toHaveLength(QUICK_INSERT_ELEMENT_KINDS.length);
 
     const expectedIcons: Record<string, string> = {
       Div: 'ElementDivIcon',
@@ -37,7 +37,8 @@ describe('InsertMenu', () => {
     };
 
     for (const [label, iconName] of Object.entries(expectedIcons)) {
-      const row = screen.getByRole('option', { name: new RegExp(`^${label} `) });
+      const element = QUICK_INSERT_ELEMENT_KINDS.find((entry) => entry.label === label);
+      const row = screen.getByRole('option', { name: `${label} <${element?.kind}>` });
       expect(row.querySelector(`[data-icon-name="${iconName}"]`)).toBeInTheDocument();
     }
   });
@@ -56,7 +57,7 @@ describe('InsertMenu', () => {
 
     expect(screen.getByRole('tab', { name: 'Inside' })).toBeDisabled();
     fireEvent.click(screen.getByRole('tab', { name: 'Before' }));
-    fireEvent.click(screen.getByRole('option', { name: /^Image / }));
+    fireEvent.click(screen.getByRole('option', { name: 'Image <img>' }));
 
     expect(onInsert).toHaveBeenCalledWith('before', 'img');
     expect(onClose).toHaveBeenCalled();

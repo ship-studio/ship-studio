@@ -1,7 +1,12 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { ElementTreePanel, treePlacementForTarget } from './ElementTreePanel';
-import { projectElementTree } from '../../lib/element-tree-drag';
+import { AddPanel } from './AddPanel';
+import {
+  depthAwareAfterTargetIndex,
+  ElementTreePanel,
+  treePlacementForTarget,
+} from './ElementTreePanel';
+import { flattenElementTree, projectElementTree } from '../../lib/element-tree-drag';
 import { getSnapshot } from '../../commands/registry';
 import { matchesContext } from '../../commands/types';
 
@@ -23,10 +28,25 @@ function pointer(type: string, x: number, y: number) {
   return event;
 }
 
+function makeElementFromPoint(target: Element | ((x: number, y: number) => Element)) {
+  const original = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
+  const resolve = typeof target === 'function' ? target : () => target;
+  Object.defineProperty(document, 'elementFromPoint', {
+    configurable: true,
+    value: (x: number, y: number) => resolve(x, y),
+  });
+  return () => {
+    if (original) Object.defineProperty(document, 'elementFromPoint', original);
+    else Reflect.deleteProperty(document, 'elementFromPoint');
+  };
+}
+
 describe('ElementTreePanel', () => {
   beforeEach(() => {
     localStorage.clear();
   });
+
+  afterEach(() => vi.unstubAllGlobals());
 
   it('keeps sibling zones broad and reserves a narrow center for nesting', () => {
     const target = {
@@ -66,6 +86,161 @@ describe('ElementTreePanel', () => {
     expect(sameOrderReparent.changed).toBe(true);
     expect(sameOrderReparent.rows.find((row) => row.node.id === 3)?.depth).toBe(1);
     expect(projectElementTree(tree, 2, 4, 'before', expanded).changed).toBe(false);
+  });
+
+  it('uses horizontal indentation to choose the shared after-gap depth', () => {
+    const tree = {
+      id: 1,
+      tag: 'body',
+      cls: '',
+      text: '',
+      children: [
+        {
+          id: 2,
+          tag: 'section',
+          cls: '',
+          text: '',
+          children: [{ id: 3, tag: 'div', cls: '', text: '', children: [] }],
+        },
+        { id: 4, tag: 'main', cls: '', text: '', children: [] },
+      ],
+    };
+    const rows = flattenElementTree(tree, () => true).rows;
+    expect(depthAwareAfterTargetIndex(rows, 2, 25, 0)).toBe(1);
+    expect(depthAwareAfterTargetIndex(rows, 2, 50, 0)).toBe(2);
+    // The parent's after-gap is elsewhere while another visible descendant follows.
+    expect(depthAwareAfterTargetIndex(rows, 1, 10, 0)).toBe(1);
+  });
+
+  it('shows an Add placement line and inserts against the exact tree row', async () => {
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe = vi.fn();
+        disconnect = vi.fn();
+      }
+    );
+    const insertAtNode = vi.fn().mockResolvedValue(true);
+    const previewInsertAtNode = vi.fn().mockResolvedValue(null);
+    const beginInsertDrag = vi.fn((_gestureId: string, _kind: string) => true);
+    const updateInsertDrag = vi.fn(
+      (_gestureId: string, _kind: string, _phase: string, _x: number, _y: number) => true
+    );
+    const finishInsertDrag = vi.fn();
+    const tree = {
+      id: 1,
+      tag: 'body',
+      cls: '',
+      text: '',
+      children: [
+        {
+          id: 2,
+          tag: 'section',
+          cls: 'target',
+          text: '',
+          children: [{ id: 3, tag: 'div', cls: 'child', text: '', children: [] }],
+        },
+        { id: 4, tag: 'main', cls: 'empty-parent', text: '', children: [] },
+      ],
+    };
+    const structure = {
+      selectAndRun: vi.fn(),
+      insert: vi.fn(),
+      insertAtNode,
+      previewInsertAtNode,
+      duplicate: vi.fn(),
+      remove: vi.fn(),
+      copy: vi.fn(),
+      cut: vi.fn(),
+      paste: vi.fn(),
+      hasClipboard: false,
+      clipboardSourceNodeId: null,
+    };
+    const { container } = render(
+      <>
+        <ElementTreePanel
+          tree={tree}
+          truncated={false}
+          selectedId={null}
+          onSelect={vi.fn()}
+          onHover={vi.fn()}
+          projectPath="/tmp/project"
+          selectedSignature={null}
+          structure={structure}
+        />
+        <AddPanel
+          dock={undefined}
+          docked={false}
+          visible
+          editorSupported
+          editModeActive
+          busy={false}
+          selection={null}
+          onToggleDocked={vi.fn()}
+          onClose={vi.fn()}
+          onInsert={vi.fn()}
+          onToast={showToast}
+          onBeginInsertDrag={beginInsertDrag}
+          onUpdateInsertDrag={updateInsertDrag}
+          onFinishInsertDrag={finishInsertDrag}
+          onEnableEdit={vi.fn()}
+        />
+      </>
+    );
+    const targetRow = container.querySelector<HTMLElement>('[data-tree-id="2"]')!;
+    vi.spyOn(targetRow, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 240,
+      bottom: 30,
+      width: 240,
+      height: 30,
+    } as DOMRect);
+    const emptyParentRow = container.querySelector<HTMLElement>('[data-tree-id="4"]')!;
+    vi.spyOn(emptyParentRow, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 40,
+      right: 240,
+      bottom: 70,
+      width: 240,
+      height: 30,
+    } as DOMRect);
+    const restoreElementFromPoint = makeElementFromPoint((_x, y) =>
+      y >= 40 ? emptyParentRow : targetRow
+    );
+    const marker = (id: number) =>
+      container.querySelector<HTMLElement>(`[data-drag-sort-id="${id}"]`)!;
+    try {
+      const card = screen.getByRole('button', { name: /^Div,/ });
+      fireEvent(card, pointer('pointerdown', 10, 10));
+      fireEvent(window, pointer('pointermove', 50, 3));
+      const gestureId = beginInsertDrag.mock.calls[0]?.[0];
+      expect(gestureId).toEqual(expect.any(String));
+      expect(screen.getByTestId('add-drag-overlay')).toHaveStyle({ display: 'flex' });
+      await waitFor(() => expect(marker(2)).toHaveAttribute('data-drag-sort-placement', 'before'));
+
+      fireEvent(window, pointer('pointermove', 50, 15));
+      await waitFor(() => expect(targetRow).toHaveClass('ss-add-drop-inside'));
+      expect(container.querySelector('[data-drag-sort-placement]')).toBeNull();
+
+      fireEvent(window, pointer('pointermove', 50, 28));
+      expect(targetRow).not.toHaveClass('ss-add-drop-inside');
+      await waitFor(() => expect(marker(3)).toHaveAttribute('data-drag-sort-placement', 'after'));
+      expect(marker(3).style.getPropertyValue('--drag-sort-tree-depth')).toBe('1');
+      await waitFor(() =>
+        expect(previewInsertAtNode).toHaveBeenLastCalledWith(gestureId, 2, 'after', 'div')
+      );
+      fireEvent(window, pointer('pointermove', 50, 55));
+      await waitFor(() => expect(emptyParentRow).toHaveClass('ss-add-drop-inside'));
+      expect(container.querySelector('[data-drag-sort-placement]')).toBeNull();
+      fireEvent(window, pointer('pointerup', 50, 55));
+
+      await waitFor(() => expect(insertAtNode).toHaveBeenCalledWith(gestureId, 4, 'inside', 'div'));
+      expect(updateInsertDrag).toHaveBeenCalledWith(gestureId, 'div', 'drop', 50, 55);
+      expect(finishInsertDrag).toHaveBeenCalledWith(gestureId);
+    } finally {
+      restoreElementFromPoint();
+    }
   });
 
   it('describes pinning the floating panel and unpinning the docked panel', () => {

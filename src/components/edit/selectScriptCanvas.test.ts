@@ -241,3 +241,215 @@ it('leaves React-owned elements in place and previews a canvas move with a green
     window.dispatchEvent(new MessageEvent('message', { data: { type: 'ss:deactivate' } }));
   }
 });
+
+it('routes host pointer placement to the exact classless canvas target', () => {
+  document.body.innerHTML = '<main><div id="target">Classless target</div></main>';
+  const target = document.getElementById('target')!;
+  vi.spyOn(target, 'getBoundingClientRect').mockReturnValue({
+    top: 0,
+    left: 0,
+    bottom: 100,
+    right: 100,
+    width: 100,
+    height: 100,
+  } as DOMRect);
+
+  let hit: Element = target;
+  const originalElementFromPoint = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
+  Object.defineProperty(document, 'elementFromPoint', {
+    configurable: true,
+    value: vi.fn(() => hit),
+  });
+  const post = vi.spyOn(window.parent, 'postMessage');
+  const sendPointer = (
+    gestureId: string,
+    kind: string,
+    phase: 'move' | 'drop' | 'leave',
+    y: number
+  ) => {
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        data: { type: 'ss:canvasInsertPointer', gestureId, kind, phase, x: 50, y },
+      })
+    );
+  };
+
+  try {
+    window.dispatchEvent(new MessageEvent('message', { data: { type: 'ss:deactivate' } }));
+    window.dispatchEvent(new MessageEvent('message', { data: { type: 'ss:activate' } }));
+
+    const placements = [
+      { name: 'before', y: 10 },
+      { name: 'inside', y: 50 },
+      { name: 'after', y: 90 },
+    ] as const;
+    for (const { name, y } of placements) {
+      const gestureId = `gesture-${name}`;
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          data: { type: 'ss:canvasInsertStart', gestureId, kind: 'p' },
+        })
+      );
+
+      sendPointer(gestureId, 'p', 'move', y);
+      const candidate = post.mock.calls
+        .map(([data]) => data as Record<string, unknown>)
+        .find((data) => data.type === 'ss:canvasInsertCandidate' && data.gestureId === gestureId);
+      expect(candidate).toMatchObject({
+        kind: 'p',
+        position: name,
+        signature: { tagName: 'div', className: '' },
+      });
+      expect(
+        Array.from(document.querySelectorAll<HTMLElement>('[data-ss-overlay]')).some(
+          (line) => line.style.display === 'block' && line.style.height === '2px'
+        )
+      ).toBe(false);
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          data: {
+            type: 'ss:canvasInsertValidation',
+            gestureId,
+            requestId: candidate?.requestId,
+            reason: null,
+          },
+        })
+      );
+      expect(
+        Array.from(document.querySelectorAll<HTMLElement>('[data-ss-overlay]')).some(
+          (line) => line.style.display === 'block' && line.style.height === '2px'
+        )
+      ).toBe(true);
+
+      sendPointer(gestureId, 'p', 'drop', y);
+
+      const insert = post.mock.calls
+        .map(([data]) => data as Record<string, unknown>)
+        .find((data) => data.type === 'ss:canvasInsert' && data.gestureId === gestureId);
+      expect(insert).toMatchObject({
+        position: name,
+        kind: 'p',
+        signature: { tagName: 'div', className: '' },
+      });
+      const dropId = insert?.dropId;
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          data: { type: 'ss:canvasInsertResult', gestureId, dropId, ok: false },
+        })
+      );
+    }
+
+    // The injected editor excludes body from normal selection, but the Add
+    // drop path must still resolve a real body target when the canvas is blank.
+    hit = document.documentElement;
+    const gestureId = 'gesture-shell';
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        data: { type: 'ss:canvasInsertStart', gestureId, kind: 'section' },
+      })
+    );
+    sendPointer(gestureId, 'section', 'move', 50);
+    sendPointer(gestureId, 'section', 'drop', 50);
+    const shellCandidate = post.mock.calls
+      .map(([data]) => data as Record<string, unknown>)
+      .find((data) => data.type === 'ss:canvasInsertCandidate' && data.gestureId === gestureId);
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        data: { type: 'ss:canvasInsertEnd', gestureId, kind: 'section' },
+      })
+    );
+    sendPointer(gestureId, 'section', 'leave', 50);
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        data: {
+          type: 'ss:canvasInsertValidation',
+          gestureId,
+          requestId: shellCandidate?.requestId,
+          reason: null,
+        },
+      })
+    );
+    const shellInsert = post.mock.calls
+      .map(([data]) => data as Record<string, unknown>)
+      .find((data) => data.type === 'ss:canvasInsert' && data.gestureId === gestureId);
+    expect(shellInsert).toMatchObject({
+      position: 'inside',
+      signature: { tagName: 'body', className: '' },
+    });
+  } finally {
+    post.mockRestore();
+    if (originalElementFromPoint) {
+      Object.defineProperty(document, 'elementFromPoint', originalElementFromPoint);
+    } else {
+      Reflect.deleteProperty(document, 'elementFromPoint');
+    }
+    window.dispatchEvent(new MessageEvent('message', { data: { type: 'ss:deactivate' } }));
+  }
+});
+
+it('mirrors validated tree destinations with the matching insertion cue', () => {
+  document.body.innerHTML = '<main><section class="target">Target</section></main>';
+  const target = document.querySelector<HTMLElement>('.target')!;
+  vi.spyOn(target, 'getBoundingClientRect').mockReturnValue({
+    top: 20,
+    left: 10,
+    bottom: 80,
+    right: 210,
+    width: 200,
+    height: 60,
+  } as DOMRect);
+  window.dispatchEvent(new MessageEvent('message', { data: { type: 'ss:activate' } }));
+  const post = vi.spyOn(window.parent, 'postMessage');
+  window.dispatchEvent(new MessageEvent('message', { data: { type: 'ss:requestTree' } }));
+  const treeMessage = post.mock.calls
+    .map(
+      ([data]) =>
+        data as {
+          type?: string;
+          tree?: { i: number; k?: Array<{ i: number; k?: Array<{ i: number }> }> };
+        }
+    )
+    .find((data) => data.type === 'ss:tree');
+  const nodeId = treeMessage?.tree?.k?.[0]?.k?.[0]?.i;
+  expect(nodeId).toBeDefined();
+  window.dispatchEvent(
+    new MessageEvent('message', {
+      data: { type: 'ss:treeInsertPreview', gestureId: 'tree-1', nodeId, position: 'inside' },
+    })
+  );
+  const outline = Array.from(document.querySelectorAll<HTMLElement>('[data-ss-overlay]')).find(
+    (box) => box.style.display === 'block' && box.style.width === '200px'
+  );
+  expect(outline?.style.borderColor).toBe('rgba(70, 231, 111, 0.98)');
+  expect(
+    Array.from(document.querySelectorAll<HTMLElement>('[data-ss-overlay]')).some(
+      (box) => box.style.display === 'block' && box.style.height === '2px'
+    )
+  ).toBe(false);
+  window.dispatchEvent(
+    new MessageEvent('message', {
+      data: { type: 'ss:treeInsertPreview', gestureId: 'tree-1', nodeId: null },
+    })
+  );
+  expect(
+    Array.from(document.querySelectorAll<HTMLElement>('[data-ss-overlay]')).filter(
+      (box) => box.style.display === 'block' && box.style.borderColor === 'rgba(70, 231, 111, 0.98)'
+    )
+  ).toHaveLength(0);
+  window.dispatchEvent(
+    new MessageEvent('message', {
+      data: { type: 'ss:treeInsertPreview', gestureId: 'tree-2', nodeId, position: 'after' },
+    })
+  );
+  expect(
+    Array.from(document.querySelectorAll<HTMLElement>('[data-ss-overlay]')).some(
+      (line) => line.style.display === 'block' && line.style.height === '2px'
+    )
+  ).toBe(true);
+  expect(
+    Array.from(document.querySelectorAll<HTMLElement>('[data-ss-overlay]')).some(
+      (box) => box.style.display === 'block' && box.style.borderColor === 'rgba(70, 231, 111, 0.98)'
+    )
+  ).toBe(false);
+  post.mockRestore();
+});

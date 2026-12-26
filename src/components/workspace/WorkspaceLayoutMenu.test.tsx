@@ -142,7 +142,7 @@ describe('the menu', () => {
 
   it('says where every panel currently is', async () => {
     await openMenu({
-      order: ['agent', PREVIEW, 'editor', 'team', 'navigator', 'variables'],
+      order: ['agent', PREVIEW, 'add', 'editor', 'team', 'navigator', 'variables'],
       floating: ['team'],
       widths: {},
     });
@@ -184,7 +184,7 @@ describe('the menu', () => {
 
   it('moves a panel across the preview a step at a time', async () => {
     const user = await openMenu({
-      order: ['agent', PREVIEW, 'editor', 'team', 'navigator', 'variables'],
+      order: ['agent', PREVIEW, 'add', 'editor', 'team', 'navigator', 'variables'],
       floating: [],
       widths: {},
     });
@@ -198,7 +198,7 @@ describe('the menu', () => {
 
   it('will not move a panel off either end', async () => {
     await openMenu({
-      order: ['agent', PREVIEW, 'editor', 'team', 'navigator', 'variables'],
+      order: ['agent', PREVIEW, 'add', 'editor', 'team', 'navigator', 'variables'],
       floating: [],
       widths: {},
     });
@@ -249,15 +249,17 @@ describe('the menu', () => {
     try {
       mockMenuRects();
       const handle = within(row('Agent')).getByRole('button', { name: 'Move Agent panel' });
+      const afterPreview = row('Preview').getBoundingClientRect().bottom;
       fireEvent(handle, pointer('pointerdown', 10, 40));
-      fireEvent(window, pointer('pointermove', 10, 140));
-      fireEvent(window, pointer('pointerup', 10, 140));
+      fireEvent(window, pointer('pointermove', 10, afterPreview));
+      fireEvent(window, pointer('pointerup', 10, afterPreview));
       await act(() => vi.advanceTimersByTime(250));
 
       expect(readOrder(readProjectLayout(PROJECT))).toEqual([
         'team',
         'variables',
         'navigator',
+        'add',
         PREVIEW,
         'agent',
         'editor',
@@ -406,6 +408,7 @@ describe('the spatial implementation switch', () => {
       columns: [
         { kind: 'panels', panels: [{ panel: 'agent', weight: 1 }] },
         { kind: 'panels', panels: [{ panel: 'navigator', weight: 1 }] },
+        { kind: 'panels', panels: [{ panel: 'add', weight: 1 }] },
         { kind: 'preview' },
         { kind: 'panels', panels: [{ panel: 'editor', weight: 1 }] },
         { kind: 'panels', panels: [{ panel: 'variables', weight: 1 }] },
@@ -465,7 +468,7 @@ describe('the spatial implementation switch', () => {
           '[data-layout-side="left"] .workspace-layout-menu__column-label'
         ),
       ].map((label) => label.textContent)
-    ).toEqual(['Column 1']);
+    ).toEqual(['Column 1', 'Column 2']);
     expect(
       [
         ...canvas.querySelectorAll(
@@ -524,6 +527,7 @@ describe('the spatial implementation switch', () => {
       expect(readOrder(readProjectLayout(PROJECT))).toEqual([
         'navigator',
         'agent',
+        'add',
         PREVIEW,
         'editor',
         'variables',
@@ -560,6 +564,7 @@ describe('the spatial implementation switch', () => {
 
       expect(readOrder(readProjectLayout(PROJECT))).toEqual([
         'navigator',
+        'add',
         PREVIEW,
         'editor',
         'agent',
@@ -606,6 +611,7 @@ describe('the spatial implementation switch', () => {
 
       expect(readOrder(readProjectLayout(PROJECT))).toEqual([
         'navigator',
+        'add',
         PREVIEW,
         'editor',
         'agent',
@@ -646,6 +652,7 @@ describe('the spatial implementation switch', () => {
 
       expect(readOrder(readProjectLayout(PROJECT))).toEqual([
         'navigator',
+        'add',
         PREVIEW,
         'agent',
         'editor',
@@ -708,6 +715,7 @@ describe('the spatial implementation switch', () => {
         'agent',
         'navigator',
         'editor',
+        'add',
         PREVIEW,
         'variables',
         'team',
@@ -861,6 +869,7 @@ describe('the spatial implementation switch', () => {
 
       expect(readOrder(readProjectLayout(PROJECT))).toEqual([
         'navigator',
+        'add',
         PREVIEW,
         'editor',
         'variables',
@@ -898,6 +907,7 @@ describe('the spatial implementation switch', () => {
       const saved = readProjectLayout(PROJECT);
       expect(readOrder(saved)).toEqual([
         'navigator',
+        'add',
         'agent',
         PREVIEW,
         'editor',
@@ -1163,6 +1173,8 @@ describe('the spatial implementation switch', () => {
       'workspace-layout-panel-variables',
       'workspace-layout-column-navigator',
       'workspace-layout-panel-navigator',
+      'workspace-layout-column-add',
+      'workspace-layout-panel-add',
       'preview',
       'workspace-layout-side-right',
       'workspace-layout-column-editor',

@@ -279,9 +279,10 @@
    The transition is state-based so changing direction mid-drag can reverse
    cleanly. */
 .drag-sort__item.is-target[data-drag-sort-placement='inside'] > .ss-tree-row,
-.drag-sort__target.is-target[data-drag-sort-placement='inside'] {
+.drag-sort__target.is-target[data-drag-sort-placement='inside'],
+.ss-tree-row.ss-add-drop-inside {
   background: var(--surface-selected);
-  box-shadow: inset 0 0 0 var(--border-width-default) var(--accent-focus);
+  box-shadow: inset 0 0 0 var(--drag-sort-target-indicator-width) var(--drag-sort-target-indicator);
 }
 
 .drag-sort__item.is-target[data-drag-sort-invalid='true'] > .ss-tree-row,

@@ -63,20 +63,149 @@ pub struct InsertedElement {
     pub line: usize,
     pub class_name: String,
     pub tag_name: String,
+    pub reselectable: bool,
 }
 
-/// The insertable primitives. Kind == tag; the frontend mirrors this list for
-/// the palette (`ELEMENT_KINDS` in `src/lib/edit-structure.ts`).
+/// The insertable kinds. The frontend mirrors this list across
+/// `ELEMENT_KINDS` and `ASTRO_ELEMENT_KINDS` in `src/lib/edit-structure.ts`.
 const ELEMENT_KINDS: &[&str] = &[
-    "div", "section", "h1", "h2", "h3", "p", "a", "button", "img", "ul", "span",
+    "a",
+    "abbr",
+    "address",
+    "area",
+    "article",
+    "aside",
+    "audio",
+    "b",
+    "base",
+    "bdi",
+    "bdo",
+    "blockquote",
+    "body",
+    "br",
+    "button",
+    "canvas",
+    "caption",
+    "cite",
+    "code",
+    "col",
+    "colgroup",
+    "data",
+    "datalist",
+    "dd",
+    "del",
+    "details",
+    "dfn",
+    "dialog",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "embed",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "header",
+    "hgroup",
+    "hr",
+    "html",
+    "i",
+    "iframe",
+    "img",
+    "input",
+    "ins",
+    "kbd",
+    "label",
+    "legend",
+    "li",
+    "link",
+    "main",
+    "map",
+    "mark",
+    "menu",
+    "meta",
+    "meter",
+    "nav",
+    "noscript",
+    "object",
+    "ol",
+    "optgroup",
+    "option",
+    "output",
+    "p",
+    "picture",
+    "pre",
+    "progress",
+    "q",
+    "rp",
+    "rt",
+    "ruby",
+    "s",
+    "samp",
+    "script",
+    "search",
+    "section",
+    "select",
+    "small",
+    "source",
+    "span",
+    "strong",
+    "style",
+    "sub",
+    "summary",
+    "sup",
+    "table",
+    "tbody",
+    "td",
+    "template",
+    "textarea",
+    "tfoot",
+    "th",
+    "thead",
+    "time",
+    "title",
+    "tr",
+    "track",
+    "u",
+    "ul",
+    "var",
+    "video",
+    "wbr",
+    "svg",
+    "circle",
+    "path",
+    "astro-conditional",
+    "astro-loop",
+    "astro-expression",
+    "astro-fragment",
 ];
 
 /// Tags whose removal or displacement would break the document itself.
 const STRUCTURAL_TAGS: &[&str] = &["html", "head", "body"];
 const VOID_ELEMENTS: &[&str] = &[
-    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
-    "track", "wbr",
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track",
+    "wbr",
 ];
+/// SVG graphics leaves are not HTML void elements, but nesting new shapes in
+/// them does not create a useful authored structure.
+const SVG_SHAPE_ELEMENTS: &[&str] = &["circle", "path"];
+/// Nodes with no useful canvas box. Source edits still commit, but the frontend
+/// skips its normal visual reselection attempt for them.
+const NON_VISUAL_ELEMENTS: &[&str] = &[
+    "area", "base", "col", "colgroup", "datalist", "head", "html", "link", "map", "meta",
+    "noscript", "option", "optgroup", "script", "source", "style", "template", "title", "track",
+    "wbr",
+];
+const SAMPLE_GRAPHIC: &str = "data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22%3E%3Ccircle cx=%2250%22 cy=%2250%22 r=%2240%22 fill=%22%23000%22/%3E%3C/svg%3E";
 
 fn validation(field: &str, reason: impl Into<String>) -> CommandError {
     CommandError::Validation {
@@ -97,21 +226,236 @@ fn class_attr_for_path(file: &str) -> &'static str {
 }
 
 /// Markup for a new element of `kind`, with `unit` as its internal indentation
-/// step. Placeholder text is mirrored by the frontend's `ELEMENT_KINDS` so the
+/// step. Placeholder text is mirrored by the frontend's element kind lists so the
 /// post-insert reselect signature matches what lands in the DOM.
+#[cfg(test)]
 fn render_template(kind: &str, attr: &str, class: &str, unit: &str) -> Option<String> {
+    render_template_for_target(kind, attr, class, unit, "", "", InsertPosition::Inside)
+}
+
+fn render_template_for_target(
+    kind: &str,
+    attr: &str,
+    class: &str,
+    unit: &str,
+    target_tag: &str,
+    target_parent_tag: &str,
+    position: InsertPosition,
+) -> Option<String> {
+    let stroke_width_attr = if attr == "className" {
+        "strokeWidth"
+    } else {
+        "stroke-width"
+    };
+    let svg_child = (position == InsertPosition::Inside
+        && matches!(target_tag, "svg" | "g" | "defs"))
+        || (position != InsertPosition::Inside && matches!(target_tag, "circle" | "path" | "g"));
+    let insertion_parent = if position == InsertPosition::Inside {
+        target_tag
+    } else {
+        target_parent_tag
+    };
+    let source_in_picture = insertion_parent == "picture";
+    if kind == "source" && matches!(insertion_parent, "audio" | "video") {
+        return None;
+    }
     Some(match kind {
+
+        "abbr" => format!(r##"<abbr {attr}="{class}" title="Hypertext Markup Language">HTML</abbr>"##),
+        "address" => format!(r##"<address {attr}="{class}">Contact information</address>"##),
+        "area" if insertion_parent == "map" => {
+            format!(r##"<area {attr}="{class}" shape="rect" coords="0,0,100,100" href="#" alt="Hotspot" />"##)
+        }
+        "area" => format!(
+            r##"<img src="{SAMPLE_GRAPHIC}" usemap="#{class}-map" alt="Sample map" />
+<map name="{class}-map"><area {attr}="{class}" shape="rect" coords="0,0,100,100" href="#" alt="Hotspot" /></map>"##
+        ),
+        "audio" => format!(r##"<audio {attr}="{class}" controls></audio>"##),
+        "b" => format!(r##"<b {attr}="{class}">Bold text</b>"##),
+        "bdi" => format!(r##"<bdi {attr}="{class}">User text</bdi>"##),
+        "bdo" => format!(r##"<bdo {attr}="{class}" dir="ltr">Text</bdo>"##),
+        "body" => format!(r##"<body {attr}="{class}"></body>"##),
+        "br" => format!(r##"<br {attr}="{class}" />"##),
+        "base" => format!(r##"<base {attr}="{class}" href="./" />"##),
+        "canvas" => format!(r##"<canvas {attr}="{class}" width="320" height="180">Canvas fallback</canvas>"##),
+        "caption" if insertion_parent == "table" => format!(r##"<caption {attr}="{class}">Table caption</caption>"##),
+        "caption" => format!(r##"<table><caption {attr}="{class}">Table caption</caption><tbody><tr><td>Cell</td></tr></tbody></table>"##),
+        "cite" => format!(r##"<cite {attr}="{class}">Citation</cite>"##),
+        "col" if insertion_parent == "colgroup" => format!(r##"<col {attr}="{class}" />"##),
+        "col" if insertion_parent == "table" => {
+            format!(r##"<colgroup><col {attr}="{class}" /></colgroup>"##)
+        }
+        "col" => format!(r##"<table><colgroup><col {attr}="{class}" /></colgroup><tbody><tr><td>Cell</td></tr></tbody></table>"##),
+        "colgroup" if insertion_parent == "table" => format!(r##"<colgroup><col {attr}="{class}" /></colgroup>"##),
+        "colgroup" => format!(r##"<table><colgroup {attr}="{class}"><col /></colgroup><tbody><tr><td>Cell</td></tr></tbody></table>"##),
+        "data" => format!(r##"<data {attr}="{class}" value="1">Item</data>"##),
+        "datalist" => format!(r##"<label>Choose an option<input list="{class}-options" /></label><datalist {attr}="{class}" id="{class}-options"><option value="One"></option></datalist>"##),
+        "dd" if insertion_parent == "dl" => format!(r##"<dd {attr}="{class}">Description</dd>"##),
+        "dd" => format!(r##"<dl><dt>Term</dt><dd {attr}="{class}">Description</dd></dl>"##),
+        "del" => format!(r##"<del {attr}="{class}">Deleted text</del>"##),
+        "dfn" => format!(r##"<dfn {attr}="{class}">Term</dfn>"##),
+        "dialog" => format!(r##"<dialog {attr}="{class}" open>Dialog content</dialog>"##),
+        "dl" => format!(r##"<dl {attr}="{class}"><dt>Term</dt><dd>Description</dd></dl>"##),
+        "dt" if insertion_parent == "dl" => format!(r##"<dt {attr}="{class}">Term</dt>"##),
+        "dt" => format!(r##"<dl><dt {attr}="{class}">Term</dt><dd>Description</dd></dl>"##),
+        "em" => format!(r##"<em {attr}="{class}">Emphasized text</em>"##),
+        "embed" => format!(r##"<embed {attr}="{class}" src="{SAMPLE_GRAPHIC}" type="image/svg+xml" />"##),
+        "fieldset" => format!(r##"<fieldset {attr}="{class}"><legend>Details</legend><label>Name<input type="text" /></label></fieldset>"##),
+        "figcaption" if insertion_parent == "figure" => format!(r##"<figcaption {attr}="{class}">Figure caption</figcaption>"##),
+        "figcaption" => format!(r##"<figure><img src="{SAMPLE_GRAPHIC}" alt="Sample graphic" /><figcaption {attr}="{class}">Figure caption</figcaption></figure>"##),
+        "form" => format!(r##"<form {attr}="{class}" action="#"><label>Name<input type="text" /></label><button type="button">Submit</button></form>"##),
+        "head" => format!(r##"<head {attr}="{class}"></head>"##),
+        "hgroup" => format!(r##"<hgroup {attr}="{class}"><h2>Heading</h2><p>Supporting text</p></hgroup>"##),
+        "html" => return None,
+        "iframe" => format!(r##"<iframe {attr}="{class}" src="about:blank" title="Embedded content"></iframe>"##),
+        "ins" => format!(r##"<ins {attr}="{class}">Inserted text</ins>"##),
+        "label" => format!(r##"<label {attr}="{class}">Name <input type="text" /></label>"##),
+        "legend" if insertion_parent == "fieldset" => format!(r##"<legend {attr}="{class}">Details</legend>"##),
+        "legend" => format!(r##"<fieldset><legend {attr}="{class}">Details</legend><input type="text" /></fieldset>"##),
+        "link" => format!(r##"<link {attr}="{class}" rel="stylesheet" href="data:text/css," />"##),
+        "map" => format!(r##"<img src="{SAMPLE_GRAPHIC}" usemap="#{class}-map" alt="Sample map" /><map {attr}="{class}" name="{class}-map"><area shape="rect" coords="0,0,100,100" href="#" alt="Hotspot" /></map>"##),
+        "mark" => format!(r##"<mark {attr}="{class}">Highlighted text</mark>"##),
+        "menu" => format!(r##"<menu {attr}="{class}"><li>Menu item</li></menu>"##),
+        "meta" => format!(r##"<meta {attr}="{class}" name="description" content="Page description" />"##),
+        "meter" => format!(r##"<meter {attr}="{class}" min="0" max="100" value="65">65%</meter>"##),
+        "noscript" => format!(r##"<noscript {attr}="{class}">Enable JavaScript to use this feature.</noscript>"##),
+        "object" => format!(r##"<object {attr}="{class}" data="{SAMPLE_GRAPHIC}" type="image/svg+xml">Embedded graphic</object>"##),
+        "optgroup" if insertion_parent == "select" => format!(r##"<optgroup {attr}="{class}" label="Options"><option>Option one</option></optgroup>"##),
+        "optgroup" => format!(r##"<select><optgroup {attr}="{class}" label="Options"><option>Option one</option></optgroup></select>"##),
+        "option" if matches!(insertion_parent, "select" | "optgroup" | "datalist") => format!(r##"<option {attr}="{class}" value="one">Option one</option>"##),
+        "option" => format!(r##"<select><option {attr}="{class}" value="one">Option one</option></select>"##),
+        "output" => format!(r##"<label>Result <output {attr}="{class}">42</output></label>"##),
+        "picture" => format!(r##"<picture {attr}="{class}"><img src="{SAMPLE_GRAPHIC}" alt="Sample graphic" /></picture>"##),
+        "progress" => format!(r##"<label>Progress <progress {attr}="{class}" max="100" value="65">65%</progress></label>"##),
+        "q" => format!(r##"<q {attr}="{class}">Quoted text</q>"##),
+        "rp" if insertion_parent == "ruby" => format!(r##"<rp {attr}="{class}">(</rp>"##),
+        "rp" => format!(r##"<ruby>漢<rp {attr}="{class}">(</rp><rt>kan</rt></ruby>"##),
+        "rt" if insertion_parent == "ruby" => format!(r##"<rt {attr}="{class}">kan</rt>"##),
+        "rt" => format!(r##"<ruby>漢<rp>(</rp><rt {attr}="{class}">kan</rt></ruby>"##),
+        "ruby" => format!(r##"<ruby {attr}="{class}">漢<rp>(</rp><rt>kan</rt></ruby>"##),
+        "s" => format!(r##"<s {attr}="{class}">Strikethrough text</s>"##),
+        "samp" => format!(r##"<samp {attr}="{class}">Output</samp>"##),
+        "script" => format!(r##"<script {attr}="{class}" type="application/json">{{"key":"value"}}</script>"##),
+        "search" => format!(r##"<search {attr}="{class}"><label>Search <input type="search" /></label></search>"##),
+        "small" => format!(r##"<small {attr}="{class}">Fine print</small>"##),
+        "strong" => format!(r##"<strong {attr}="{class}">Important text</strong>"##),
+        "style" => format!(r##"<style {attr}="{class}">.{class} {{}}</style>"##),
+        "sub" => format!(r##"<sub {attr}="{class}">2</sub>"##),
+        "sup" => format!(r##"<sup {attr}="{class}">2</sup>"##),
+        "table" => format!(r##"<table {attr}="{class}"><thead><tr><th>Heading</th></tr></thead><tbody><tr><td>Cell</td></tr></tbody></table>"##),
+        "tbody" if insertion_parent == "table" => format!(r##"<tbody {attr}="{class}"><tr><td>Cell</td></tr></tbody>"##),
+        "tbody" => format!(r##"<table><tbody {attr}="{class}"><tr><td>Cell</td></tr></tbody></table>"##),
+        "td" if insertion_parent == "tr" => format!(r##"<td {attr}="{class}">Cell</td>"##),
+        "td" if insertion_parent == "table" => {
+            format!(r##"<tbody><tr><td {attr}="{class}">Cell</td></tr></tbody>"##)
+        }
+        "td" => format!(r##"<table><tbody><tr><td {attr}="{class}">Cell</td></tr></tbody></table>"##),
+        "template" => format!(r##"<template {attr}="{class}"><div>Template content</div></template>"##),
+        "tfoot" if insertion_parent == "table" => format!(r##"<tfoot {attr}="{class}"><tr><td>Footer</td></tr></tfoot>"##),
+        "tfoot" => format!(r##"<table><tfoot {attr}="{class}"><tr><td>Footer</td></tr></tfoot></table>"##),
+        "th" if insertion_parent == "tr" => format!(r##"<th {attr}="{class}">Heading</th>"##),
+        "th" if insertion_parent == "table" => {
+            format!(r##"<tbody><tr><th {attr}="{class}">Heading</th></tr></tbody>"##)
+        }
+        "th" => format!(r##"<table><thead><tr><th {attr}="{class}">Heading</th></tr></thead></table>"##),
+        "thead" if insertion_parent == "table" => format!(r##"<thead {attr}="{class}"><tr><th>Heading</th></tr></thead>"##),
+        "thead" => format!(r##"<table><thead {attr}="{class}"><tr><th>Heading</th></tr></thead></table>"##),
+        "time" => format!(r##"<time {attr}="{class}" datetime="2026-01-01">January 1, 2026</time>"##),
+        "title" => format!(r##"<title {attr}="{class}">Page title</title>"##),
+        "tr" if matches!(insertion_parent, "table" | "thead" | "tbody" | "tfoot") => format!(r##"<tr {attr}="{class}"><td>Cell</td></tr>"##),
+        "tr" => format!(r##"<table><tbody><tr {attr}="{class}"><td>Cell</td></tr></tbody></table>"##),
+        "track" if matches!(insertion_parent, "audio" | "video") => format!(r##"<track {attr}="{class}" kind="captions" srclang="en" label="English" />"##),
+        "track" => format!(r##"<video controls><track {attr}="{class}" kind="captions" srclang="en" label="English" /></video>"##),
+        "u" => format!(r##"<u {attr}="{class}">Underlined text</u>"##),
+        "var" => format!(r##"<var {attr}="{class}">variable</var>"##),
+        "wbr" => format!(r##"<wbr {attr}="{class}" />"##),
         "div" => format!("<div {attr}=\"{class}\"></div>"),
         "section" => format!("<section {attr}=\"{class}\"></section>"),
-        "h1" | "h2" | "h3" => format!("<{kind} {attr}=\"{class}\">Heading</{kind}>"),
+        "article" => format!("<article {attr}=\"{class}\"></article>"),
+        "figure" => format!(
+            "<figure {attr}=\"{class}\">\n{unit}<img src=\"{SAMPLE_GRAPHIC}\" alt=\"Sample graphic\" />\n{unit}<figcaption>Figure caption</figcaption>\n</figure>"
+        ),
+        "blockquote" => format!("<blockquote {attr}=\"{class}\">Quote</blockquote>"),
+        "hr" => format!("<hr {attr}=\"{class}\" />"),
+        "aside" => format!("<aside {attr}=\"{class}\"></aside>"),
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            format!("<{kind} {attr}=\"{class}\">Heading</{kind}>")
+        }
         "p" => format!("<p {attr}=\"{class}\">Write something here.</p>"),
         "a" => format!("<a {attr}=\"{class}\" href=\"#\">Link</a>"),
         "button" => format!("<button {attr}=\"{class}\">Button</button>"),
         "span" => format!("<span {attr}=\"{class}\">Text</span>"),
+        "code" => format!("<code {attr}=\"{class}\">Code</code>"),
+        "details" => format!(
+            "<details {attr}=\"{class}\">\n{unit}<summary>Details</summary>\n</details>"
+        ),
+        "footer" => format!("<footer {attr}=\"{class}\"></footer>"),
+        "header" => format!("<header {attr}=\"{class}\"></header>"),
+        "i" => format!("<i {attr}=\"{class}\">Italic text</i>"),
+        "input" => format!("<input {attr}=\"{class}\" type=\"text\" />"),
+        "textarea" => format!(
+            "<label>Message<textarea {attr}=\"{class}\" placeholder=\"Write your message…\"></textarea></label>"
+        ),
+        "select" => format!(
+            "<label>Choose an option<select {attr}=\"{class}\"><option value=\"\">Choose an option</option><option value=\"one\">Option one</option><option value=\"two\">Option two</option></select></label>"
+        ),
+        "kbd" => format!("<kbd {attr}=\"{class}\">Key</kbd>"),
+        "li" if (position == InsertPosition::Inside && matches!(target_tag, "ul" | "ol"))
+            || (position != InsertPosition::Inside && target_tag == "li") =>
+        {
+            format!("<li {attr}=\"{class}\">List item</li>")
+        }
+        "li" => format!(
+            "<ul>\n{unit}<li {attr}=\"{class}\">List item</li>\n</ul>"
+        ),
+        "main" => format!("<main {attr}=\"{class}\"></main>"),
+        "nav" => format!("<nav {attr}=\"{class}\"></nav>"),
+        "pre" => format!("<pre {attr}=\"{class}\">Code</pre>"),
+        "summary" if position == InsertPosition::Inside && target_tag == "details" => {
+            format!("<summary {attr}=\"{class}\">Details</summary>")
+        }
+        "summary" => format!(
+            "<details>\n{unit}<summary {attr}=\"{class}\">Details</summary>\n</details>"
+        ),
+        "svg" => format!(
+            "<svg {attr}=\"{class}\" viewBox=\"0 0 100 100\" role=\"img\" aria-label=\"Vector graphic\">\n{unit}<circle cx=\"50\" cy=\"50\" r=\"40\" fill=\"currentColor\" />\n</svg>"
+        ),
+        "circle" if svg_child => format!(
+            "<circle {attr}=\"{class}\" cx=\"50\" cy=\"50\" r=\"40\" fill=\"currentColor\" />"
+        ),
+        "circle" => format!(
+            "<svg viewBox=\"0 0 100 100\"><circle {attr}=\"{class}\" cx=\"50\" cy=\"50\" r=\"40\" fill=\"currentColor\" /></svg>"
+        ),
+        "path" if svg_child => format!(
+            "<path {attr}=\"{class}\" d=\"M 10 10 L 90 90\" fill=\"none\" stroke=\"currentColor\" {stroke_width_attr}=\"4\" />"
+        ),
+        "path" => format!(
+            "<svg viewBox=\"0 0 100 100\"><path {attr}=\"{class}\" d=\"M 10 10 L 90 90\" fill=\"none\" stroke=\"currentColor\" {stroke_width_attr}=\"4\" /></svg>"
+        ),
+        "source" if source_in_picture => format!(
+            "<source {attr}=\"{class}\" type=\"image/svg+xml\" src{set_suffix}=\"{SAMPLE_GRAPHIC}\" />",
+            set_suffix = if attr == "className" { "Set" } else { "set" }
+        ),
+        "source" => format!(
+            "<picture>\n{unit}<source {attr}=\"{class}\" type=\"image/svg+xml\" src{set_suffix}=\"{SAMPLE_GRAPHIC}\" />\n{unit}<img src=\"{SAMPLE_GRAPHIC}\" alt=\"Sample graphic\" />\n</picture>",
+            set_suffix = if attr == "className" { "Set" } else { "set" }
+        ),
+        "astro-conditional" => {
+            format!("{{true && <div {attr}=\"{class}\">Content</div>}}")
+        }
+        "astro-loop" => {
+            format!("{{[1, 2, 3].map((item) => <div {attr}=\"{class}\">Item {{item}}</div>)}}")
+        }
+        "astro-expression" => format!("<div {attr}=\"{class}\">{{1 + 1}}</div>"),
+        "astro-fragment" => format!("<>\n{unit}<div {attr}=\"{class}\">Content</div>\n</>"),
+        "video" => format!(
+            "<video {attr}=\"{class}\" controls poster=\"{SAMPLE_GRAPHIC}\"></video>"
+        ),
         "img" => format!(
             "<img {attr}=\"{class}\" src=\"https://placehold.co/600x400\" alt=\"Placeholder\" />"
         ),
         "ul" => format!("<ul {attr}=\"{class}\">\n{unit}<li>List item</li>\n</ul>"),
+        "ol" => format!("<ol {attr}=\"{class}\">\n{unit}<li>List item</li>\n</ol>"),
         _ => return None,
     })
 }
@@ -517,6 +861,22 @@ fn span_tag(src: &str, start: usize) -> String {
     src[start + 1..j].to_ascii_lowercase()
 }
 
+/// Find a fallback `<img>` that belongs to the authored picture span.
+fn picture_fallback_image_span(src: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+    let mut cursor = start;
+    while cursor < end {
+        let open = cursor + src[cursor..end].find('<')?;
+        if span_tag(src, open) == "img" {
+            let span = element_span(src, open + 1)?;
+            if span.0 == open && span.1 <= end {
+                return Some(span);
+            }
+        }
+        cursor = open + 1;
+    }
+    None
+}
+
 /// Whether an element has an authored JSX element/fragment around it. Sibling
 /// insertion is only syntactically valid inside one of these parents; inserting
 /// beside a component's sole returned JSX root creates adjacent expressions.
@@ -567,6 +927,347 @@ fn is_jsx_path(file: &str) -> bool {
     )
 }
 
+struct InsertPlan {
+    file: String,
+    abs: std::path::PathBuf,
+    src: String,
+    start: usize,
+    end: usize,
+    anchor_tag: String,
+    target_parent_tag: String,
+    position: InsertPosition,
+}
+
+/// Check document singleton and parent rules before source insertion. This
+/// keeps contextual document tags from silently creating invalid markup.
+fn validate_html_insert_context(kind: &str, src: &str, parent: &str) -> Result<(), CommandError> {
+    if matches!(kind, "html" | "head" | "body" | "base" | "title") && source_has_tag(src, kind) {
+        return Err(validation(
+            "element_kind",
+            format!("This document already contains a <{kind}> element."),
+        ));
+    }
+    let expected_parent = match kind {
+        "head" | "body" => Some("html"),
+        "base" | "link" | "meta" | "title" => Some("head"),
+        _ => None,
+    };
+    if let Some(expected_parent) = expected_parent {
+        if parent != expected_parent {
+            return Err(validation(
+                "position",
+                format!("<{kind}> can only be added inside <{expected_parent}>."),
+            ));
+        }
+    }
+    if kind == "html" {
+        return Err(validation(
+            "position",
+            "An HTML document root cannot be inserted around an existing element.",
+        ));
+    }
+    if kind == "source" && matches!(parent, "audio" | "video") {
+        return Err(validation(
+            "position",
+            "A media source needs a matching audio or video file before it can be added.",
+        ));
+    }
+
+    let parent_allows_child = match parent {
+        "html" => matches!(kind, "head" | "body"),
+        "head" => matches!(
+            kind,
+            "base" | "link" | "meta" | "noscript" | "script" | "style" | "template" | "title"
+        ),
+        "table" => matches!(
+            kind,
+            "caption"
+                | "col"
+                | "colgroup"
+                | "td"
+                | "th"
+                | "thead"
+                | "tbody"
+                | "tfoot"
+                | "tr"
+                | "script"
+                | "template"
+        ),
+        "thead" | "tbody" | "tfoot" => matches!(kind, "tr" | "script" | "template"),
+        "tr" => matches!(kind, "td" | "th" | "script" | "template"),
+        "colgroup" => matches!(kind, "col" | "template"),
+        "select" => matches!(kind, "option" | "optgroup" | "hr" | "script" | "template"),
+        "optgroup" => matches!(kind, "option" | "script" | "template"),
+        "ul" | "ol" | "menu" => matches!(kind, "li" | "script" | "template"),
+        "dl" => matches!(kind, "dt" | "dd" | "div" | "script" | "template"),
+        "picture" => matches!(kind, "source" | "img"),
+        "noscript" | "option" | "script" | "style" | "textarea" | "title" => false,
+        _ => true,
+    };
+    if !parent_allows_child {
+        return Err(validation(
+            "position",
+            format!("<{kind}> cannot be added directly inside <{parent}>."),
+        ));
+    }
+    Ok(())
+}
+
+/// SVG graphics containers cannot accept HTML namespace elements as children.
+fn validate_svg_insert_context(kind: &str, parent: &str) -> Result<(), CommandError> {
+    if matches!(parent, "svg" | "g" | "defs") && !matches!(kind, "svg" | "circle" | "path") {
+        return Err(validation(
+            "position",
+            "Only SVG elements can be added inside SVG markup.",
+        ));
+    }
+    Ok(())
+}
+
+/// Scan every opening tag in authored markup, including descendants of a
+/// complete ancestor span. Comments and raw-text contents are skipped so
+/// strings that merely look like markup do not count as document elements.
+fn source_has_tag(src: &str, expected: &str) -> bool {
+    let lower = src.to_ascii_lowercase();
+    let expected = expected.to_ascii_lowercase();
+    let mut cursor = 0;
+    while cursor < src.len() {
+        let Some(offset) = src[cursor..].find('<') else {
+            break;
+        };
+        let open = cursor + offset;
+        if lower[open..].starts_with("<!--") {
+            cursor = lower[open + 4..]
+                .find("-->")
+                .map(|end| open + 4 + end + 3)
+                .unwrap_or(src.len());
+            continue;
+        }
+
+        let mut name_start = open + 1;
+        if lower.as_bytes().get(name_start) == Some(&b'/') {
+            name_start += 1;
+        }
+        if lower.as_bytes().get(name_start) == Some(&b'!')
+            || lower.as_bytes().get(name_start) == Some(&b'?')
+        {
+            cursor = crate::commands::edit::open_tag_end(src, name_start)
+                .map(|end| end + 1)
+                .unwrap_or(open + 1);
+            continue;
+        }
+        let mut name_end = name_start;
+        while lower
+            .as_bytes()
+            .get(name_end)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b':'))
+        {
+            name_end += 1;
+        }
+        if name_end == name_start {
+            cursor = open + 1;
+            continue;
+        }
+        let name = &lower[name_start..name_end];
+        let Some(tag_end) = crate::commands::edit::open_tag_end(src, name_end) else {
+            cursor = open + 1;
+            continue;
+        };
+        if lower.as_bytes().get(open + 1) != Some(&b'/') && name == expected {
+            return true;
+        }
+        let after_tag = tag_end + 1;
+        if lower.as_bytes().get(open + 1) != Some(&b'/') && name == "plaintext" {
+            break;
+        }
+        if lower.as_bytes().get(open + 1) != Some(&b'/')
+            && matches!(
+                name,
+                "script"
+                    | "style"
+                    | "textarea"
+                    | "title"
+                    | "xmp"
+                    | "iframe"
+                    | "noembed"
+                    | "noframes"
+            )
+        {
+            cursor = raw_text_closing_tag(&lower, after_tag, name).unwrap_or(src.len());
+            continue;
+        }
+        cursor = after_tag;
+    }
+    false
+}
+
+/// Find the matching raw-text end tag while ignoring longer names such as
+/// `</scripture>`, which do not close an HTML `<script>` element.
+fn raw_text_closing_tag(lower: &str, from: usize, name: &str) -> Option<usize> {
+    let closing = format!("</{name}");
+    let mut cursor = from;
+    while let Some(offset) = lower[cursor..].find(&closing) {
+        let start = cursor + offset;
+        let boundary = lower.as_bytes().get(start + closing.len()).copied();
+        if boundary.is_some_and(|byte| byte.is_ascii_whitespace() || matches!(byte, b'/' | b'>')) {
+            return Some(start);
+        }
+        cursor = start + closing.len();
+    }
+    None
+}
+
+/// Resolve the insertion anchor and enforce the same context guards for both
+/// preview validation and the eventual source write.
+fn plan_insert(
+    project_path: &str,
+    signature: ElementSignature,
+    position: InsertPosition,
+    kind: &str,
+) -> Result<InsertPlan, CommandError> {
+    if !ELEMENT_KINDS.contains(&kind) {
+        return Err(validation(
+            "element_kind",
+            format!("unknown element kind '{kind}'"),
+        ));
+    }
+    let target_parent_tag = signature
+        .parent_tag_name
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let (file, abs, src, _line, start, end) = locate_element(project_path, signature)?;
+    let is_astro_kind = kind.starts_with("astro-");
+    if is_astro_kind && !file.ends_with(".astro") {
+        return Err(validation(
+            "element_kind",
+            "Astro elements can only be added to .astro source files.",
+        ));
+    }
+    let anchor_tag = span_tag(&src, start);
+    let insertion_parent = if position == InsertPosition::Inside {
+        anchor_tag.as_str()
+    } else {
+        target_parent_tag.as_str()
+    };
+    validate_svg_insert_context(kind, insertion_parent)?;
+    validate_html_insert_context(kind, &src, insertion_parent)?;
+    if is_astro_kind
+        && (matches!(target_parent_tag.as_str(), "svg" | "g" | "defs")
+            || (position == InsertPosition::Inside
+                && matches!(anchor_tag.as_str(), "svg" | "g" | "defs")))
+    {
+        return Err(validation(
+            "position",
+            "Astro template blocks cannot be inserted inside SVG markup.",
+        ));
+    }
+    let position = if kind == "source" && anchor_tag == "img" && target_parent_tag == "picture" {
+        InsertPosition::Before
+    } else {
+        position
+    };
+    if position == InsertPosition::Inside
+        && (VOID_ELEMENTS.contains(&anchor_tag.as_str())
+            || SVG_SHAPE_ELEMENTS.contains(&anchor_tag.as_str()))
+    {
+        return Err(validation(
+            "position",
+            format!("<{anchor_tag}> cannot contain children"),
+        ));
+    }
+    if position != InsertPosition::Inside && STRUCTURAL_TAGS.contains(&anchor_tag.as_str()) {
+        return Err(validation(
+            "position",
+            format!("Can't insert next to <{anchor_tag}> — insert inside it instead."),
+        ));
+    }
+    if position != InsertPosition::Inside && is_jsx_path(&file) && !has_jsx_parent(&src, start, end)
+    {
+        return Err(validation("position", "This is the component's outer JSX element, so it can't have a sibling here. Choose Inside to add a child."));
+    }
+    Ok(InsertPlan {
+        file,
+        abs,
+        src,
+        start,
+        end,
+        anchor_tag,
+        target_parent_tag,
+        position,
+    })
+}
+
+fn splice_insert(
+    plan: &InsertPlan,
+    kind: &str,
+    class: &str,
+) -> Result<(String, usize), CommandError> {
+    let anchor_indent = block_indent(&plan.src, plan.start).unwrap_or("");
+    let snippet = render_template_for_target(
+        kind,
+        class_attr_for_path(&plan.file),
+        class,
+        indent_unit(anchor_indent),
+        &plan.anchor_tag,
+        &plan.target_parent_tag,
+        plan.position,
+    )
+    .ok_or_else(|| {
+        validation(
+            "position",
+            format!("A <{kind}> element can't be added at this target."),
+        )
+    })?;
+    if kind == "source" && plan.anchor_tag == "picture" && plan.position == InsertPosition::Inside {
+        if let Some((image_start, image_end)) =
+            picture_fallback_image_span(&plan.src, plan.start, plan.end)
+        {
+            splice_snippet(
+                &plan.src,
+                image_start,
+                image_end,
+                InsertPosition::Before,
+                &snippet,
+            )
+        } else {
+            let with_fallback = format!(
+                "{snippet}\n{}<img src=\"{SAMPLE_GRAPHIC}\" alt=\"Sample graphic\" />",
+                indent_unit(anchor_indent)
+            );
+            splice_snippet(
+                &plan.src,
+                plan.start,
+                plan.end,
+                InsertPosition::Inside,
+                &with_fallback,
+            )
+        }
+    } else {
+        splice_snippet(&plan.src, plan.start, plan.end, plan.position, &snippet)
+    }
+}
+
+/// Read-only counterpart to `insert_element`. Returns success when the exact
+/// insertion plan and guards used by commit accept the requested placement.
+#[tauri::command]
+#[tracing::instrument(skip(signature), fields(project = %project_path))]
+pub async fn validate_insert_element(
+    project_path: String,
+    signature: ElementSignature,
+    position: InsertPosition,
+    element_kind: String,
+) -> Result<(), CommandError> {
+    tokio::task::spawn_blocking(move || {
+        let plan = plan_insert(&project_path, signature, position, &element_kind)?;
+        splice_insert(&plan, &element_kind, "").map(|_| ())
+    })
+    .await
+    .map_err(|error| CommandError::Other {
+        message: format!("Insertion validation failed: {error}"),
+    })?
+}
+
 // ───────────────────────────── commands ─────────────────────────────────────
 
 /// Insert a new element of `element_kind` before/after/inside the selected
@@ -581,34 +1282,34 @@ pub fn insert_element(
     element_kind: String,
 ) -> Result<InsertedElement, CommandError> {
     let kind = element_kind.as_str();
-    if !ELEMENT_KINDS.contains(&kind) {
-        return Err(validation(
-            "element_kind",
-            format!("unknown element kind '{kind}'"),
-        ));
-    }
-    let (file, abs, src, _line, start, end) = locate_element(&project_path, signature)?;
-    let anchor_tag = span_tag(&src, start);
-    if position != InsertPosition::Inside && STRUCTURAL_TAGS.contains(&anchor_tag.as_str()) {
-        return Err(validation(
-            "position",
-            format!("Can't insert next to <{anchor_tag}> — insert inside it instead."),
-        ));
-    }
-    if position != InsertPosition::Inside && is_jsx_path(&file) && !has_jsx_parent(&src, start, end)
-    {
-        return Err(validation(
-            "position",
-            "This is the component's outer JSX element, so it can't have a sibling here. Choose Inside to add a child.",
-        ));
-    }
+    let plan = plan_insert(&project_path, signature, position, kind)?;
+    let InsertPlan {
+        file,
+        abs,
+        src,
+        start,
+        end,
+        anchor_tag,
+        target_parent_tag,
+        position,
+    } = plan;
+    let is_astro_kind = kind.starts_with("astro-");
     let root = validate_project_path(&project_path)?;
     let class = generate_class(&root, kind);
-    let attr = class_attr_for_path(&file);
-    let anchor_indent = block_indent(&src, start).unwrap_or("");
-    let snippet =
-        render_template(kind, attr, &class, indent_unit(anchor_indent)).expect("kind validated");
-    let (updated, offset) = splice_snippet(&src, start, end, position, &snippet)?;
+    let (updated, offset) = splice_insert(
+        &InsertPlan {
+            file: file.clone(),
+            abs: abs.clone(),
+            src,
+            start,
+            end,
+            anchor_tag,
+            target_parent_tag,
+            position,
+        },
+        kind,
+        &class,
+    )?;
     std::fs::write(&abs, &updated)
         .map_err(|e| classify_fs_error("save your change to this file", &abs, &e))?;
     invalidate_index_cache(&root);
@@ -616,7 +1317,12 @@ pub fn insert_element(
         file,
         line: line_of(&updated, offset),
         class_name: class,
-        tag_name: kind.to_string(),
+        tag_name: if is_astro_kind {
+            "div".to_string()
+        } else {
+            kind.to_string()
+        },
+        reselectable: !NON_VISUAL_ELEMENTS.contains(&kind),
     })
 }
 
@@ -670,6 +1376,7 @@ pub fn duplicate_element(
         // generated token alone — never a leading space (issue #318).
         class_name: format!("{} {token}", sig_class.trim()).trim().to_string(),
         tag_name: tag,
+        reselectable: true,
     })
 }
 
@@ -731,6 +1438,7 @@ pub fn paste_element(
             .trim()
             .to_string(),
         tag_name: tag,
+        reselectable: true,
     })
 }
 
@@ -884,6 +1592,7 @@ pub fn move_element(
         line: line_of(&updated, offset),
         class_name: String::new(),
         tag_name: source_tag,
+        reselectable: true,
     })
 }
 
@@ -1093,6 +1802,144 @@ mod tests {
         let img = render_template("img", "className", "x", "  ").unwrap();
         assert!(img.starts_with("<img className=\"x\"") && img.ends_with("/>"));
         assert!(render_template("marquee", "class", "x", "  ").is_none());
+        assert_eq!(
+            render_template("astro-conditional", "class", "x", "  ").unwrap(),
+            r#"{true && <div class="x">Content</div>}"#
+        );
+        assert_eq!(
+            render_template("astro-loop", "class", "x", "  ").unwrap(),
+            r#"{[1, 2, 3].map((item) => <div class="x">Item {item}</div>)}"#
+        );
+        assert_eq!(
+            render_template("astro-expression", "class", "x", "  ").unwrap(),
+            r#"<div class="x">{1 + 1}</div>"#
+        );
+        assert_eq!(
+            render_template("astro-fragment", "class", "x", "  ").unwrap(),
+            "<>\n  <div class=\"x\">Content</div>\n</>"
+        );
+    }
+
+    #[test]
+    fn insert_templates_cover_all_authorable_kinds_and_valid_contexts() {
+        for kind in ELEMENT_KINDS {
+            let template = render_template_for_target(
+                kind,
+                "class",
+                "ss-test",
+                "  ",
+                "",
+                "",
+                InsertPosition::Inside,
+            );
+            if *kind == "html" {
+                assert!(
+                    template.is_none(),
+                    "document root insertion is intentionally rejected"
+                );
+                continue;
+            }
+            let template = template.unwrap_or_else(|| panic!("missing template for {kind}"));
+            let expected_tag = if kind.starts_with("astro-") {
+                "div"
+            } else {
+                kind
+            };
+            assert!(
+                template.contains(&format!("<{expected_tag} ")),
+                "missing <{expected_tag}> markup for {kind}"
+            );
+        }
+
+        let picture_source = render_template_for_target(
+            "source",
+            "class",
+            "ss-source",
+            "  ",
+            "img",
+            "picture",
+            InsertPosition::Before,
+        )
+        .unwrap();
+        assert!(picture_source.starts_with("<source class=\"ss-source\""));
+        assert!(!picture_source.contains("<picture"));
+        assert!(render_template_for_target(
+            "source",
+            "class",
+            "ss-source",
+            "  ",
+            "video",
+            "",
+            InsertPosition::Inside,
+        )
+        .is_none());
+
+        assert!(validate_html_insert_context(
+            "base",
+            "<html><head><template><base href=\"./\" /></template></head></html>",
+            "head",
+        )
+        .is_err());
+        assert!(!source_has_tag(
+            "<html><head><script>const fake = '<base href=\"/\">';</script></head></html>",
+            "base",
+        ));
+        assert!(!source_has_tag(
+            "<script>const fake = '</scripture><base href=\"/\">';</script>",
+            "base",
+        ));
+        let table_cell = render_template_for_target(
+            "td",
+            "class",
+            "ss-cell",
+            "  ",
+            "table",
+            "main",
+            InsertPosition::Inside,
+        )
+        .unwrap();
+        assert!(table_cell.starts_with("<tbody><tr><td class=\"ss-cell\">"));
+        assert!(validate_html_insert_context("input", "<table></table>", "table").is_err());
+        assert!(validate_html_insert_context("td", "<table></table>", "table").is_ok());
+        assert!(validate_svg_insert_context("div", "svg").is_err());
+        assert!(validate_svg_insert_context("circle", "svg").is_ok());
+
+        let jsx_path = render_template_for_target(
+            "path",
+            "className",
+            "ss-path",
+            "  ",
+            "svg",
+            "main",
+            InsertPosition::Inside,
+        )
+        .unwrap();
+        assert!(jsx_path.contains("strokeWidth=\"4\""));
+        let html_path = render_template_for_target(
+            "path",
+            "class",
+            "ss-path",
+            "  ",
+            "svg",
+            "main",
+            InsertPosition::Inside,
+        )
+        .unwrap();
+        assert!(html_path.contains("stroke-width=\"4\""));
+
+        let picture = "<picture>\n  <img src=\"fallback.png\" alt=\"Fallback\" />\n</picture>";
+        let (image_start, image_end) =
+            picture_fallback_image_span(picture, 0, picture.len()).unwrap();
+        let (with_source, _) = splice_snippet(
+            picture,
+            image_start,
+            image_end,
+            InsertPosition::Before,
+            &picture_source,
+        )
+        .unwrap();
+        assert!(with_source.find("<source").unwrap() < with_source.find("<img").unwrap());
+        assert_eq!(with_source.matches("<picture").count(), 1);
     }
 
     #[test]
@@ -1268,6 +2115,7 @@ mod tests {
         ElementSignature {
             class_name: class_name.into(),
             tag_name: tag_name.into(),
+            parent_tag_name: None,
             text: Some(text.into()),
             ancestor_classes: Vec::new(),
             source_file: None,

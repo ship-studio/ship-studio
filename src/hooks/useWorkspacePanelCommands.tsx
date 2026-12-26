@@ -1,4 +1,4 @@
-import { VariablesIcon } from '@/components/icons';
+import { PlusIcon, VariablesIcon } from '@/components/icons';
 import { useCommands } from '../commands/useCommands';
 
 interface Params {
@@ -8,6 +8,9 @@ interface Params {
   toggleAgentPanelDocked: () => void;
   elementTreeDocked: boolean;
   toggleElementTreeDocked: () => void;
+  addPanelOpen: boolean;
+  addPanelAvailable: boolean;
+  toggleAddPanel: () => void;
   variablesPanelDocked: boolean;
   toggleVariablesPanelDocked: () => void;
   isWebProject: boolean;
@@ -25,6 +28,9 @@ export function useWorkspacePanelCommands({
   toggleAgentPanelDocked,
   elementTreeDocked,
   toggleElementTreeDocked,
+  addPanelOpen,
+  addPanelAvailable,
+  toggleAddPanel,
   variablesPanelDocked,
   toggleVariablesPanelDocked,
   isWebProject,
@@ -60,6 +66,15 @@ export function useWorkspacePanelCommands({
         run: toggleElementTreeDocked,
       },
       {
+        id: 'workspace.toggleAddPanel',
+        title: addPanelOpen ? 'Hide Add panel' : 'Show Add panel',
+        icon: <PlusIcon size={14} />,
+        category: 'action',
+        when: ({ kind }) => kind === 'project' && addPanelAvailable,
+        keywords: ['add', 'insert', 'element', 'elements', 'panel'],
+        run: toggleAddPanel,
+      },
+      {
         id: 'workspace.toggleVariablesPanelPin',
         title: variablesPanelDocked ? 'Float Variables panel' : 'Dock Variables panel',
         icon: <VariablesIcon size={14} />,
@@ -93,6 +108,9 @@ export function useWorkspacePanelCommands({
       toggleAgentPanelDocked,
       elementTreeDocked,
       toggleElementTreeDocked,
+      addPanelOpen,
+      addPanelAvailable,
+      toggleAddPanel,
       variablesPanelDocked,
       toggleVariablesPanelDocked,
       isWebProject,

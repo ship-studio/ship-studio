@@ -100,6 +100,7 @@ beforeEach(() => {
     line: 12,
     className: 'ss-p-ab12',
     tagName: 'p',
+    reselectable: true,
   });
   (duplicateElement as Fn).mockResolvedValue({
     file: 'src/pages/index.astro',

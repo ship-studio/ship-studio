@@ -54,9 +54,9 @@ describe('ElementToolbar', () => {
   });
 
   it('falls back to the tag name when no matching icon exists', () => {
-    const { container } = renderToolbar('article');
+    const { container } = renderToolbar('custom-card');
 
-    expect(container.querySelector('.ss-el-toolbar__tag')).toHaveTextContent('article');
+    expect(container.querySelector('.ss-el-toolbar__tag')).toHaveTextContent('custom-card');
     expect(container.querySelector('.ss-el-toolbar__tag-icon')).not.toBeInTheDocument();
   });
 });

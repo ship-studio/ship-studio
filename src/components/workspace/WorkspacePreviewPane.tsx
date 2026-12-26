@@ -82,6 +82,10 @@ export interface WorkspacePreviewPaneProps {
   variablesPanelPinned: boolean;
   toggleVariablesPanelPinned: () => void;
   closeVariablesPanel: () => void;
+  addPanelVisible?: boolean;
+  addPanelPinned?: boolean;
+  toggleAddPanelPinned?: () => void;
+  closeAddPanel?: () => void;
   pluginProject: PluginProjectData | null;
   pluginActions: PluginAppActions;
   pluginTheme: PluginThemeData;
@@ -158,6 +162,10 @@ export function WorkspacePreviewPane(props: WorkspacePreviewPaneProps) {
     variablesPanelPinned,
     toggleVariablesPanelPinned,
     closeVariablesPanel,
+    addPanelVisible = false,
+    addPanelPinned = false,
+    toggleAddPanelPinned = () => undefined,
+    closeAddPanel = () => undefined,
     pluginProject,
     pluginActions,
     pluginTheme,
@@ -255,6 +263,10 @@ export function WorkspacePreviewPane(props: WorkspacePreviewPaneProps) {
             variablesPanelPinned={variablesPanelPinned}
             onToggleVariablesPanelPin={toggleVariablesPanelPinned}
             onCloseVariablesPanel={closeVariablesPanel}
+            addPanelVisible={addPanelVisible}
+            addPanelPinned={addPanelPinned}
+            onToggleAddPanelPin={toggleAddPanelPinned}
+            onCloseAddPanel={closeAddPanel}
             previewPlugins={
               previewSlotPlugins.length > 0 ? (
                 <PluginSlot

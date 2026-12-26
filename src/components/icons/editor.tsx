@@ -37,6 +37,9 @@ import ElementHeadingSvg from '../../assets/icons/element-heading.svg?react';
 import ElementHeading1Svg from '../../assets/icons/element-heading1.svg?react';
 import ElementHeading2Svg from '../../assets/icons/element-heading2.svg?react';
 import ElementHeading3Svg from '../../assets/icons/element-heading3.svg?react';
+import ElementHeading6Svg from '../../assets/icons/element-heading6.svg?react';
+import ElementHeading5Svg from '../../assets/icons/element-heading5.svg?react';
+import ElementHeading4Svg from '../../assets/icons/element-heading4.svg?react';
 import ElementHeadSvg from '../../assets/icons/element-head.svg?react';
 import ElementKbdSvg from '../../assets/icons/element-kbd.svg?react';
 import ElementLinkSvg from '../../assets/icons/element-link.svg?react';
@@ -322,6 +325,28 @@ export const ElementHeading3Icon = createIcon(ElementHeading3Svg, {
   defaultSize: 16,
   strokeWidth: '1px',
 });
+export const ElementHeading4Icon = createIcon(ElementHeading4Svg, {
+  name: 'ElementHeading4Icon',
+  source: 'icons/element-heading4.svg',
+  kind: 'ui',
+  defaultSize: 16,
+  strokeWidth: '1px',
+});
+export const ElementHeading5Icon = createIcon(ElementHeading5Svg, {
+  name: 'ElementHeading5Icon',
+  source: 'icons/element-heading5.svg',
+  kind: 'ui',
+  defaultSize: 16,
+  strokeWidth: '1px',
+});
+export const ElementHeading6Icon = createIcon(ElementHeading6Svg, {
+  name: 'ElementHeading6Icon',
+  source: 'icons/element-heading6.svg',
+  kind: 'ui',
+  defaultSize: 16,
+  strokeWidth: '1px',
+});
+
 export const ElementHeadIcon = createIcon(ElementHeadSvg, {
   name: 'ElementHeadIcon',
   source: 'icons/element-head.svg',

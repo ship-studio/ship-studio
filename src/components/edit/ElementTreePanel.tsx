@@ -59,7 +59,9 @@ import { Tooltip } from '../primitives/Tooltip';
 import type { ElementTreeNode } from '../../hooks/useElementTree';
 import type { ElementSignature } from '../../lib/edit';
 import {
+  ELEMENT_KINDS,
   STRUCTURAL_ELEMENTS,
+  SVG_SHAPE_ELEMENTS,
   VOID_ELEMENTS,
   type ElementKind,
   type InsertPosition,
@@ -86,6 +88,18 @@ import {
 export interface TreeStructureActions {
   selectAndRun: (nodeId: number, action: () => void) => void;
   insert: (position: InsertPosition, kind: ElementKind) => void;
+  insertAtNode?: (
+    gestureId: string,
+    nodeId: number,
+    position: InsertPosition,
+    kind: ElementKind
+  ) => Promise<boolean>;
+  previewInsertAtNode?: (
+    gestureId: string,
+    nodeId: number | null,
+    position: InsertPosition | null,
+    kind: ElementKind
+  ) => Promise<string | null>;
   move?: (
     sourceNodeId: number,
     targetNodeId: number,
@@ -135,6 +149,21 @@ const TREE_INSIDE_ZONE_START = 0.35;
 const TREE_INSIDE_ZONE_END = 0.65;
 const TREE_INSIDE_HOLD_DELAY_MS = 500;
 const TREE_INSIDE_HOLD_FLASH_DURATION_MS = 150;
+interface ExternalAddDrop {
+  gestureId: string;
+  kind: ElementKind;
+  targetId: number;
+  position: InsertPosition;
+  markerId: number;
+  markerPosition: 'before' | 'after';
+  markerDepth: number;
+  invalidReason: string | null;
+}
+interface InsertPreviewState {
+  identity: string;
+  status: 'pending' | 'valid' | 'refused';
+  reason: string | null;
+}
 
 /** Map of node id → ancestor id chain, for auto-expanding to a selection. */
 function buildAncestors(root: ElementTreeNode): Map<number, number[]> {
@@ -221,6 +250,41 @@ export function treePlacementForTarget(
   if (ratio < TREE_INSIDE_ZONE_START) return 'before';
   if (ratio > TREE_INSIDE_ZONE_END) return 'after';
   return 'inside';
+}
+
+/** Move an after-drop to an ancestor when the pointer is left of this row's
+ * indentation. This makes the bottom of an expanded branch offer both the
+ * child-level and parent-level sibling gaps without adding another marker. */
+export function depthAwareAfterTargetIndex(
+  rows: readonly ElementTreeRow[],
+  targetIndex: number,
+  clientX: number,
+  rowLeft: number
+): number {
+  let index = targetIndex;
+  while (index >= 0) {
+    const row = rows[index];
+    if (!row || row.parentId == null) break;
+    // Matches the row's visual indent: --size-icon-sm (14px) + --spacing-xs (4px).
+    const indentStart = rowLeft + row.depth * 18 + 4;
+    if (clientX >= indentStart) break;
+    const parentIndex = rows.findIndex((candidate) => candidate.node.id === row.parentId);
+    if (parentIndex < 0) break;
+    // The ancestor's after-gap is only at this boundary when no visible row
+    // after the hovered one remains inside that ancestor's subtree.
+    const nextRow = rows[index + 1];
+    const nextIsDescendant = (candidate: ElementTreeRow): boolean => {
+      let parentId = candidate.parentId;
+      while (parentId != null) {
+        if (parentId === row.parentId) return true;
+        parentId = rows.find((entry) => entry.node.id === parentId)?.parentId ?? null;
+      }
+      return false;
+    };
+    if (nextRow && nextIsDescendant(nextRow)) break;
+    index = parentIndex;
+  }
+  return index;
 }
 
 function TreeSortableRows({
@@ -410,6 +474,10 @@ export function ElementTreePanel({
     onViewChange?.(next);
   };
   const bodyRef = useRef<HTMLDivElement>(null);
+  const [externalAddDrop, setExternalAddDrop] = useState<ExternalAddDrop | null>(null);
+  const [insertPreview, setInsertPreview] = useState<InsertPreviewState | null>(null);
+  const insertPreviewIdentity = useRef<string | null>(null);
+  const insertPreviewGeneration = useRef(0);
   const visibleView = structure ? view : 'visual';
   const affectedSet = useMemo(() => new Set(affectedIds), [affectedIds]);
 
@@ -568,6 +636,225 @@ export function ElementTreePanel({
     if (tree) walk(tree);
     return out;
   }, [tree]);
+  const resolveExternalAddDrop = useCallback(
+    (
+      clientX: number,
+      clientY: number,
+      gestureId: string,
+      kind: ElementKind
+    ): ExternalAddDrop | null => {
+      const hit = document.elementFromPoint?.(clientX, clientY) ?? null;
+      if (!(hit instanceof Element) || !bodyRef.current?.contains(hit)) return null;
+      const rowElement = hit?.closest<HTMLElement>('[data-tree-id]');
+      const sortable = hit?.closest<HTMLElement>('[data-drag-sort-item]');
+      let targetId = Number(rowElement?.dataset.treeId ?? sortable?.dataset.dragSortId);
+      const targetRectElement = rowElement ?? sortable;
+      let target = nodeById.get(targetId);
+      let targetRowIndex = visibleRows.findIndex((row) => row.node.id === targetId);
+      let targetRow = visibleRows[targetRowIndex];
+      if (!kind || !targetRectElement || !target || !targetRow || !structure?.insertAtNode)
+        return null;
+
+      let position = treePlacementForTarget(
+        { id: targetId, group: 'elements', rect: targetRectElement.getBoundingClientRect() },
+        { x: clientX, y: clientY },
+        'vertical'
+      ) as InsertPosition;
+      if (position === 'after') {
+        targetRowIndex = depthAwareAfterTargetIndex(
+          visibleRows,
+          targetRowIndex,
+          clientX,
+          targetRectElement.getBoundingClientRect().left
+        );
+        targetRow = visibleRows[targetRowIndex];
+        if (!targetRow) return null;
+        targetId = targetRow.node.id;
+        target = nodeById.get(targetId);
+        if (!target) return null;
+      }
+      let invalidReason: string | null = null;
+      const parentTag = targetRow.parentId == null ? null : nodeById.get(targetRow.parentId)?.tag;
+
+      if (
+        kind === 'source' &&
+        (target.tag === 'video' ||
+          target.tag === 'audio' ||
+          parentTag === 'video' ||
+          parentTag === 'audio')
+      ) {
+        invalidReason = 'Source elements can only be added to a picture element.';
+      } else if (kind === 'source' && target.tag === 'img' && parentTag === 'picture') {
+        position = 'before';
+      } else if (STRUCTURAL_ELEMENTS.has(target.tag) && position !== 'inside') {
+        position = 'inside';
+      } else if (
+        position === 'inside' &&
+        (VOID_ELEMENTS.has(target.tag) || SVG_SHAPE_ELEMENTS.has(target.tag))
+      ) {
+        position = 'after';
+      } else if (
+        position === 'inside' &&
+        ((kind === 'li' && target.tag === 'li') || (kind === 'summary' && target.tag === 'summary'))
+      ) {
+        position = 'after';
+      }
+
+      let markerIndex = targetRowIndex;
+      if (position !== 'before') {
+        for (let index = targetRowIndex + 1; index < visibleRows.length; index += 1) {
+          if (!ancestors?.get(visibleRows[index].node.id)?.includes(targetId)) break;
+          markerIndex = index;
+        }
+      }
+      const markerRow = visibleRows[markerIndex];
+      if (!markerRow) return null;
+      return {
+        gestureId,
+        kind,
+        targetId,
+        position,
+        markerId: markerRow.node.id,
+        markerPosition: position === 'before' ? 'before' : 'after',
+        markerDepth: position === 'inside' ? targetRow.depth + 1 : targetRow.depth,
+        invalidReason,
+      };
+    },
+    [ancestors, nodeById, structure, visibleRows]
+  );
+  const clearInsertPreview = useCallback(
+    (gestureId?: string, kind?: ElementKind) => {
+      insertPreviewGeneration.current += 1;
+      const hadPreview = insertPreviewIdentity.current !== null;
+      insertPreviewIdentity.current = null;
+      setInsertPreview(null);
+      if (hadPreview && gestureId && kind) {
+        void structure?.previewInsertAtNode?.(gestureId, null, null, kind);
+      }
+    },
+    [structure]
+  );
+  const updateInsertPreview = useCallback(
+    (drop: ExternalAddDrop | null, gestureId: string, kind: ElementKind) => {
+      const identity = drop ? `${gestureId}|${kind}|${drop.targetId}|${drop.position}` : null;
+      if (insertPreviewIdentity.current === identity) return;
+      insertPreviewGeneration.current += 1;
+      const generation = insertPreviewGeneration.current;
+      insertPreviewIdentity.current = identity;
+      if (!identity || !drop) {
+        setInsertPreview(null);
+        void structure?.previewInsertAtNode?.(gestureId, null, null, kind);
+        return;
+      }
+      if (drop.invalidReason) {
+        setInsertPreview({ identity, status: 'refused', reason: drop.invalidReason });
+        void structure?.previewInsertAtNode?.(gestureId, null, null, kind);
+        return;
+      }
+      if (!structure?.previewInsertAtNode) {
+        setInsertPreview(null);
+        return;
+      }
+      setInsertPreview({ identity, status: 'pending', reason: null });
+      void structure.previewInsertAtNode(gestureId, drop.targetId, drop.position, kind).then(
+        (reason) => {
+          if (insertPreviewGeneration.current !== generation) return;
+          setInsertPreview({
+            identity,
+            status: reason ? 'refused' : 'valid',
+            reason,
+          });
+        },
+        () => {
+          if (insertPreviewGeneration.current !== generation) return;
+          setInsertPreview({
+            identity,
+            status: 'refused',
+            reason: 'This element cannot be inserted at this location.',
+          });
+        }
+      );
+    },
+    [structure]
+  );
+  const handleAddPointerDrag = useCallback(
+    (event: Event) => {
+      const detail = (
+        event as CustomEvent<{
+          phase?: 'start' | 'move' | 'drop' | 'cancel';
+          gestureId?: string;
+          kind?: ElementKind;
+          clientX?: number;
+          clientY?: number;
+        }>
+      ).detail;
+      if (
+        !detail ||
+        !detail.phase ||
+        !detail.gestureId ||
+        !detail.kind ||
+        !ELEMENT_KINDS.some((entry) => entry.kind === detail.kind) ||
+        typeof detail.clientX !== 'number' ||
+        typeof detail.clientY !== 'number'
+      ) {
+        return;
+      }
+      if (detail.phase === 'start' || detail.phase === 'cancel') {
+        setExternalAddDrop(null);
+        clearInsertPreview(detail.gestureId, detail.kind);
+        return;
+      }
+      const drop = resolveExternalAddDrop(
+        detail.clientX,
+        detail.clientY,
+        detail.gestureId,
+        detail.kind
+      );
+      if (detail.phase === 'move') {
+        updateInsertPreview(drop, detail.gestureId, detail.kind);
+        setExternalAddDrop((current) =>
+          current &&
+          current.gestureId === drop?.gestureId &&
+          current.kind === drop?.kind &&
+          current.targetId === drop?.targetId &&
+          current.position === drop?.position &&
+          current.markerId === drop?.markerId &&
+          current.markerPosition === drop?.markerPosition &&
+          current.markerDepth === drop?.markerDepth &&
+          current.invalidReason === drop?.invalidReason
+            ? current
+            : drop
+        );
+        return;
+      }
+
+      setExternalAddDrop(null);
+      clearInsertPreview(detail.gestureId, detail.kind);
+      if (!drop) {
+        const bodyRect = bodyRef.current?.getBoundingClientRect();
+        if (
+          bodyRect &&
+          detail.clientX >= bodyRect.left &&
+          detail.clientX <= bodyRect.right &&
+          detail.clientY >= bodyRect.top &&
+          detail.clientY <= bodyRect.bottom
+        ) {
+          showToast('Drop the element onto a visible row in the Elements tree.', 'info');
+        }
+        return;
+      }
+      if (drop.invalidReason) {
+        showToast(drop.invalidReason, 'info');
+        return;
+      }
+      void structure?.insertAtNode?.(detail.gestureId, drop.targetId, drop.position, detail.kind);
+    },
+    [clearInsertPreview, resolveExternalAddDrop, showToast, structure, updateInsertPreview]
+  );
+  useEffect(() => {
+    window.addEventListener('ss:add-panel-pointer-drag', handleAddPointerDrag);
+    return () => window.removeEventListener('ss:add-panel-pointer-drag', handleAddPointerDrag);
+  }, [handleAddPointerDrag]);
   const projectTreeOrder = useCallback(
     (
       order: readonly (string | number)[],
@@ -682,7 +969,13 @@ export function ElementTreePanel({
     const isCollapsed = hasChildren && !isExpanded(node.id, depth);
     const rowClassName = `ss-tree-row${isSelected ? ' selected' : ''}${
       isHovered ? ' hovered' : ''
-    }${isAffected ? ' affected' : ''}`;
+    }${isAffected ? ' affected' : ''}${
+      externalAddDrop?.targetId === node.id &&
+      externalAddDrop.position === 'inside' &&
+      !externalAddDrop.invalidReason
+        ? ' ss-add-drop-inside'
+        : ''
+    }`;
     return (
       <div key={node.id} className="ss-tree-node">
         <div
@@ -731,7 +1024,30 @@ export function ElementTreePanel({
       (clipboardSourceNodeId != null && ancestors?.get(node.id)?.includes(clipboardSourceNodeId));
     const rowClassName = `ss-tree-row${isSelected ? ' selected' : ''}${
       isHovered ? ' hovered' : ''
-    }${isAffected ? ' affected' : ''}`;
+    }${isAffected ? ' affected' : ''}${
+      externalAddDrop?.targetId === node.id &&
+      externalAddDrop.position === 'inside' &&
+      !externalAddDrop.invalidReason &&
+      !(
+        insertPreview?.identity ===
+          `${externalAddDrop.gestureId}|${externalAddDrop.kind}|${externalAddDrop.targetId}|${externalAddDrop.position}` &&
+        (insertPreview.status === 'pending' || insertPreview.status === 'refused')
+      )
+        ? ' ss-add-drop-inside'
+        : ''
+    }`;
+    const candidateIdentity = externalAddDrop
+      ? `${externalAddDrop.gestureId}|${externalAddDrop.kind}|${externalAddDrop.targetId}|${externalAddDrop.position}`
+      : null;
+    const markerPreview = insertPreview?.identity === candidateIdentity ? insertPreview : null;
+    const externalMarker =
+      externalAddDrop?.markerId === node.id && externalAddDrop.position !== 'inside'
+        ? externalAddDrop
+        : null;
+    const markerPending = externalMarker && markerPreview?.status === 'pending';
+    const markerRefusal = markerPreview?.status === 'refused' ? markerPreview.reason : null;
+    const refusalHere =
+      externalMarker || externalAddDrop?.targetId === node.id ? markerRefusal : null;
     const rowContent = (
       <ContextMenu>
         <ContextMenuTrigger
@@ -841,9 +1157,23 @@ export function ElementTreePanel({
         activation="item"
         disabled={STRUCTURAL_ELEMENTS.has(node.tag)}
         showTargetIndicator
+        className={
+          externalMarker
+            ? `is-target${externalMarker.invalidReason || markerRefusal ? ' is-invalid-target' : ''}`
+            : undefined
+        }
+        {...(externalMarker &&
+          !markerPending && {
+            'data-drag-sort-target-indicator': 'true',
+            'data-drag-sort-axis': 'vertical',
+            'data-drag-sort-placement': externalMarker.markerPosition,
+            'data-drag-sort-invalid':
+              externalMarker.invalidReason || markerRefusal ? 'true' : undefined,
+          })}
+        title={refusalHere ?? undefined}
         style={
           {
-            '--drag-sort-tree-depth': depth,
+            '--drag-sort-tree-depth': externalMarker?.markerDepth ?? depth,
             '--element-tree-depth': depth,
           } as CSSProperties
         }
@@ -1079,7 +1409,11 @@ export function ElementTreePanel({
         <>
           <InsertMenu
             anchor={insertFor?.anchor ?? null}
-            insideDisabled={insertFor ? VOID_ELEMENTS.has(insertFor.tag) : false}
+            insideDisabled={
+              insertFor
+                ? VOID_ELEMENTS.has(insertFor.tag) || SVG_SHAPE_ELEMENTS.has(insertFor.tag)
+                : false
+            }
             outsideDisabled={insertFor ? STRUCTURAL_ELEMENTS.has(insertFor.tag) : false}
             onInsert={(position, kind) => {
               if (!insertFor) return;

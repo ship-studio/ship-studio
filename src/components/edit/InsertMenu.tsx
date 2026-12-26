@@ -8,7 +8,11 @@
 
 import { useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ELEMENT_KINDS, type ElementKind, type InsertPosition } from '../../lib/edit-structure';
+import {
+  QUICK_INSERT_ELEMENT_KINDS,
+  type ElementKind,
+  type InsertPosition,
+} from '../../lib/edit-structure';
 import { Button } from '../primitives/Button';
 import { Tabs, TabsList, TabsTab } from '../primitives/Tabs';
 import { ELEMENT_ICONS } from './element-icons';
@@ -111,13 +115,13 @@ export function InsertMenu({ anchor, insideDisabled, outsideDisabled, onInsert, 
       onKeyDown={(e) => {
         if (e.key === 'ArrowDown') {
           e.preventDefault();
-          setActive((a) => Math.min(a + 1, ELEMENT_KINDS.length - 1));
+          setActive((a) => Math.min(a + 1, QUICK_INSERT_ELEMENT_KINDS.length - 1));
         } else if (e.key === 'ArrowUp') {
           e.preventDefault();
           setActive((a) => Math.max(a - 1, 0));
         } else if (e.key === 'Enter') {
           e.preventDefault();
-          const row = ELEMENT_KINDS[active];
+          const row = QUICK_INSERT_ELEMENT_KINDS[active];
           if (row) pick(row.kind);
         } else if (e.key === 'Escape') {
           e.preventDefault();
@@ -159,7 +163,7 @@ export function InsertMenu({ anchor, insideDisabled, outsideDisabled, onInsert, 
         aria-activedescendant={optionId(active)}
         tabIndex={0}
       >
-        {ELEMENT_KINDS.map((row, i) => {
+        {QUICK_INSERT_ELEMENT_KINDS.map((row, i) => {
           return (
             <Button
               key={row.kind}
@@ -173,7 +177,7 @@ export function InsertMenu({ anchor, insideDisabled, outsideDisabled, onInsert, 
               onMouseDown={(e) => e.preventDefault()}
               onMouseEnter={() => setActive(i)}
               onClick={() => pick(row.kind)}
-              leftIcon={ELEMENT_ICONS[row.kind]}
+              leftIcon={ELEMENT_ICONS[row.kind] ?? ELEMENT_ICONS.div}
             >
               <span className="ss-insert-menu__label">{row.label}</span>
               <code className="ss-insert-menu__tag">{`<${row.kind}>`}</code>

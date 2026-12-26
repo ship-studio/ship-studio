@@ -11,11 +11,15 @@ import { ChevronIcon } from '@/components/icons';
 export function PropSection({
   title,
   defaultOpen,
+  isOpen,
+  onOpenChange,
   sectionId,
   children,
 }: {
   title: string;
   defaultOpen: boolean;
+  isOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
   sectionId?: string;
   children: ReactNode;
 }) {
@@ -26,9 +30,22 @@ export function PropSection({
   return (
     <details
       className={`ss-edit-panel__section${sectionId ? ` ss-edit-panel__section--${sectionId}` : ''}`}
-      open={defaultOpen}
+      open={isOpen ?? defaultOpen}
+      onToggle={(event) => {
+        if (isOpen === undefined) onOpenChange?.(event.currentTarget.open);
+      }}
     >
-      <summary className="ss-edit-panel__section-head">
+      <summary
+        className="ss-edit-panel__section-head"
+        onClick={
+          isOpen === undefined
+            ? undefined
+            : (event) => {
+                event.preventDefault();
+                onOpenChange?.(!isOpen);
+              }
+        }
+      >
         <span className="ss-edit-panel__section-row">
           <span className="ss-edit-panel__section-title">{title}</span>
           <ChevronIcon className="ss-edit-panel__section-chevron" />

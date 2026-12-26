@@ -16,7 +16,7 @@
 export const LAYOUT_VERSION = 2 as const;
 
 /** A panel that can be arranged. Preview is the unstackable centre surface. */
-export type PanelId = 'agent' | 'navigator' | 'variables' | 'editor' | 'team';
+export type PanelId = 'agent' | 'navigator' | 'variables' | 'add' | 'editor' | 'team';
 
 export const PREVIEW = 'preview' as const;
 
@@ -83,6 +83,7 @@ export const PANEL_META: Record<PanelId, PanelMeta> = {
     defaultWidth: 240,
     minHeight: 160,
   },
+  add: { label: 'Add', minWidth: 180, maxWidth: 480, defaultWidth: 240, minHeight: 160 },
   editor: { label: 'Edit', minWidth: 220, maxWidth: 560, defaultWidth: 300, minHeight: 180 },
   team: { label: 'Team', minWidth: 320, maxWidth: 720, defaultWidth: 420, minHeight: 240 },
 };
@@ -110,6 +111,7 @@ export const DEFAULT_LAYOUT: WorkspaceLayout = {
     { kind: 'panels', panels: [{ panel: 'agent', weight: 1 }] },
     { kind: 'panels', panels: [{ panel: 'variables', weight: 1 }] },
     { kind: 'panels', panels: [{ panel: 'navigator', weight: 1 }] },
+    { kind: 'panels', panels: [{ panel: 'add', weight: 1 }] },
     { kind: 'preview' },
     { kind: 'panels', panels: [{ panel: 'editor', weight: 1 }] },
   ],
@@ -858,6 +860,7 @@ export function layoutFromLegacyPreferences(prefs: LegacyPanelPreferences): Work
     agent: prefs.agentPinned,
     navigator: prefs.navigatorPinned,
     variables: prefs.variablesPinned,
+    add: false,
     editor: prefs.editorPinned,
     team: prefs.teamPinned,
   };
