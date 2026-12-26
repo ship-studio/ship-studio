@@ -439,10 +439,7 @@ pub struct WorkflowView {
 }
 
 /// Every workflow in every known project, with its schedule and history.
-#[tauri::command]
-#[tracing::instrument]
-pub async fn list_all_workflows() -> Result<Vec<WorkflowView>, CommandError> {
-    let state = super::state::load_state();
+pub(super) fn workflow_views(state: &super::state::WorkflowsState) -> Vec<WorkflowView> {
     let running = super::runs::running_since_map();
     let now = super::state::now_ms();
 
@@ -479,7 +476,14 @@ pub async fn list_all_workflows() -> Result<Vec<WorkflowView>, CommandError> {
     });
     let listed: Vec<Workflow> = views.iter().map(|v| v.workflow.clone()).collect();
     report_file_changes(&listed);
-    Ok(views)
+    views
+}
+
+/// Every workflow in every known project, with its schedule and history.
+#[tauri::command]
+#[tracing::instrument]
+pub async fn list_all_workflows() -> Result<Vec<WorkflowView>, CommandError> {
+    Ok(workflow_views(&super::state::load_state()))
 }
 
 /// Create or overwrite a workflow file.

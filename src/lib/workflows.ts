@@ -165,6 +165,12 @@ export interface InboxItem {
   runId: string;
 }
 
+/** Workflows and Inbox items from one backend state read. */
+export interface WorkflowsSnapshot {
+  workflows: Workflow[];
+  inbox: InboxItem[];
+}
+
 /* -------------------------------------------------------------- formatting */
 
 const EVENT_LABELS: Record<WorkflowEvent, string> = {
