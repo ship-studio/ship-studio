@@ -41,6 +41,15 @@
   max-height: none;
 }
 
+/* Linked workspace mode can dock a panel whose saved layout says floating.
+   In that projection, the dockable surface owns the frame, so remove the
+   standalone edit-panel shell only while Variables is actually docked. */
+.dockable-panel__surface--docked > .ss-variables-panel {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
 .ss-variables-panel .ss-edit-panel__body {
   padding: 0;
   gap: 0;
