@@ -24,6 +24,7 @@
     "tauri:dev": "tauri dev",
     "test": "vitest",
     "test:run": "vitest run",
+    "test:changed": "vitest run --changed HEAD",
     "test:watch": "vitest --watch",
     "test:ui": "vitest --ui",
     "test:coverage": "vitest run --coverage",

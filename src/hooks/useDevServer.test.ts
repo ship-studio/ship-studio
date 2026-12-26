@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 import { useDevServer, filterProbeChunk, isProbeLine } from './useDevServer';
 
@@ -58,6 +58,10 @@ vi.mock('../lib/logger', () => ({
 }));
 
 describe('useDevServer', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   beforeEach(async () => {
     vi.clearAllMocks();
     // Clear call history, then re-apply defaults for mocks used by most tests.
@@ -725,8 +729,11 @@ describe('useDevServer', () => {
       });
       expect(result.current.devServerUnexpectedExit).not.toBeNull();
 
+      vi.useFakeTimers();
       await act(async () => {
-        await result.current.handleRestartDevServer('/path/to/project');
+        const restart = result.current.handleRestartDevServer('/path/to/project');
+        await vi.advanceTimersByTimeAsync(500);
+        await restart;
       });
       expect(result.current.devServerUnexpectedExit).toBeNull();
       expect(result.current.isServerRunning('/path/to/project')).toBe(true);

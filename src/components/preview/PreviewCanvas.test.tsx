@@ -236,12 +236,18 @@ describe('PreviewCanvas', () => {
   it('shows itself anyway if a frame never reports', async () => {
     // A page that fails to load must not be able to hold the whole canvas
     // blank. Visibly wrong beats empty.
-    const { container } = renderCanvas();
-    const surface = container.querySelector<HTMLElement>('.preview-canvas-root')!;
-    expect(surface.className).toContain('is-measuring');
-    await waitFor(() => expect(surface.className).not.toContain('is-measuring'), {
-      timeout: 5000,
-    });
+    vi.useFakeTimers();
+    try {
+      const { container } = renderCanvas();
+      const surface = container.querySelector<HTMLElement>('.preview-canvas-root')!;
+      expect(surface.className).toContain('is-measuring');
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+      expect(surface.className).not.toContain('is-measuring');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   const panALittle = async (container: HTMLElement) => {

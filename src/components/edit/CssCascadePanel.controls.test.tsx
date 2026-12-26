@@ -365,16 +365,17 @@ describe('CssCascadePanel controls', () => {
       [rowKey(newDraft)]: { items: [] },
     };
     renderPanel(rows, bodies);
+    const panel = screen.getByTestId('css-cascade-panel');
+    const toolbar = within(screen.getByRole('group', { name: 'CSS cascade controls' }));
 
-    fireEvent.click(screen.getByRole('button', { name: 'Collapse media query' }));
+    fireEvent.click(within(panel).getByRole('button', { name: 'Collapse media query' }));
     addIncompleteMediaSelector('.hero-draft');
-    fireEvent.click(screen.getByRole('button', { name: 'Search CSS rules' }));
+    fireEvent.click(toolbar.getByRole('button', { name: 'Search CSS rules' }));
     const search = screen.getByRole('searchbox', {
       name: 'Search CSS selectors, properties, and values',
     });
 
     fireEvent.change(search, { target: { value: 'font-family' } });
-    const panel = screen.getByTestId('css-cascade-panel');
     const getRootCard = () => selectorCard(panel, '.hero');
     expect(within(getRootCard()).getByText('font-family')).toBeInTheDocument();
     expect(within(getRootCard()).queryByText('display')).not.toBeInTheDocument();
@@ -386,7 +387,7 @@ describe('CssCascadePanel controls', () => {
     expect(selectorCard(panel, '.hero-new')).toBeInTheDocument();
     expect(getRootCard().querySelector('[data-testid="cascade-card"]')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Collapse all CSS selector cards' }));
+    fireEvent.click(toolbar.getByRole('button', { name: 'Collapse all CSS selector cards' }));
     const fileGroup = panel.querySelector<HTMLElement>('[data-source-file="src/styles.css"]');
     if (!fileGroup) throw new Error('Expected the resolved stylesheet group');
     expect(fileGroup).not.toHaveClass('is-collapsed');
@@ -408,8 +409,8 @@ describe('CssCascadePanel controls', () => {
     );
     expect(selectorCard(panel, '.hero-draft')).toHaveClass('is-collapsed');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Collapse all CSS selector cards' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Expand all CSS selector cards' }));
+    fireEvent.click(toolbar.getByRole('button', { name: 'Collapse all CSS selector cards' }));
+    fireEvent.click(toolbar.getByRole('button', { name: 'Expand all CSS selector cards' }));
     expect(getRootCard()).not.toHaveClass('is-collapsed');
     expect(getNestedCard()).not.toHaveClass('is-collapsed');
     expect(selectorCard(panel, '.hero-readonly')).not.toHaveClass('is-collapsed');
@@ -417,7 +418,7 @@ describe('CssCascadePanel controls', () => {
     expect(draftMediaGroup(panel)).not.toHaveClass('is-collapsed');
     expect(selectorCard(panel, '.hero-draft')).not.toHaveClass('is-collapsed');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Clear CSS search' }));
+    fireEvent.click(screen.getByLabelText('Clear CSS search'));
 
     const mediaGroup = Array.from(
       panel.querySelectorAll<HTMLElement>('[data-testid="media-query-group"]')
@@ -547,6 +548,7 @@ describe('CssCascadePanel controls', () => {
     const onAddSelector = vi.fn();
     const view = render(panelElement(rows, bodies, 'hero', onAddSelector));
     const panel = screen.getByTestId('css-cascade-panel');
+    const toolbar = within(screen.getByRole('group', { name: 'CSS cascade controls' }));
     const expectedSelectors = (order: 'newest-top' | 'newest-bottom') =>
       orderCascadeRowsForDisplay(rows, order).map((row) => row.selector ?? 'element.style');
     const sourceRunKeys = () =>
@@ -557,14 +559,14 @@ describe('CssCascadePanel controls', () => {
 
     expect(renderedRowSelectors(panel)).toEqual(expectedSelectors('newest-top'));
     fireEvent.click(
-      screen.getByRole('button', {
+      toolbar.getByRole('button', {
         name: 'CSS rule order: newest at top. Change to newest at bottom',
       })
     );
     expect(renderedRowSelectors(panel)).toEqual(expectedSelectors('newest-bottom'));
     expect(sourceRunKeys()).toEqual(newestTopSourceRunKeys);
     fireEvent.click(
-      screen.getByRole('button', {
+      toolbar.getByRole('button', {
         name: 'CSS rule order: newest at bottom. Change to newest at top',
       })
     );
@@ -708,7 +710,7 @@ describe('CssCascadePanel controls', () => {
     expect(reselectedAmbiguousGroups[1]).not.toHaveClass('is-collapsed');
     expect(reselectedAmbiguousGroups[2]).toHaveClass('is-collapsed');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Collapse all CSS selector cards' }));
+    fireEvent.click(toolbar.getByRole('button', { name: 'Collapse all CSS selector cards' }));
     expect(
       reselectedComponentGroups.every((group) => group.classList.contains('is-collapsed'))
     ).toBe(true);
@@ -717,7 +719,7 @@ describe('CssCascadePanel controls', () => {
     expect(reselectedAmbiguousGroups[2]).toHaveClass('is-collapsed');
     expect(pageGroups.every((group) => !group.classList.contains('is-collapsed'))).toBe(true);
     expect(selectorCard(panel, '.page-card')).toHaveClass('is-collapsed');
-    fireEvent.click(screen.getByRole('button', { name: 'Expand all CSS selector cards' }));
+    fireEvent.click(toolbar.getByRole('button', { name: 'Expand all CSS selector cards' }));
     expect(
       reselectedComponentGroups.every((group) => group.classList.contains('is-collapsed'))
     ).toBe(true);
@@ -727,7 +729,7 @@ describe('CssCascadePanel controls', () => {
     expect(pageGroups.every((group) => !group.classList.contains('is-collapsed'))).toBe(true);
     expect(selectorCard(panel, '.page-card')).not.toHaveClass('is-collapsed');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Search CSS rules' }));
+    fireEvent.click(toolbar.getByRole('button', { name: 'Search CSS rules' }));
     const search = screen.getByRole('searchbox', {
       name: 'Search CSS selectors, properties, and values',
     });
@@ -739,12 +741,12 @@ describe('CssCascadePanel controls', () => {
     expect(paddingSourceGroups[0]).not.toHaveClass('is-collapsed');
     expect(selectorCard(panel, '.card')).toBeInTheDocument();
     expect(panel.querySelector(`[data-source-file="${pageFile}"]`)).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Collapse all CSS selector cards' }));
+    fireEvent.click(toolbar.getByRole('button', { name: 'Collapse all CSS selector cards' }));
     expect(paddingSourceGroups[0]).not.toHaveClass('is-collapsed');
-    fireEvent.click(screen.getByRole('button', { name: 'Expand all CSS selector cards' }));
+    fireEvent.click(toolbar.getByRole('button', { name: 'Expand all CSS selector cards' }));
     expect(paddingSourceGroups[0]).not.toHaveClass('is-collapsed');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Clear CSS search' }));
+    fireEvent.click(screen.getByLabelText('Clear CSS search'));
     fireEvent.change(search, { target: { value: pageFile } });
     const pageSearchResults = Array.from(
       panel.querySelectorAll<HTMLElement>('[data-testid="cascade-source-group"]')
@@ -756,7 +758,7 @@ describe('CssCascadePanel controls', () => {
     expect(selectorCard(panel, '.page-card-responsive')).toBeInTheDocument();
     expect(panel.querySelector(`[data-source-file="${componentFile}"]`)).toBeNull();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Clear CSS search' }));
+    fireEvent.click(screen.getByLabelText('Clear CSS search'));
     fireEvent.change(search, { target: { value: '/project/src/two.css' } });
     const ambiguousSearchResults = Array.from(
       panel.querySelectorAll<HTMLElement>('[data-testid="cascade-source-group"]')
@@ -773,7 +775,7 @@ describe('CssCascadePanel controls', () => {
     expect(selectorCard(panel, '.ambiguous-responsive')).toBeInTheDocument();
     expect(selectorCard(panel, '.ambiguous-recurring')).toBeInTheDocument();
     expect(panel.textContent).not.toContain('.different-ambiguous');
-    fireEvent.click(screen.getByRole('button', { name: 'Collapse all CSS selector cards' }));
+    fireEvent.click(toolbar.getByRole('button', { name: 'Collapse all CSS selector cards' }));
     expect(ambiguousSearchResults.every((group) => !group.classList.contains('is-collapsed'))).toBe(
       true
     );
