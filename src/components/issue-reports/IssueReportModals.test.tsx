@@ -68,15 +68,18 @@ function mockReportCommands({
   status = { enabled: false, configured: false, reason: 'development_build', receipts: [] },
   context = reportContext,
   submit,
+  onStatusRead,
 }: {
   login?: string | Error;
   status?: unknown;
   context?: IssueReportContext | Promise<IssueReportContext>;
   submit?: (args: Record<string, unknown>) => unknown;
+  onStatusRead?: () => void;
 } = {}) {
   mockIPC((command, args) => {
     if (command === 'get_issue_report_context') return context;
     if (command === 'get_automatic_report_status') {
+      onStatusRead?.();
       if (status instanceof Error) throw status;
       return status;
     }
@@ -133,6 +136,7 @@ describe('IssueReportModals', () => {
   });
 
   it('keeps security reports private and shows accepted receipts as soon as the bug form opens', async () => {
+    const readStatus = vi.fn();
     const recentReceipt = {
       timestamp: new Date().toISOString(),
       kind: 'crash',
@@ -147,10 +151,12 @@ describe('IssueReportModals', () => {
         reason: null,
         receipts: [acceptedReceipt, recentReceipt],
       },
+      onStatusRead: readStatus,
     });
     renderReport();
 
     await openBugForm();
+    expect(readStatus).toHaveBeenCalledTimes(1);
     const reports = screen.getByRole('region', { name: 'Recent app reports' });
     expect(reports).toHaveTextContent(/Latest confirmed crash receipt/);
     const details = within(reports).getByRole('button', { name: 'Details' });
