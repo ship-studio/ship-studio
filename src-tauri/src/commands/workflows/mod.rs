@@ -40,7 +40,27 @@ pub use runs::*;
 pub use skill::*;
 pub use state::*;
 
+use crate::errors::CommandError;
 use serde::{Deserialize, Serialize};
+
+/// Workflows and findings loaded from one shared state snapshot.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowsSnapshot {
+    pub workflows: Vec<WorkflowView>,
+    pub inbox: Vec<InboxItem>,
+}
+
+/// Load the Workflows and Inbox views from the same state file read.
+#[tauri::command]
+#[tracing::instrument]
+pub async fn list_workflows_snapshot() -> Result<WorkflowsSnapshot, CommandError> {
+    let state = state::load_state();
+    Ok(WorkflowsSnapshot {
+        workflows: files::workflow_views(&state),
+        inbox: state::sorted_inbox_items(state.inbox),
+    })
+}
 
 /// How severe a finding is. Drives colour, sort order, and the delivery floor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

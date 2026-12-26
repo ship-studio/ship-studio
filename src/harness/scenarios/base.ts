@@ -148,6 +148,7 @@ export const baseCommands: CommandMap = {
   // ---- workflows & inbox --------------------------------------------------
   list_all_workflows: [],
   list_inbox_items: [],
+  list_workflows_snapshot: { workflows: [], inbox: [] },
 
   // ---- surfaces reachable from anywhere -----------------------------------
   // These live in the base layer, not the workspace layer: Help, Skills, MCP

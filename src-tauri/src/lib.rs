@@ -544,6 +544,7 @@ pub fn run() {
             commands::projects::list_projects,
             // Workflows & Inbox
             commands::workflows::list_all_workflows,
+            commands::workflows::list_workflows_snapshot,
             commands::workflows::save_workflow_file,
             commands::workflows::delete_workflow_file,
             commands::workflows::run_workflow,

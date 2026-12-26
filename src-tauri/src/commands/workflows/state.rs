@@ -275,12 +275,15 @@ pub fn prune_runs(state: &mut WorkflowsState, workflow_id: &str) {
 /* --------------------------------------------------------------- commands */
 
 /// Every filed finding, newest first.
+pub(super) fn sorted_inbox_items(mut items: Vec<InboxItem>) -> Vec<InboxItem> {
+    items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    items
+}
+
 #[tauri::command]
 #[tracing::instrument]
 pub async fn list_inbox_items() -> Result<Vec<InboxItem>, CommandError> {
-    let mut items = load_state().inbox;
-    items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    Ok(items)
+    Ok(sorted_inbox_items(load_state().inbox))
 }
 
 #[tauri::command]
