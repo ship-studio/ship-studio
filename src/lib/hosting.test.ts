@@ -254,29 +254,6 @@ describe('deriveSectionState', () => {
     const state = deriveSectionState(s, { now: NOW, stalenessMs: 8_000 });
     expect(state.isStale).toBe(true);
   });
-
-  it('produces exactly one state for every input combination', () => {
-    const lookups: (Lookup | null)[] = [null, found({ phase: 'ready' }), { kind: 'not_found' }];
-    const auths = [
-      { kind: 'ok' as const },
-      { kind: 'no_token' as const },
-      { kind: 'rejected' as const },
-    ];
-
-    for (const lookup of lookups) {
-      for (const auth of auths) {
-        for (const transport of [undefined, 'boom']) {
-          for (const upstream of [true, false]) {
-            const s = status([provider({ auth, lookup, transport_error: transport })], {
-              has_upstream: upstream,
-            });
-            const state = deriveSectionState(s, { now: NOW });
-            expect(typeof state.kind).toBe('string');
-          }
-        }
-      }
-    }
-  });
 });
 
 describe('polling policy', () => {

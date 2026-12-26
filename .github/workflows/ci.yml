@@ -73,9 +73,6 @@ jobs:
       - name: Format check
         run: pnpm format:check
 
-      - name: Run tests
-        run: pnpm test:run
-
       - name: Run tooling tests
         run: pnpm test:scripts
 
@@ -154,11 +151,26 @@ jobs:
   # the Rust tests cover the platform-cfg branches, and a no-bundle Tauri build
   # proves the app links against MSVC + WebView2. This is the gate before we
   # cut a -win release tag.
-  windows-check:
+  windows-checks:
     name: Windows Checks
+    runs-on: ubuntu-latest
+    needs: [windows-checks-matrix]
+    if: always()
+    steps:
+      - name: Require every Windows check
+        env:
+          MATRIX_RESULT: ${{ needs.windows-checks-matrix.result }}
+        run: test "$MATRIX_RESULT" = success
+
+  windows-checks-matrix:
+    name: Windows ${{ matrix.check }}
     runs-on: windows-latest
     needs: [config-integrity]
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [tests, release-build]
     steps:
       # Match the release-windows.yml pipeline: keep LF so bash scripts and
       # snapshot-style tests don't trip over CRLF on checkout.
@@ -189,32 +201,31 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: './src-tauri -> target'
+          shared-key: windows-${{ matrix.check }}
 
       - name: Install dependencies
         run: pnpm install
 
       - name: Frontend tests
+        if: matrix.check == 'tests'
         run: pnpm test:run
 
-      - name: Build frontend
-        run: pnpm build
-
-      # ConPTY spawn-shape canaries (direct vs. cmd.exe-wrapped PowerShell,
-      # see pty_session.rs tests). Run first and with --nocapture so the
-      # captured PTY output of BOTH variants is in the log as evidence even
-      # when they pass — these tests exist to answer a quoting question, not
-      # just to gate.
+      # Keep the PTY quoting canaries verbose so both spawn variants are
+      # visible in the log, then run the full Windows Rust suite.
       - name: PTY spawn-shape canaries (verbose)
+        if: matrix.check == 'tests'
         env:
           CSTAR_IDENTITY_SECRET: ${{ secrets.CSTAR_IDENTITY_SECRET }}
         run: cargo test --manifest-path src-tauri/Cargo.toml preserves_pipe_and_spaces_through_pty -- --nocapture
 
       - name: Backend tests
+        if: matrix.check == 'tests'
         env:
           CSTAR_IDENTITY_SECRET: ${{ secrets.CSTAR_IDENTITY_SECRET }}
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: Check Tauri build (no bundle)
+        if: matrix.check == 'release-build'
         env:
           CSTAR_IDENTITY_SECRET: ${{ secrets.CSTAR_IDENTITY_SECRET }}
         run: pnpm tauri build --no-bundle
@@ -223,7 +234,7 @@ jobs:
   build-check:
     name: Build Verification
     runs-on: macos-latest
-    needs: [frontend, backend]
+    needs: [config-integrity]
     steps:
       - uses: actions/checkout@v6
 
@@ -247,9 +258,6 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install
-
-      - name: Build frontend
-        run: pnpm build
 
       - name: Check Tauri build (no bundle)
         env:

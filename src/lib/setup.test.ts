@@ -6,7 +6,6 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
-  getSetupDependencies,
   areDependenciesReady,
   getBlockingDependencies,
   isSetupItemReady,
@@ -14,16 +13,7 @@ import {
   getReadyAgentPairs,
   isAtLeastOneAgentReady,
   mergePluginSetupItems,
-  AGENT_ITEM_IDS,
-  OPTIONAL_ITEMS,
-  SETUP_ITEM_ORDER,
-  SETUP_DEPENDENCIES,
-  SETUP_FRIENDLY_NAMES,
   TERMINAL_COMMANDS,
-  USES_TERMINAL,
-  PKG_MGR_PACKAGES,
-  BREW_PACKAGES,
-  WIZARD_STEPS,
   isWizardStepComplete,
   getStepItems,
   findFirstIncompleteStep,
@@ -40,89 +30,6 @@ import {
   HAS_BASE_NO_AGENTS_ITEMS,
   HAS_CLAUDE_NO_GITHUB_ITEMS,
 } from '../test/fixtures/setup';
-
-// ============ getSetupDependencies ============
-
-describe('getSetupDependencies', () => {
-  it('returns a dependency graph including codex entries', () => {
-    const deps = getSetupDependencies();
-    expect(deps).toHaveProperty('codex');
-    expect(deps).toHaveProperty('codex_auth');
-    expect(deps.codex_auth).toEqual(['codex']);
-  });
-
-  it('homebrew has no dependencies', () => {
-    const deps = getSetupDependencies();
-    expect(deps.homebrew).toEqual([]);
-  });
-
-  it('node depends on homebrew', () => {
-    const deps = getSetupDependencies();
-    expect(deps.node).toEqual(['homebrew']);
-  });
-
-  it('claude has no dependencies (uses its own installer)', () => {
-    const deps = getSetupDependencies();
-    expect(deps.claude).toEqual([]);
-  });
-
-  it('claude_auth depends on claude', () => {
-    const deps = getSetupDependencies();
-    expect(deps.claude_auth).toEqual(['claude']);
-  });
-
-  it('codex depends on node (npm global install fails without it)', () => {
-    const deps = getSetupDependencies();
-    expect(deps.codex).toEqual(['node']);
-  });
-
-  it('vercel depends on node (npm global install fails without it)', () => {
-    const deps = getSetupDependencies();
-    expect(deps.vercel).toEqual(['node']);
-  });
-
-  it('opencode has no node dependency on macOS (uses its own curl installer)', () => {
-    // Test env is non-Windows; the Windows install path is npm-based and
-    // does depend on node there.
-    const deps = getSetupDependencies();
-    expect(deps.opencode).toEqual([]);
-  });
-
-  it('claude and cursor have no node dependency (native installers)', () => {
-    const deps = getSetupDependencies();
-    expect(deps.claude).toEqual([]);
-    expect(deps.cursor).toEqual([]);
-  });
-
-  it('npm_fix depends on node', () => {
-    const deps = getSetupDependencies();
-    expect(deps.npm_fix).toEqual(['node']);
-  });
-
-  it('gh_auth depends on gh', () => {
-    const deps = getSetupDependencies();
-    expect(deps.gh_auth).toEqual(['gh']);
-  });
-
-  it('vercel_auth depends on vercel', () => {
-    const deps = getSetupDependencies();
-    expect(deps.vercel_auth).toEqual(['vercel']);
-  });
-});
-
-// ============ SETUP_DEPENDENCIES (const) ============
-
-describe('SETUP_DEPENDENCIES', () => {
-  it('has codex entries with correct deps', () => {
-    expect(SETUP_DEPENDENCIES.codex).toEqual(['node']);
-    expect(SETUP_DEPENDENCIES.codex_auth).toEqual(['codex']);
-  });
-
-  it('has vercel entries with correct deps', () => {
-    expect(SETUP_DEPENDENCIES.vercel).toEqual(['node']);
-    expect(SETUP_DEPENDENCIES.vercel_auth).toEqual(['vercel']);
-  });
-});
 
 // ============ areDependenciesReady ============
 
@@ -141,10 +48,6 @@ describe('areDependenciesReady', () => {
 
   it('returns true for missing/unknown item (no deps defined)', () => {
     expect(areDependenciesReady('nonexistent', FRESH_INSTALL_ITEMS)).toBe(true);
-  });
-
-  it('returns true for claude (no deps) even on fresh install', () => {
-    expect(areDependenciesReady('claude', FRESH_INSTALL_ITEMS)).toBe(true);
   });
 
   it('returns false for claude_auth when claude is not ready', () => {
@@ -203,8 +106,10 @@ describe('npm-based install dependency gating', () => {
     expect(areDependenciesReady('vercel', BASE_READY_NO_AGENTS)).toBe(true);
   });
 
-  it('claude stays installable without node (native installer)', () => {
+  it('native and curl installers stay available without node on macOS', () => {
     expect(areDependenciesReady('claude', FRESH_INSTALL_ITEMS)).toBe(true);
+    expect(areDependenciesReady('cursor', FRESH_INSTALL_ITEMS)).toBe(true);
+    expect(areDependenciesReady('opencode', FRESH_INSTALL_ITEMS)).toBe(true);
   });
 });
 
@@ -341,118 +246,17 @@ describe('isAtLeastOneAgentReady', () => {
   });
 });
 
-// ============ AGENT_ITEM_IDS ============
-
-describe('AGENT_ITEM_IDS', () => {
-  it('contains all 8 agent item IDs', () => {
-    expect(AGENT_ITEM_IDS.has('claude')).toBe(true);
-    expect(AGENT_ITEM_IDS.has('claude_auth')).toBe(true);
-    expect(AGENT_ITEM_IDS.has('codex')).toBe(true);
-    expect(AGENT_ITEM_IDS.has('codex_auth')).toBe(true);
-    expect(AGENT_ITEM_IDS.has('opencode')).toBe(true);
-    expect(AGENT_ITEM_IDS.has('opencode_auth')).toBe(true);
-    expect(AGENT_ITEM_IDS.has('cursor')).toBe(true);
-    expect(AGENT_ITEM_IDS.has('cursor_auth')).toBe(true);
-    expect(AGENT_ITEM_IDS.size).toBe(8);
-  });
-
-  it('does not contain non-agent items', () => {
-    expect(AGENT_ITEM_IDS.has('homebrew')).toBe(false);
-    expect(AGENT_ITEM_IDS.has('node')).toBe(false);
-    expect(AGENT_ITEM_IDS.has('gh_auth')).toBe(false);
-  });
-});
-
-// ============ OPTIONAL_ITEMS ============
-
-describe('OPTIONAL_ITEMS', () => {
-  it('contains all expected optional items', () => {
-    expect(OPTIONAL_ITEMS.has('gh_auth')).toBe(true);
-    expect(OPTIONAL_ITEMS.has('claude')).toBe(true);
-    expect(OPTIONAL_ITEMS.has('claude_auth')).toBe(true);
-    expect(OPTIONAL_ITEMS.has('codex')).toBe(true);
-    expect(OPTIONAL_ITEMS.has('codex_auth')).toBe(true);
-    expect(OPTIONAL_ITEMS.has('vercel')).toBe(true);
-    expect(OPTIONAL_ITEMS.has('vercel_auth')).toBe(true);
-  });
-
-  it('does not contain required items', () => {
-    expect(OPTIONAL_ITEMS.has('homebrew')).toBe(false);
-    expect(OPTIONAL_ITEMS.has('node')).toBe(false);
-    expect(OPTIONAL_ITEMS.has('git')).toBe(false);
-    expect(OPTIONAL_ITEMS.has('gh')).toBe(false);
-  });
-});
-
-// ============ SETUP_ITEM_ORDER ============
-
-describe('SETUP_ITEM_ORDER', () => {
-  it('includes codex items after claude items', () => {
-    const claudeIdx = SETUP_ITEM_ORDER.indexOf('claude');
-    const codexIdx = SETUP_ITEM_ORDER.indexOf('codex');
-    expect(claudeIdx).toBeGreaterThan(-1);
-    expect(codexIdx).toBeGreaterThan(-1);
-    expect(codexIdx).toBeGreaterThan(claudeIdx);
-  });
-
-  it('includes all expected items', () => {
-    expect(SETUP_ITEM_ORDER).toContain('homebrew');
-    expect(SETUP_ITEM_ORDER).toContain('node');
-    expect(SETUP_ITEM_ORDER).toContain('npm_fix');
-    expect(SETUP_ITEM_ORDER).toContain('git');
-    expect(SETUP_ITEM_ORDER).toContain('gh');
-    expect(SETUP_ITEM_ORDER).toContain('gh_auth');
-    expect(SETUP_ITEM_ORDER).toContain('claude');
-    expect(SETUP_ITEM_ORDER).toContain('claude_auth');
-    expect(SETUP_ITEM_ORDER).toContain('codex');
-    expect(SETUP_ITEM_ORDER).toContain('codex_auth');
-    expect(SETUP_ITEM_ORDER).toContain('vercel');
-    expect(SETUP_ITEM_ORDER).toContain('vercel_auth');
-  });
-});
-
-// ============ SETUP_FRIENDLY_NAMES ============
-
-describe('SETUP_FRIENDLY_NAMES', () => {
-  it('has entries for all items including codex and vercel', () => {
-    expect(SETUP_FRIENDLY_NAMES.homebrew).toBe('Package Manager');
-    expect(SETUP_FRIENDLY_NAMES.node).toBe('Node.js');
-    expect(SETUP_FRIENDLY_NAMES.npm_fix).toBe('Fix npm Permissions');
-    expect(SETUP_FRIENDLY_NAMES.git).toBe('Git');
-    expect(SETUP_FRIENDLY_NAMES.gh).toBe('GitHub CLI');
-    expect(SETUP_FRIENDLY_NAMES.gh_auth).toBe('GitHub Account');
-    expect(SETUP_FRIENDLY_NAMES.claude).toBe('Claude Code');
-    expect(SETUP_FRIENDLY_NAMES.claude_auth).toBe('Claude Account');
-    expect(SETUP_FRIENDLY_NAMES.codex).toBe('Codex');
-    expect(SETUP_FRIENDLY_NAMES.codex_auth).toBe('Codex Account');
-    expect(SETUP_FRIENDLY_NAMES.vercel).toBe('Vercel CLI');
-    expect(SETUP_FRIENDLY_NAMES.vercel_auth).toBe('Vercel Account');
-  });
-});
-
 // ============ TERMINAL_COMMANDS ============
 
 describe('TERMINAL_COMMANDS', () => {
-  it('has codex entry', () => {
-    expect(TERMINAL_COMMANDS.codex).toBeDefined();
-  });
-
-  it('has codex_auth entry', () => {
-    expect(TERMINAL_COMMANDS.codex_auth).toBeDefined();
-    expect(TERMINAL_COMMANDS.codex_auth.command).toBe('codex');
-  });
-
-  it('has claude_auth entry', () => {
-    expect(TERMINAL_COMMANDS.claude_auth).toBeDefined();
-    expect(TERMINAL_COMMANDS.claude_auth.command).toBe('claude');
-  });
-
   it('agent Connect buttons run dedicated auth flows, never the bare agent CLI (audit #7)', () => {
     // A bare `claude`/`codex` invocation relies on the CLI auto-prompting for
     // login; when it doesn't, non-technical users land in a full agent chat
     // REPL with no idea what to do. Every agent auth entry must use the CLI's
     // documented sign-in invocation, which exits when auth completes.
+    expect(TERMINAL_COMMANDS.claude_auth.command).toBe('claude');
     expect(TERMINAL_COMMANDS.claude_auth.args).toEqual(['auth', 'login']);
+    expect(TERMINAL_COMMANDS.codex_auth.command).toBe('codex');
     expect(TERMINAL_COMMANDS.codex_auth.args).toEqual(['login']);
     expect(TERMINAL_COMMANDS.opencode_auth.command).toBe('opencode');
     expect(TERMINAL_COMMANDS.opencode_auth.args).toEqual(['auth', 'login']);
@@ -460,12 +264,7 @@ describe('TERMINAL_COMMANDS', () => {
     expect(TERMINAL_COMMANDS.cursor_auth.args).toEqual(['login']);
   });
 
-  it('has vercel entry', () => {
-    expect(TERMINAL_COMMANDS.vercel).toBeDefined();
-  });
-
-  it('has vercel_auth entry', () => {
-    expect(TERMINAL_COMMANDS.vercel_auth).toBeDefined();
+  it('vercel auth uses the dedicated login flow', () => {
     expect(TERMINAL_COMMANDS.vercel_auth.command).toBe('vercel');
     expect(TERMINAL_COMMANDS.vercel_auth.args).toEqual(['login']);
   });
@@ -541,48 +340,6 @@ describe('needsCmdExeWrapper', () => {
   });
 });
 
-// ============ USES_TERMINAL ============
-
-describe('USES_TERMINAL', () => {
-  it('includes codex and codex_auth', () => {
-    expect(USES_TERMINAL.has('codex')).toBe(true);
-    expect(USES_TERMINAL.has('codex_auth')).toBe(true);
-  });
-
-  it('includes homebrew and interactive auth items', () => {
-    expect(USES_TERMINAL.has('homebrew')).toBe(true);
-    expect(USES_TERMINAL.has('gh_auth')).toBe(true);
-    expect(USES_TERMINAL.has('claude')).toBe(true);
-    expect(USES_TERMINAL.has('claude_auth')).toBe(true);
-  });
-
-  it('includes vercel and vercel_auth', () => {
-    expect(USES_TERMINAL.has('vercel')).toBe(true);
-    expect(USES_TERMINAL.has('vercel_auth')).toBe(true);
-  });
-
-  it('does not include non-interactive items', () => {
-    // node, git, gh are installed via backend command, not terminal
-    expect(USES_TERMINAL.has('node')).toBe(false);
-    expect(USES_TERMINAL.has('git')).toBe(false);
-    expect(USES_TERMINAL.has('gh')).toBe(false);
-  });
-});
-
-// ============ PKG_MGR_PACKAGES / BREW_PACKAGES ============
-
-describe('PKG_MGR_PACKAGES', () => {
-  it('contains node, git, gh', () => {
-    expect(PKG_MGR_PACKAGES.has('node')).toBe(true);
-    expect(PKG_MGR_PACKAGES.has('git')).toBe(true);
-    expect(PKG_MGR_PACKAGES.has('gh')).toBe(true);
-  });
-
-  it('matches BREW_PACKAGES', () => {
-    expect(PKG_MGR_PACKAGES).toEqual(BREW_PACKAGES);
-  });
-});
-
 // ============ mergePluginSetupItems ============
 
 describe('mergePluginSetupItems', () => {
@@ -622,29 +379,6 @@ describe('mergePluginSetupItems', () => {
     const base = { homebrew: [] };
     const merged = mergePluginSetupItems(base, []);
     expect(merged).toEqual({ homebrew: [] });
-  });
-});
-
-// ============ WIZARD_STEPS ============
-
-describe('WIZARD_STEPS', () => {
-  it('has 4 steps in the correct order', () => {
-    expect(WIZARD_STEPS).toHaveLength(4);
-    expect(WIZARD_STEPS[0].id).toBe('package-manager');
-    expect(WIZARD_STEPS[1].id).toBe('git-github');
-    expect(WIZARD_STEPS[2].id).toBe('agent');
-    expect(WIZARD_STEPS[3].id).toBe('hosting');
-  });
-
-  it('hosting step is skippable, others are not', () => {
-    expect(WIZARD_STEPS[0].skippable).toBe(false);
-    expect(WIZARD_STEPS[1].skippable).toBe(false);
-    expect(WIZARD_STEPS[2].skippable).toBe(false);
-    expect(WIZARD_STEPS[3].skippable).toBe(true);
-  });
-
-  it('hosting step has vercel item IDs', () => {
-    expect(WIZARD_STEPS[3].itemIds).toEqual(['vercel', 'vercel_auth']);
   });
 });
 

@@ -139,11 +139,10 @@ fn binary_runs_within(
     timeout: std::time::Duration,
 ) -> bool {
     use std::process::Stdio;
-    use std::time::{Duration, Instant};
 
     // Only the exit status matters; null stdio also means a chatty binary
     // can't stall on a full pipe nobody drains.
-    let Ok(mut child) = create_command(path)
+    let Ok(child) = create_command(path)
         .arg(version_flag)
         .env("PATH", get_extended_path())
         .stdin(Stdio::null())
@@ -153,6 +152,18 @@ fn binary_runs_within(
     else {
         return false;
     };
+
+    wait_for_child_with_timeout(child, timeout)
+}
+
+/// Waits for a spawned child to exit, killing and reaping it if the timeout
+/// expires.
+fn wait_for_child_with_timeout(
+    mut child: std::process::Child,
+    timeout: std::time::Duration,
+) -> bool {
+    use std::time::{Duration, Instant};
+
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
@@ -526,39 +537,24 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn binary_runs_kills_a_hung_probe_on_timeout() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
 
-        let dir = tempfile::tempdir().unwrap();
-        let pid_file = dir.path().join("pid");
-        let script = dir.path().join("hangs");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
-                pid_file.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
 
         let started = std::time::Instant::now();
-        assert!(!binary_runs_within(
-            &script,
-            "--version",
-            std::time::Duration::from_millis(500)
+        assert!(!wait_for_child_with_timeout(
+            child,
+            std::time::Duration::ZERO
         ));
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
-            "binary_runs waited {:?} — it did not honour its timeout",
+            "child wait took {:?} — it did not honour its timeout",
             started.elapsed()
         );
 
-        let pid = std::fs::read_to_string(&pid_file)
-            .unwrap()
-            .trim()
-            .to_string();
         let still_running = std::process::Command::new("kill")
-            .args(["-0", &pid])
+            .args(["-0", &pid.to_string()])
             .status()
             .unwrap()
             .success();

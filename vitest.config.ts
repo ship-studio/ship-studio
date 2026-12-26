@@ -1,4 +1,4 @@
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 import svgr from "vite-plugin-svgr";
 import path from "path";
@@ -8,6 +8,28 @@ import { readFileSync } from "fs";
 const pkg = JSON.parse(
   readFileSync(path.resolve(__dirname, "package.json"), "utf-8")
 ) as { version: string };
+
+const nodeTests = [
+  "src/commands/score.test.ts",
+  "src/commands/registry.test.ts",
+  "src/lib/ansi.test.ts",
+  "src/lib/color.test.ts",
+  "src/lib/colorContrast.test.ts",
+  "src/lib/cascadePresentation.test.ts",
+  "src/lib/cascadeSearch.test.ts",
+  "src/lib/cssPredict.test.ts",
+  "src/lib/htmlAttrs.test.ts",
+  "src/lib/mediaQueries.test.ts",
+  "src/lib/package-manager.test.ts",
+  "src/lib/paths.test.ts",
+  "src/lib/pluginRepoUrl.test.ts",
+  "src/lib/ports.test.ts",
+  "src/lib/terminalPrompt.test.ts",
+  "src/lib/terminalTitle.test.ts",
+  "src/lib/withTimeout.test.ts",
+  "src/lib/workflowTemplates.test.ts",
+  "src/lib/projectIdentity.test.ts",
+];
 
 export default defineConfig({
   plugins: [
@@ -40,10 +62,28 @@ export default defineConfig({
     __APP_VERSION__: JSON.stringify(pkg.version),
   },
   test: {
-    environment: "jsdom",
     globals: true,
-    setupFiles: ["./src/test/setup.ts"],
-    include: ["src/**/*.{test,spec}.{ts,tsx}"],
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: "node-unit",
+          environment: "node",
+          setupFiles: [],
+          include: nodeTests,
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: "dom",
+          environment: "jsdom",
+          setupFiles: ["./src/test/setup.ts"],
+          include: ["src/**/*.{test,spec}.{ts,tsx}"],
+          exclude: [...configDefaults.exclude, ...nodeTests],
+        },
+      },
+    ],
     coverage: {
       provider: "v8",
       reporter: ["text", "json", "html"],
