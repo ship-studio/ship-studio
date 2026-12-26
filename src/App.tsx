@@ -72,11 +72,7 @@ import { DevDesignSystemTools } from './components/design-system/DevDesignSystem
 import { logger } from './lib/logger';
 import { asCommandError, formatCommandError, isExpectedRenameRefusal } from './lib/errors';
 import { trackEvent, trackPageview } from './lib/analytics';
-import {
-  getSnapshot as getWorkflowsSnapshot,
-  subscribe as subscribeWorkflows,
-  unreadCount,
-} from './lib/workflowsStore';
+import { subscribe as subscribeWorkflows, unreadCount } from './lib/workflowsStore';
 import { useCompactWorkspaceToolbar } from './hooks/useCompactWorkspaceToolbar';
 import { useKeepDevServersRunning } from './hooks/useKeepDevServersRunning';
 import { useDevServerRetention } from './hooks/useDevServerRetention';
@@ -616,7 +612,8 @@ function AppContents({ initialProjectPath }: AppProps) {
     showToast,
   });
 
-  useWorkflowCommands({ setView, showToast });
+  const inboxUnread = useSyncExternalStore(subscribeWorkflows, unreadCount);
+  useWorkflowCommands({ setView, showToast, unreadCount: inboxUnread });
   useOrphanedWorkspaceGuard(view, currentProject !== null, setView);
 
   // Close an active session from the sidebar (dashboard, collapsed rail, or
@@ -1093,9 +1090,6 @@ function AppContents({ initialProjectPath }: AppProps) {
 
   // Shared configuration for the home-level
   // sidebar, used by the Projects, Workflows, and Inbox screens.
-  const workflowsSnapshot = useSyncExternalStore(subscribeWorkflows, getWorkflowsSnapshot);
-  const inboxUnread = unreadCount(workflowsSnapshot);
-
   const homeSidebarProps = useMemo(
     () => ({
       onGoHome: () => setView('projects'),
