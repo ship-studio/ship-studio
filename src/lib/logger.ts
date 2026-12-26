@@ -21,10 +21,10 @@ interface LogEntry {
 
 class Logger {
   private buffer: LogEntry[] = [];
-  private bufferGeneration = 0;
   private maxBuffer = 50;
   private flushInterval: ReturnType<typeof setInterval> | null = null;
-  private lifecycleGeneration = 0;
+  // Distinguishes delayed errors from buffer changes and logger teardown.
+  private retryGeneration = 0;
   private isInitialized = false;
   private beforeUnloadHandler: (() => void) | null = null;
 
@@ -45,7 +45,7 @@ class Logger {
 
     // Flush on page unload
     this.beforeUnloadHandler = () => {
-      this.lifecycleGeneration += 1;
+      this.retryGeneration += 1;
       void this.flush();
     };
     window.addEventListener('beforeunload', this.beforeUnloadHandler);
@@ -57,7 +57,7 @@ class Logger {
    * Clean up the logger
    */
   destroy() {
-    this.lifecycleGeneration += 1;
+    this.retryGeneration += 1;
     if (this.beforeUnloadHandler) {
       window.removeEventListener('beforeunload', this.beforeUnloadHandler);
       this.beforeUnloadHandler = null;
@@ -116,15 +116,10 @@ class Logger {
     // Errors are sent immediately and only buffered if that send fails;
     // other levels are buffered for the periodic flush.
     if (level === 'error') {
-      const lifecycleGeneration = this.lifecycleGeneration;
-      const bufferGeneration = this.bufferGeneration;
+      const retryGeneration = this.retryGeneration;
       void this.sendToBackend(entry).then((sent) => {
         if (!sent) {
-          if (
-            this.lifecycleGeneration !== lifecycleGeneration ||
-            this.bufferGeneration !== bufferGeneration ||
-            this.buffer.length >= this.maxBuffer
-          ) {
+          if (this.retryGeneration !== retryGeneration || this.buffer.length >= this.maxBuffer) {
             void this.sendToBackend(entry);
           } else {
             this.enqueue(entry);
@@ -138,7 +133,7 @@ class Logger {
   }
 
   private enqueue(entry: LogEntry) {
-    this.bufferGeneration += 1;
+    this.retryGeneration += 1;
     this.buffer.push(entry);
     if (this.buffer.length > this.maxBuffer) {
       this.buffer.shift();
