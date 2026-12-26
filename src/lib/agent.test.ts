@@ -14,7 +14,9 @@ import {
   CLAUDE_CODE,
   CODEX,
   OPENCODE,
+  CURSOR,
   TERMINAL,
+  ALL_AGENTS,
   ALL_TAB_OPTIONS,
 } from './agent';
 
@@ -97,6 +99,17 @@ describe('getActiveAgent', () => {
 });
 
 // ============ Agent config field validation ============
+
+describe('supported agent and tab options', () => {
+  it('keeps every supported agent in the agent list and every tab option, including Terminal', () => {
+    const supportedAgentIds = [CLAUDE_CODE.id, CODEX.id, OPENCODE.id, CURSOR.id];
+
+    expect(ALL_AGENTS.map((agent) => agent.id)).toEqual(expect.arrayContaining(supportedAgentIds));
+    expect(ALL_TAB_OPTIONS.map((agent) => agent.id)).toEqual(
+      expect.arrayContaining([...supportedAgentIds, TERMINAL.id])
+    );
+  });
+});
 
 describe('AgentConfig fields', () => {
   it('CLAUDE_CODE has correct specific values', () => {

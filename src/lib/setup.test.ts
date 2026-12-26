@@ -18,6 +18,8 @@ import {
   getStepItems,
   findFirstIncompleteStep,
   needsCmdExeWrapper,
+  PKG_MGR_PACKAGES,
+  USES_TERMINAL,
 } from './setup';
 import {
   FRESH_INSTALL_ITEMS,
@@ -249,6 +251,35 @@ describe('isAtLeastOneAgentReady', () => {
 // ============ TERMINAL_COMMANDS ============
 
 describe('TERMINAL_COMMANDS', () => {
+  it('routes interactive setup installs and logins through commands in the terminal', () => {
+    const interactiveItems = [
+      'homebrew',
+      'npm_fix',
+      'gh_auth',
+      'claude',
+      'claude_auth',
+      'codex',
+      'codex_auth',
+      'opencode',
+      'opencode_auth',
+      'cursor',
+      'cursor_auth',
+      'vercel',
+      'vercel_auth',
+    ];
+
+    expect([...USES_TERMINAL]).toEqual(expect.arrayContaining(interactiveItems));
+    for (const itemId of interactiveItems) {
+      expect(TERMINAL_COMMANDS[itemId]?.command).toBeTruthy();
+      expect(Array.isArray(TERMINAL_COMMANDS[itemId]?.args)).toBe(true);
+    }
+
+    for (const itemId of ['node', 'git', 'gh']) {
+      expect(USES_TERMINAL.has(itemId)).toBe(false);
+      expect(PKG_MGR_PACKAGES.has(itemId)).toBe(true);
+    }
+  });
+
   it('agent Connect buttons run dedicated auth flows, never the bare agent CLI (audit #7)', () => {
     // A bare `claude`/`codex` invocation relies on the CLI auto-prompting for
     // login; when it doesn't, non-technical users land in a full agent chat

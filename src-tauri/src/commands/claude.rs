@@ -125,6 +125,7 @@ fn binary_runs(path: &std::path::Path, version_flag: &str) -> bool {
         version_flag,
         std::time::Duration::from_secs(BINARY_VALIDATION_TIMEOUT_SECS),
     )
+    .is_some_and(|(_, success)| success)
 }
 
 /// [`binary_runs`] with an explicit timeout. Polls the child on the calling
@@ -133,16 +134,21 @@ fn binary_runs(path: &std::path::Path, version_flag: &str) -> bool {
 /// the timeout fired, abandoning both the thread and the still-running probe —
 /// on every agent lookup (scheduled workflow runs, PR generation, MCP), for as
 /// long as a hung install stayed hung.
+///
+/// Returns the spawned PID and whether it exited successfully, or `None` if
+/// spawning failed. Returning the PID lets the timeout test verify cleanup of
+/// the same process this function launched.
 fn binary_runs_within(
     path: &std::path::Path,
     version_flag: &str,
     timeout: std::time::Duration,
-) -> bool {
+) -> Option<(u32, bool)> {
     use std::process::Stdio;
+    use std::time::{Duration, Instant};
 
     // Only the exit status matters; null stdio also means a chatty binary
     // can't stall on a full pipe nobody drains.
-    let Ok(child) = create_command(path)
+    let Ok(mut child) = create_command(path)
         .arg(version_flag)
         .env("PATH", get_extended_path())
         .stdin(Stdio::null())
@@ -150,29 +156,19 @@ fn binary_runs_within(
         .stderr(Stdio::null())
         .spawn()
     else {
-        return false;
+        return None;
     };
 
-    wait_for_child_with_timeout(child, timeout)
-}
-
-/// Waits for a spawned child to exit, killing and reaping it if the timeout
-/// expires.
-fn wait_for_child_with_timeout(
-    mut child: std::process::Child,
-    timeout: std::time::Duration,
-) -> bool {
-    use std::time::{Duration, Instant};
-
+    let pid = child.id();
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) => return Some((pid, status.success())),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return false;
+                return Some((pid, false));
             }
         }
     }
@@ -537,24 +533,23 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn binary_runs_kills_a_hung_probe_on_timeout() {
-        use std::process::Command;
-
-        let child = Command::new("sleep").arg("30").spawn().unwrap();
-        let pid = child.id();
-
         let started = std::time::Instant::now();
-        assert!(!wait_for_child_with_timeout(
-            child,
-            std::time::Duration::ZERO
-        ));
+        let (pid, success) = binary_runs_within(
+            std::path::Path::new("/bin/sleep"),
+            "30",
+            std::time::Duration::ZERO,
+        )
+        .expect("/bin/sleep should spawn");
+        assert!(!success, "sleep unexpectedly exited successfully");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "child wait took {:?} — it did not honour its timeout",
             started.elapsed()
         );
 
-        let still_running = std::process::Command::new("kill")
+        let still_running = std::process::Command::new("/bin/kill")
             .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
             .status()
             .unwrap()
             .success();
