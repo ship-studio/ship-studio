@@ -76,16 +76,18 @@ describe('useSnapshots undo/redo failure toasts (#1083)', () => {
 describe('useSnapshots polling updates', () => {
   it('skips renders for identical toolbar flags and updates when a flag changes', async () => {
     vi.mocked(usePolling).mockClear();
-    vi.mocked(snapshots.startWatching).mockReturnValue(new Promise(() => {}));
-    vi.mocked(snapshots.getStatus).mockResolvedValue({
-      watching: true,
-      can_undo: false,
-      can_redo: false,
-      is_git_repo: false,
-      history_size: 0,
-      cursor: 0,
-      files_changed: [],
-    });
+    vi.mocked(snapshots.startWatching).mockReturnValueOnce(new Promise(() => {}));
+    vi.mocked(snapshots.getStatus).mockImplementation(() =>
+      Promise.resolve({
+        watching: true,
+        can_undo: false,
+        can_redo: false,
+        is_git_repo: false,
+        history_size: 0,
+        cursor: 0,
+        files_changed: [],
+      })
+    );
 
     let renderCount = 0;
     const showToast = vi.fn();
@@ -101,15 +103,17 @@ describe('useSnapshots polling updates', () => {
 
     expect(renderCount).toBe(1);
 
-    vi.mocked(snapshots.getStatus).mockResolvedValue({
-      watching: true,
-      can_undo: true,
-      can_redo: false,
-      is_git_repo: true,
-      history_size: 1,
-      cursor: 1,
-      files_changed: ['src/App.tsx'],
-    });
+    vi.mocked(snapshots.getStatus).mockImplementation(() =>
+      Promise.resolve({
+        watching: true,
+        can_undo: true,
+        can_redo: false,
+        is_git_repo: true,
+        history_size: 1,
+        cursor: 1,
+        files_changed: ['src/App.tsx'],
+      })
+    );
 
     await act(async () => {
       await poll();
