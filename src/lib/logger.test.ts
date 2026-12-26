@@ -188,6 +188,146 @@ describe('Logger', () => {
     });
   });
 
+  describe('error delivery', () => {
+    beforeEach(async () => {
+      mockInvoke.mockResolvedValue(undefined);
+      await logger.flush();
+      vi.clearAllMocks();
+    });
+
+    it('sends an error once when the immediate send succeeds', async () => {
+      logger.error('boom');
+
+      await vi.waitFor(() => {
+        expect(mockInvoke).toHaveBeenCalledTimes(1);
+      });
+      await logger.flush();
+
+      expect(mockInvoke).toHaveBeenCalledTimes(1);
+      expect(mockInvoke).toHaveBeenCalledWith('log_frontend_event', {
+        level: 'error',
+        message: 'boom',
+        context: null,
+      });
+      expect(mockReportError).toHaveBeenCalledTimes(1);
+    });
+
+    it('queues a failed immediate send and retries it once on flush', async () => {
+      mockInvoke.mockRejectedValueOnce(new Error('backend down'));
+
+      logger.error('retry me');
+
+      await vi.waitFor(() => {
+        expect(mockInvoke).toHaveBeenCalledTimes(1);
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      await logger.flush();
+      expect(mockInvoke).toHaveBeenCalledTimes(2);
+
+      await logger.flush();
+      expect(mockInvoke).toHaveBeenCalledTimes(2);
+      expect(mockReportError).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not duplicate an error when flush overlaps an in-flight immediate send', async () => {
+      let resolveInvoke!: () => void;
+      mockInvoke.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveInvoke = resolve;
+          })
+      );
+
+      logger.error('in flight');
+      expect(mockInvoke).toHaveBeenCalledTimes(1);
+
+      await logger.flush();
+      expect(mockInvoke).toHaveBeenCalledTimes(1);
+
+      resolveInvoke();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      await logger.flush();
+      expect(mockInvoke).toHaveBeenCalledTimes(1);
+      expect(mockReportError).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not evict buffered warnings when newer warnings arrive during a failed immediate send', async () => {
+      let rejectInvoke!: (error: Error) => void;
+      mockInvoke.mockImplementationOnce(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectInvoke = reject;
+          })
+      );
+
+      logger.error('failed immediate send');
+      for (let index = 1; index <= 49; index += 1) {
+        logger.warn(`warning ${index}`);
+      }
+
+      rejectInvoke(new Error('backend down'));
+      await vi.waitFor(() => {
+        expect(mockInvoke).toHaveBeenCalledTimes(2);
+      });
+      logger.warn('warning 50');
+
+      await logger.flush();
+
+      expect(mockInvoke).toHaveBeenCalledTimes(52);
+      for (let index = 1; index <= 50; index += 1) {
+        expect(mockInvoke).toHaveBeenCalledWith('log_frontend_event', {
+          level: 'warn',
+          message: `warning ${index}`,
+          context: null,
+        });
+      }
+      expect(mockReportError).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['destroy', 'beforeunload'] as const)(
+      'retries an immediate send that fails after %s',
+      async (teardown) => {
+        logger.init();
+        await logger.flush();
+        vi.clearAllMocks();
+
+        let rejectInvoke!: (error: Error) => void;
+        mockInvoke.mockImplementationOnce(
+          () =>
+            new Promise<void>((_resolve, reject) => {
+              rejectInvoke = reject;
+            })
+        );
+        mockInvoke.mockRejectedValueOnce(new Error('backend still down'));
+
+        logger.error('late failure');
+        expect(mockInvoke).toHaveBeenCalledTimes(1);
+
+        if (teardown === 'destroy') {
+          logger.destroy();
+        } else {
+          window.dispatchEvent(new Event('beforeunload'));
+        }
+        rejectInvoke(new Error('backend down'));
+
+        await vi.waitFor(() => {
+          expect(mockInvoke).toHaveBeenCalledTimes(2);
+        });
+        expect(mockInvoke).toHaveBeenLastCalledWith('log_frontend_event', {
+          level: 'error',
+          message: 'late failure',
+          context: null,
+        });
+        expect(mockReportError).toHaveBeenCalledTimes(1);
+        await logger.flush();
+        expect(mockInvoke).toHaveBeenCalledTimes(2);
+        logger.destroy();
+      }
+    );
+  });
+
   describe('admin agent forwarding', () => {
     it('forwards error logs to reportError with stack and context', () => {
       const err = new Error('forward me');

@@ -23,6 +23,8 @@ class Logger {
   private buffer: LogEntry[] = [];
   private maxBuffer = 50;
   private flushInterval: ReturnType<typeof setInterval> | null = null;
+  // Distinguishes delayed errors from buffer changes and logger teardown.
+  private retryGeneration = 0;
   private isInitialized = false;
   private beforeUnloadHandler: (() => void) | null = null;
 
@@ -43,6 +45,7 @@ class Logger {
 
     // Flush on page unload
     this.beforeUnloadHandler = () => {
+      this.retryGeneration += 1;
       void this.flush();
     };
     window.addEventListener('beforeunload', this.beforeUnloadHandler);
@@ -54,6 +57,7 @@ class Logger {
    * Clean up the logger
    */
   destroy() {
+    this.retryGeneration += 1;
     if (this.beforeUnloadHandler) {
       window.removeEventListener('beforeunload', this.beforeUnloadHandler);
       this.beforeUnloadHandler = null;
@@ -109,16 +113,30 @@ class Logger {
       }
     }
 
-    // Buffer for backend transmission
+    // Errors are sent immediately and only buffered if that send fails;
+    // other levels are buffered for the periodic flush.
+    if (level === 'error') {
+      const retryGeneration = this.retryGeneration;
+      void this.sendToBackend(entry).then((sent) => {
+        if (!sent) {
+          if (this.retryGeneration !== retryGeneration || this.buffer.length >= this.maxBuffer) {
+            void this.sendToBackend(entry);
+          } else {
+            this.enqueue(entry);
+          }
+        }
+      });
+      this.forwardToAdminAgent(entry, reportSource);
+    } else {
+      this.enqueue(entry);
+    }
+  }
+
+  private enqueue(entry: LogEntry) {
+    this.retryGeneration += 1;
     this.buffer.push(entry);
     if (this.buffer.length > this.maxBuffer) {
       this.buffer.shift();
-    }
-
-    // Immediately send errors to backend, and report them to the admin agent
-    if (level === 'error') {
-      void this.sendToBackend(entry);
-      this.forwardToAdminAgent(entry, reportSource);
     }
   }
 
@@ -144,15 +162,17 @@ class Logger {
     });
   }
 
-  private async sendToBackend(entry: LogEntry) {
+  private async sendToBackend(entry: LogEntry): Promise<boolean> {
     try {
       await invoke('log_frontend_event', {
         level: entry.level,
         message: entry.message,
         context: entry.context ? JSON.stringify(entry.context) : null,
       });
+      return true;
     } catch {
       // Silently fail - don't create infinite loops
+      return false;
     }
   }
 
