@@ -252,6 +252,44 @@ describe('Logger', () => {
       expect(mockInvoke).toHaveBeenCalledTimes(1);
       expect(mockReportError).toHaveBeenCalledTimes(1);
     });
+
+    it.each(['destroy', 'beforeunload'] as const)(
+      'retries an immediate send that fails after %s',
+      async (teardown) => {
+        logger.init();
+        await logger.flush();
+        vi.clearAllMocks();
+
+        let rejectInvoke!: (error: Error) => void;
+        mockInvoke.mockImplementationOnce(
+          () =>
+            new Promise<void>((_resolve, reject) => {
+              rejectInvoke = reject;
+            })
+        );
+
+        logger.error('late failure');
+        expect(mockInvoke).toHaveBeenCalledTimes(1);
+
+        if (teardown === 'destroy') {
+          logger.destroy();
+        } else {
+          window.dispatchEvent(new Event('beforeunload'));
+        }
+        rejectInvoke(new Error('backend down'));
+
+        await vi.waitFor(() => {
+          expect(mockInvoke).toHaveBeenCalledTimes(2);
+        });
+        expect(mockInvoke).toHaveBeenLastCalledWith('log_frontend_event', {
+          level: 'error',
+          message: 'late failure',
+          context: null,
+        });
+        expect(mockReportError).toHaveBeenCalledTimes(1);
+        logger.destroy();
+      }
+    );
   });
 
   describe('admin agent forwarding', () => {

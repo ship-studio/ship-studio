@@ -23,6 +23,7 @@ class Logger {
   private buffer: LogEntry[] = [];
   private maxBuffer = 50;
   private flushInterval: ReturnType<typeof setInterval> | null = null;
+  private lifecycleGeneration = 0;
   private isInitialized = false;
   private beforeUnloadHandler: (() => void) | null = null;
 
@@ -43,6 +44,7 @@ class Logger {
 
     // Flush on page unload
     this.beforeUnloadHandler = () => {
+      this.lifecycleGeneration += 1;
       void this.flush();
     };
     window.addEventListener('beforeunload', this.beforeUnloadHandler);
@@ -54,6 +56,7 @@ class Logger {
    * Clean up the logger
    */
   destroy() {
+    this.lifecycleGeneration += 1;
     if (this.beforeUnloadHandler) {
       window.removeEventListener('beforeunload', this.beforeUnloadHandler);
       this.beforeUnloadHandler = null;
@@ -112,8 +115,12 @@ class Logger {
     // Errors are sent immediately and only buffered if that send fails;
     // other levels are buffered for the periodic flush.
     if (level === 'error') {
+      const lifecycleGeneration = this.lifecycleGeneration;
       void this.sendToBackend(entry).then((sent) => {
-        if (!sent) this.enqueue(entry);
+        if (!sent) {
+          this.enqueue(entry);
+          if (this.lifecycleGeneration !== lifecycleGeneration) void this.flush();
+        }
       });
       this.forwardToAdminAgent(entry, reportSource);
     } else {
