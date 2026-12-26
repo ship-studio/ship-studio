@@ -170,7 +170,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [tests, release-build]
+        check: [frontend, tests, release-build]
     steps:
       # Match the release-windows.yml pipeline: keep LF so bash scripts and
       # snapshot-style tests don't trip over CRLF on checkout.
@@ -180,11 +180,13 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Setup Node.js
+        if: matrix.check == 'frontend' || matrix.check == 'release-build'
         uses: actions/setup-node@v6
         with:
           node-version-file: '.nvmrc'
 
       - name: Install pnpm
+        if: matrix.check == 'frontend' || matrix.check == 'release-build'
         uses: pnpm/action-setup@v6
         with:
           version: 9.15.9
@@ -192,22 +194,26 @@ jobs:
       # package.json scripts use bash constructs (check:patterns etc.); point
       # npm's script-shell at Git bash so they run the same as on Unix.
       - name: Use bash for package scripts
+        if: matrix.check == 'frontend' || matrix.check == 'release-build'
         run: npm config set script-shell "C:\Program Files\Git\bin\bash.exe"
 
       - name: Install Rust stable
+        if: matrix.check != 'frontend'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Rust cache
+        if: matrix.check != 'frontend'
         uses: swatinem/rust-cache@v2
         with:
           workspaces: './src-tauri -> target'
           shared-key: windows-${{ matrix.check }}
 
       - name: Install dependencies
+        if: matrix.check == 'frontend' || matrix.check == 'release-build'
         run: pnpm install
 
       - name: Frontend tests
-        if: matrix.check == 'tests'
+        if: matrix.check == 'frontend'
         run: pnpm test:run
 
       # Keep the PTY quoting canaries verbose so both spawn variants are
@@ -228,6 +234,10 @@ jobs:
         if: matrix.check == 'release-build'
         env:
           CSTAR_IDENTITY_SECRET: ${{ secrets.CSTAR_IDENTITY_SECRET }}
+          # Keep Cargo's release profile (and therefore release cfg + full
+          # platform linking), but skip optimizer work in this CI-only smoke
+          # build. Actual release workflows keep the normal optimized profile.
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: 0
         run: pnpm tauri build --no-bundle
 
   # Build verification (PRs and main)
@@ -262,4 +272,7 @@ jobs:
       - name: Check Tauri build (no bundle)
         env:
           CSTAR_IDENTITY_SECRET: ${{ secrets.CSTAR_IDENTITY_SECRET }}
+          # This job only verifies the macOS release-config app links. Real
+          # release workflows remain on Cargo's default optimized profile.
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: 0
         run: pnpm tauri build --no-bundle

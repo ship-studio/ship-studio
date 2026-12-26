@@ -10,25 +10,11 @@ const pkg = JSON.parse(
 ) as { version: string };
 
 const nodeTests = [
-  "src/commands/score.test.ts",
-  "src/commands/registry.test.ts",
-  "src/lib/ansi.test.ts",
-  "src/lib/color.test.ts",
-  "src/lib/colorContrast.test.ts",
-  "src/lib/cascadePresentation.test.ts",
-  "src/lib/cascadeSearch.test.ts",
-  "src/lib/cssPredict.test.ts",
-  "src/lib/htmlAttrs.test.ts",
-  "src/lib/mediaQueries.test.ts",
-  "src/lib/package-manager.test.ts",
-  "src/lib/paths.test.ts",
-  "src/lib/pluginRepoUrl.test.ts",
-  "src/lib/ports.test.ts",
-  "src/lib/terminalPrompt.test.ts",
-  "src/lib/terminalTitle.test.ts",
-  "src/lib/withTimeout.test.ts",
-  "src/lib/workflowTemplates.test.ts",
-  "src/lib/projectIdentity.test.ts",
+  "src/commands/{registry,score}.test.ts",
+  "src/lib/{ansi,color,colorContrast,cascadePresentation,cascadeSearch,cssPredict,htmlAttrs,mediaQueries}.test.ts",
+  "src/lib/{package-manager,paths,pluginRepoUrl,ports,projectIdentity,terminalPrompt,terminalTitle,withTimeout,workflowTemplates}.test.ts",
+  "src/lib/{cssBody,cssBody.modern,cssStructures,dropTarget,errors,globalErrorFilters,previewUrl,terminalDiagnostics}.test.ts",
+  "src/lib/drag-sort/{collision,reorder}.test.ts",
 ];
 
 export default defineConfig({
@@ -63,6 +49,7 @@ export default defineConfig({
   },
   test: {
     globals: true,
+    pool: "threads",
     projects: [
       {
         extends: true,

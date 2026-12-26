@@ -240,12 +240,16 @@ export async function myNewCommand(arg: string): Promise<string> {
 **Frontend Tests (Vitest + React Testing Library):**
 ```bash
 pnpm test:run         # Run all tests once
+pnpm test:changed     # Run tests affected by changes since HEAD
 pnpm test             # Watch mode
 pnpm test:ui          # Run with interactive UI
 pnpm test:coverage    # Run with coverage report
 ```
 
-Tests are in `src/**/*.test.{ts,tsx}`. We use the official `@tauri-apps/api/mocks` module for mocking Tauri IPC calls.
+Tests are in `src/**/*.test.{ts,tsx}`. The `node-unit` Vitest project runs pure
+`src/lib` and `src/commands` tests in Node; DOM, Tauri-mocked, and other
+environment-dependent tests stay in the `dom` project with the shared setup.
+We use the official `@tauri-apps/api/mocks` module for mocking Tauri IPC calls.
 
 **Backend Tests (Rust):**
 ```bash
