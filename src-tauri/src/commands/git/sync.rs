@@ -49,6 +49,16 @@ fn is_unresolved_merge_in_progress(stderr: &str) -> bool {
         || lower.contains("exiting because of an unresolved conflict")
 }
 
+/// Git's refusal when `git pull --no-rebase` (with no explicit branch) runs on
+/// a detached HEAD: there is no current branch from which to infer an upstream.
+/// An anticipated repository state, not an app malfunction (issue #1233, same
+/// state as `get_current_branch`'s detached-HEAD handling in #317).
+fn is_detached_head_pull_refusal(stderr: &str) -> bool {
+    stderr
+        .to_lowercase()
+        .contains("you are not currently on a branch")
+}
+
 /// Git's normal refusal to merge when a tracked (or untracked) file has local
 /// edits the incoming merge would touch — an anticipated user state the
 /// frontend already turns into a friendly "push or discard first" toast, not a
@@ -214,6 +224,12 @@ pub async fn pull_and_merge(
 
     if !output.status.success() {
         if is_missing_upstream(&stderr) {
+            return Err(CommandError::expected(format!("Failed to merge: {stderr}")));
+        }
+        if is_detached_head_pull_refusal(&stderr) {
+            // `git pull` with no branch on a detached HEAD — an anticipated
+            // repository state, not a malfunction (issue #1233).
+            warn!(error = %stderr, "Merge refused because HEAD is detached");
             return Err(CommandError::expected(format!("Failed to merge: {stderr}")));
         }
         if is_overwrite_refusal(&stderr) {
@@ -383,8 +399,9 @@ pub async fn commit_changes(project_path: String, message: String) -> Result<boo
 #[cfg(test)]
 mod tests {
     use super::{
-        clean_locked_paths, ensure_repo_rooted_at, is_merge_conflict_output, is_missing_upstream,
-        is_overwrite_refusal, is_unmergeable_ref, is_unresolved_merge_in_progress,
+        clean_locked_paths, ensure_repo_rooted_at, is_detached_head_pull_refusal,
+        is_merge_conflict_output, is_missing_upstream, is_overwrite_refusal, is_unmergeable_ref,
+        is_unresolved_merge_in_progress,
     };
     use std::process::Command;
 
@@ -414,6 +431,29 @@ mod tests {
         // but the frontend messaging differs).
         assert!(!is_missing_upstream(stderr));
         assert!(!is_overwrite_refusal(stderr));
+    }
+
+    // Issue #1233: `git pull --no-rebase` with no branch on a detached HEAD.
+    #[test]
+    fn is_detached_head_pull_refusal_matches_gits_refusal() {
+        let stderr = "You are not currently on a branch.\nPlease specify which branch you want to merge with.\nSee git-pull(1) for details.\n\n    git pull <remote> <branch>\n\n";
+        assert!(is_detached_head_pull_refusal(stderr));
+        // Sibling classifiers must not claim it.
+        assert!(!is_missing_upstream(stderr));
+        assert!(!is_overwrite_refusal(stderr));
+        assert!(!is_unmergeable_ref(stderr));
+        assert!(!is_unresolved_merge_in_progress(stderr));
+    }
+
+    #[test]
+    fn is_detached_head_pull_refusal_ignores_other_merge_failures() {
+        assert!(!is_detached_head_pull_refusal(
+            "error: Your local changes to the following files would be overwritten by merge:"
+        ));
+        assert!(!is_detached_head_pull_refusal(
+            "There is no tracking information for the current branch."
+        ));
+        assert!(!is_detached_head_pull_refusal(""));
     }
 
     #[test]
