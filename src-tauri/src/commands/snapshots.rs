@@ -434,9 +434,6 @@ pub async fn snapshot_start_watching(project_path: String) -> Result<(), Command
     let validated = validate_project_path(&project_path)?;
     let key = validated.clone();
 
-    // Seed initial snapshot before locking — capture_snapshot shells out.
-    let initial_sha = capture_snapshot(&validated).unwrap_or_default();
-
     let already_watching = {
         let map = HISTORIES.lock().map_err(|_| CommandError::Other {
             message: "history lock poisoned".into(),
@@ -449,17 +446,21 @@ pub async fn snapshot_start_watching(project_path: String) -> Result<(), Command
         return Ok(());
     }
 
-    let shutdown = spawn_watcher(validated.clone());
+    // Seed initial snapshot outside the lock — capture_snapshot shells out.
+    let initial_sha = capture_snapshot(&validated).unwrap_or_default();
 
     let mut map = HISTORIES.lock().map_err(|_| CommandError::Other {
         message: "history lock poisoned".into(),
     })?;
     let history = map.entry(key).or_insert_with(ProjectHistory::new);
+    if history.watcher_shutdown.is_some() {
+        return Ok(());
+    }
     if history.snapshots.is_empty() {
         history.snapshots.push_back(Snapshot { sha: initial_sha });
         history.cursor = 0;
     }
-    history.watcher_shutdown = Some(shutdown);
+    history.watcher_shutdown = Some(spawn_watcher(validated));
     Ok(())
 }
 
