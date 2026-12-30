@@ -54,8 +54,7 @@ around it.
   "headline": "One line, imperative mood, under 72 characters. What changed.",
   "why": "Two or three sentences on WHY. What was broken, what forced this
           approach, what the obvious alternative was and why it failed.",
-  "changes": ["What specifically changed, as a person would list them. Max 8."],
-  "asks": "What this needs from whoever reads it, if anything. Usually null."
+  "changes": ["What specifically changed, as a person would list them. Max 8."]
 }}
 
 **`why` is the field that matters.** Everything else is recoverable from the
