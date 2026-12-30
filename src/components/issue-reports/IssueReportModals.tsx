@@ -192,8 +192,7 @@ function PublicIssueModal({
 
   useEffect(() => {
     void loadContext();
-    void loadReceipts();
-  }, [loadContext, loadReceipts]);
+  }, [loadContext]);
 
   useEffect(() => {
     void loadAccount(currentProjectPath);
