@@ -9,21 +9,22 @@
  * @module commands/useWorkflowCommands
  */
 
-import { useSyncExternalStore } from 'react';
 import { BellIcon, CheckIcon, PlusIcon, ActivityIcon } from '@/components/icons';
 import { useCommands } from './useCommands';
-import { getSnapshot, markAllRead, subscribe, unreadCount } from '../lib/workflowsStore';
+import { markAllRead } from '../lib/workflowsStore';
 import type { AppView } from '../lib/types';
 
 interface UseWorkflowCommandsParams {
   setView: (view: AppView) => void;
   showToast: (message: string, type?: 'success' | 'error' | 'info') => void;
+  unreadCount: number;
 }
 
-export function useWorkflowCommands({ setView, showToast }: UseWorkflowCommandsParams) {
-  const snapshot = useSyncExternalStore(subscribe, getSnapshot);
-  const unread = unreadCount(snapshot);
-
+export function useWorkflowCommands({
+  setView,
+  showToast,
+  unreadCount,
+}: UseWorkflowCommandsParams) {
   useCommands(
     () => [
       {
@@ -36,7 +37,7 @@ export function useWorkflowCommands({ setView, showToast }: UseWorkflowCommandsP
       },
       {
         id: 'inbox.open',
-        title: unread > 0 ? `Inbox (${unread} unread)` : 'Inbox',
+        title: unreadCount > 0 ? `Inbox (${unreadCount} unread)` : 'Inbox',
         icon: <BellIcon size={14} />,
         category: 'navigation',
         keywords: ['findings', 'reports', 'notifications'],
@@ -56,7 +57,7 @@ export function useWorkflowCommands({ setView, showToast }: UseWorkflowCommandsP
         icon: <CheckIcon size={14} />,
         category: 'navigation',
         keywords: ['inbox', 'clear', 'unread'],
-        when: () => unread > 0,
+        when: () => unreadCount > 0,
         run: () => {
           markAllRead()
             .then(() => showToast('Inbox marked read', 'success'))
@@ -64,6 +65,6 @@ export function useWorkflowCommands({ setView, showToast }: UseWorkflowCommandsP
         },
       },
     ],
-    [setView, showToast, unread]
+    [setView, showToast, unreadCount]
   );
 }
