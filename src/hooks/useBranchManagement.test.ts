@@ -416,6 +416,33 @@ describe('useBranchManagement', () => {
       expect(vi.mocked(logger.error)).not.toHaveBeenCalled();
     });
 
+    it('explains when HEAD is detached, keeping the git detail', async () => {
+      vi.mocked(branches.pullAndMerge).mockRejectedValue(
+        new Error(
+          'Failed to merge: fatal: You are not currently on a branch.\nPlease specify which branch you want to merge with.'
+        )
+      );
+      const params = createParams();
+      const { result } = renderHook(() => useBranchManagement(params));
+
+      await act(async () => {
+        await result.current.handlePullLatest();
+      });
+
+      const [message, type] = vi.mocked(params.showToast).mock.calls[0];
+      // Expected repository state — info toast + warn log, never the error
+      // channels that auto-file bug reports (issue #1233).
+      expect(type).toBe('info');
+      expect(message).toContain("You're not on a branch");
+      expect(message).toContain('not currently on a branch');
+      expect(result.current.showConflictResolution).toBe(false);
+      const { logger } = await import('../lib/logger');
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- inspecting the logger mock's calls, not invoking it bound
+      expect(vi.mocked(logger.warn)).toHaveBeenCalled();
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- inspecting the logger mock's calls, not invoking it bound
+      expect(vi.mocked(logger.error)).not.toHaveBeenCalled();
+    });
+
     it('explains that git stopped safely when local changes would be overwritten', async () => {
       vi.mocked(branches.pullAndMerge).mockRejectedValue(
         new Error(

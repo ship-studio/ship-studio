@@ -286,6 +286,15 @@ export function useBranchManagement({
           `The pull would overwrite unsaved changes, so git stopped — nothing was touched. Push (or discard) your changes first, then pull again. (git said: ${message})`,
           'info'
         );
+      } else if (/not currently on a branch/i.test(message)) {
+        // Detached HEAD: there is no current branch to pull. The backend
+        // already classifies this as expected (issue #1233); keep it off the
+        // error/bug-report path here too.
+        logger.warn('Pull skipped: HEAD is detached', { message });
+        showToast(
+          `You're not on a branch, so there's nothing to pull — check out a branch first. (git said: ${message})`,
+          'info'
+        );
       } else {
         logger.error('Pull failed', { message });
         trackError('git_pull', e, 'Workspace');
