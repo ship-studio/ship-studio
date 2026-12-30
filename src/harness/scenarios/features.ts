@@ -303,18 +303,21 @@ export const featureScenarios: Scenario[] = [
     project: WORKSPACE_PROJECT,
     commands: {
       ...workspaceCommands,
-      list_all_workflows: [
-        workflow('pre-release', 'Pre-release check'),
-        workflow('a11y', 'Accessibility sweep', {
-          trigger: { kind: 'daily', atHour: 9, atMinute: 0 },
-          autoRun: true,
-          nextRunAt: Date.now() + HOUR,
-        }),
-        workflow('deps', 'Dependency audit', {
-          isRunning: true,
-          runningSince: Date.now() - 30_000,
-        }),
-      ],
+      list_workflows_snapshot: {
+        workflows: [
+          workflow('pre-release', 'Pre-release check'),
+          workflow('a11y', 'Accessibility sweep', {
+            trigger: { kind: 'daily', atHour: 9, atMinute: 0 },
+            autoRun: true,
+            nextRunAt: Date.now() + HOUR,
+          }),
+          workflow('deps', 'Dependency audit', {
+            isRunning: true,
+            runningSince: Date.now() - 30_000,
+          }),
+        ],
+        inbox: [],
+      },
     },
   },
   {
@@ -333,26 +336,29 @@ export const featureScenarios: Scenario[] = [
     project: WORKSPACE_PROJECT,
     commands: {
       ...workspaceCommands,
-      list_inbox_items: [
-        finding(
-          'f1',
-          'critical',
-          'Preview URL is constructed, not observed',
-          'The card builds a URL from the project name, which 404s past 63 characters.'
-        ),
-        finding(
-          'f2',
-          'warning',
-          'Unbounded CLI call on the boot path',
-          'A network CLI call without a timeout can hang the window indefinitely.'
-        ),
-        finding(
-          'f3',
-          'info',
-          'Off-scale font size',
-          'A 15px literal should round to the nearest type-scale token.'
-        ),
-      ],
+      list_workflows_snapshot: {
+        workflows: [],
+        inbox: [
+          finding(
+            'f1',
+            'critical',
+            'Preview URL is constructed, not observed',
+            'The card builds a URL from the project name, which 404s past 63 characters.'
+          ),
+          finding(
+            'f2',
+            'warning',
+            'Unbounded CLI call on the boot path',
+            'A network CLI call without a timeout can hang the window indefinitely.'
+          ),
+          finding(
+            'f3',
+            'info',
+            'Off-scale font size',
+            'A 15px literal should round to the nearest type-scale token.'
+          ),
+        ],
+      },
     },
   },
 ];

@@ -17,7 +17,14 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { logger } from './logger';
-import type { InboxItem, ProgressLine, Workflow, WorkflowDraft, WorkflowRun } from './workflows';
+import type {
+  InboxItem,
+  ProgressLine,
+  Workflow,
+  WorkflowDraft,
+  WorkflowRun,
+  WorkflowsSnapshot,
+} from './workflows';
 
 /** Emitted by the backend whenever runs or the inbox change. */
 const CHANGED_EVENT = 'workflows:changed';
@@ -161,10 +168,7 @@ function stop(): void {
 
 async function load(): Promise<void> {
   try {
-    const [workflows, inbox] = await Promise.all([
-      invoke<Workflow[]>('list_all_workflows'),
-      invoke<InboxItem[]>('list_inbox_items'),
-    ]);
+    const { workflows, inbox } = await invoke<WorkflowsSnapshot>('list_workflows_snapshot');
     emit({ ...state, workflows, inbox, loaded: true, error: null });
   } catch (err) {
     logger.error('[Workflows] Failed to load', { error: String(err) });
