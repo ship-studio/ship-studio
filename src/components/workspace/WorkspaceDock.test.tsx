@@ -1,9 +1,10 @@
 import { render, screen, act } from '@testing-library/react';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { JSDOM } from 'jsdom';
 import { useEffect } from 'react';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+// Keep the plain CSS import so Vitest's changed-test tracer can resolve the dependency.
+import '../../styles/features/workspace/dock.css';
+import dockStyles from '../../styles/features/workspace/dock.css?raw';
 import { WorkspaceDock } from './WorkspaceDock';
 import { DockablePanel } from '../primitives/DockablePanel';
 import {
@@ -13,8 +14,6 @@ import {
 } from '../../contexts/PanelDockContext';
 import { type PanelId } from '../../lib/workspaceLayout';
 import { readProjectLayout } from '../../lib/workspaceLayoutStore';
-
-const dockStyles = readFileSync(resolve('src/styles/features/workspace/dock.css'), 'utf8');
 
 const PROJECT = '/Users/dev/ShipStudio/site';
 const resizeObserverInstances: ResizeObserverMock[] = [];

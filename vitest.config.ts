@@ -68,6 +68,7 @@ export default defineConfig({
           setupFiles: ["./src/test/setup.ts"],
           include: ["src/**/*.{test,spec}.{ts,tsx}"],
           exclude: [...configDefaults.exclude, ...nodeTests],
+          css: { include: [/\.css\?raw(?:&|$)/] },
         },
       },
     ],
