@@ -86,7 +86,7 @@ pub async fn check_git_has_changes(project_path: String) -> Result<bool, Command
 
     // Check for unpushed commits
     let unpushed = crate::utils::git_command_in(&project)?
-        .args(["--no-pager", "log", "@{u}..", "--oneline"])
+        .args(["--no-pager", "log", "@{u}..", "-1", "--format=%H"])
         .output();
 
     let result = match unpushed {
