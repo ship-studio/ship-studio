@@ -94,7 +94,13 @@ export function useSnapshots(
     async () => {
       if (!projectPath) return;
       const next = await snapshots.getStatus(projectPath);
-      setStatus(next);
+      setStatus((previous) =>
+        previous.can_undo === next.can_undo &&
+        previous.can_redo === next.can_redo &&
+        previous.is_git_repo === next.is_git_repo
+          ? previous
+          : next
+      );
     },
     { intervalMs: 1000, enabled: Boolean(projectPath) && focused, name: 'snapshots' }
   );
