@@ -44,11 +44,29 @@ function state(overrides: Partial<SpotifyState> = {}): SpotifyState {
 let widgetEnabled = true;
 let spotifyState: SpotifyState = state();
 let controlCalls: Array<{ action: string; value?: number }> = [];
+let statePollCalls = 0;
+
+async function withFakeTimers(run: () => Promise<void>) {
+  vi.useFakeTimers();
+  try {
+    await run();
+  } finally {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  }
+}
+
+async function advancePollingTime(milliseconds: number) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(milliseconds);
+  });
+}
 
 beforeEach(() => {
   widgetEnabled = true;
   spotifyState = state();
   controlCalls = [];
+  statePollCalls = 0;
 
   // The widget needs the window to read as visible+focused to poll at all.
   vi.spyOn(document, 'hasFocus').mockReturnValue(true);
@@ -59,7 +77,10 @@ beforeEach(() => {
 
   mockIPC((cmd, args) => {
     if (cmd === 'get_spotify_widget_enabled') return widgetEnabled;
-    if (cmd === 'get_spotify_state') return spotifyState;
+    if (cmd === 'get_spotify_state') {
+      statePollCalls += 1;
+      return spotifyState;
+    }
     if (cmd === 'spotify_control') {
       controlCalls.push(args as { action: string; value?: number });
       return undefined;
@@ -83,9 +104,7 @@ describe('SpotifyWidget', () => {
 
     const { container } = render(<SpotifyWidget />);
 
-    // Wait for the poll to actually land before asserting the negative,
-    // otherwise a still-null initial render would pass trivially.
-    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    await waitFor(() => expect(statePollCalls).toBe(1));
     expect(container.firstChild).toBeNull();
   });
 
@@ -93,7 +112,7 @@ describe('SpotifyWidget', () => {
     spotifyState = state({ status: 'unsupported', playerState: null, trackName: null });
 
     const { container } = render(<SpotifyWidget />);
-    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    await waitFor(() => expect(statePollCalls).toBe(1));
     expect(container.firstChild).toBeNull();
   });
 
@@ -129,7 +148,7 @@ describe('SpotifyWidget', () => {
     spotifyState = state({ status: 'permission_denied', playerState: null, trackName: null });
 
     render(<SpotifyWidget isSidebarHidden />);
-    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    await waitFor(() => expect(statePollCalls).toBe(1));
     expect(screen.queryByText(/macOS blocked/)).not.toBeInTheDocument();
   });
 
@@ -234,7 +253,6 @@ describe('SpotifyWidget transient poll failures', () => {
     );
 
     await waitFor(() => expect(calls).toBeGreaterThan(0));
-    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
     expect(showToast).not.toHaveBeenCalled();
   });
 
@@ -256,19 +274,27 @@ describe('SpotifyWidget transient poll failures', () => {
     });
 
     const showToast = vi.fn();
-    render(
-      <ToastContext.Provider value={{ toasts: [], showToast, dismissToast: vi.fn() }}>
-        <SpotifyWidget />
-      </ToastContext.Provider>
-    );
+    await withFakeTimers(async () => {
+      render(
+        <ToastContext.Provider value={{ toasts: [], showToast, dismissToast: vi.fn() }}>
+          <SpotifyWidget />
+        </ToastContext.Provider>
+      );
 
-    // Three consecutive failures is the gate's threshold — the exact poll the
-    // old code surfaced on, and the one the test below shows a non-timeout
-    // still surfaces on. Failing polls back off, so a longer run costs test
-    // time without testing anything this does not.
-    await waitFor(() => expect(calls).toBeGreaterThanOrEqual(3), { timeout: 15_000 });
-    expect(showToast).not.toHaveBeenCalled();
-  }, 20_000);
+      await advancePollingTime(0);
+      // The first poll is immediate and subsequent failures back off. Advancing
+      // the poller's clock exercises several actual state requests.
+      await advancePollingTime(15_000);
+      expect(calls).toBeGreaterThanOrEqual(3);
+      expect(showToast).not.toHaveBeenCalled();
+
+      // More repeated timeouts remain silent after the gate threshold too.
+      const callsBeforeMoreTimeouts = calls;
+      await advancePollingTime(50_000);
+      expect(calls).toBeGreaterThan(callsBeforeMoreTimeouts);
+      expect(showToast).not.toHaveBeenCalled();
+    });
+  });
 
   it('still speaks up when the failure is not a timeout', async () => {
     // The gate is kept for everything else, so a widget that is genuinely
@@ -286,16 +312,24 @@ describe('SpotifyWidget transient poll failures', () => {
     });
 
     const showToast = vi.fn();
-    render(
-      <ToastContext.Provider value={{ toasts: [], showToast, dismissToast: vi.fn() }}>
-        <SpotifyWidget />
-      </ToastContext.Provider>
-    );
+    await withFakeTimers(async () => {
+      render(
+        <ToastContext.Provider value={{ toasts: [], showToast, dismissToast: vi.fn() }}>
+          <SpotifyWidget />
+        </ToastContext.Provider>
+      );
 
-    await waitFor(() => expect(showToast).toHaveBeenCalledTimes(1), { timeout: 15_000 });
-    // And exactly once, no matter how long it keeps failing.
-    const atFirstToast = calls;
-    await waitFor(() => expect(calls).toBeGreaterThan(atFirstToast), { timeout: 15_000 });
-    expect(showToast).toHaveBeenCalledTimes(1);
-  }, 20_000);
+      await advancePollingTime(0);
+      // Advance through the failure backoff until the gate has surfaced once.
+      await advancePollingTime(15_000);
+      expect(calls).toBeGreaterThanOrEqual(3);
+      expect(showToast).toHaveBeenCalledTimes(1);
+
+      // A fourth failure must not duplicate the toast.
+      const callsAtFirstToast = calls;
+      await advancePollingTime(50_000);
+      expect(calls).toBeGreaterThan(callsAtFirstToast);
+      expect(showToast).toHaveBeenCalledTimes(1);
+    });
+  });
 });

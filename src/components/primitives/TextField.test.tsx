@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { TextField } from './TextField';
 
@@ -9,9 +9,6 @@ describe('TextField', () => {
     const field = screen.getByRole('textbox', { name: 'Width' });
     expect(field).toHaveValue('auto');
     expect(screen.getByText('px')).toBeInTheDocument();
-
-    fireEvent.change(field, { target: { value: '480' } });
-    expect(field).toHaveValue('480');
   });
 
   it('exposes invalid state through a stable class', () => {

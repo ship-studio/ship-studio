@@ -99,10 +99,6 @@ describe('workspace chrome stacking ladder', () => {
   });
 
   it('keeps the preview toolbar above the pane separators it was raised for', () => {
-    const consumers = [
-      readCss('src/styles/features/preview.css'),
-      dockCss,
-    ];
     let seen = 0;
     for (const [, token] of dockCss.matchAll(/z-index:\s*var\((--z-pane-separator)\)/g)) {
       seen += 1;

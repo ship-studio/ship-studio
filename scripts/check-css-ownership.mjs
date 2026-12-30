@@ -14,6 +14,10 @@ function relativePath(filePath) {
   return path.relative(projectRoot, filePath).split(path.sep).join('/');
 }
 
+function isTestModule(filePath) {
+  return /\.(?:test|spec)\.(?:ts|tsx|js|jsx)$/.test(filePath);
+}
+
 function walk(directory, predicate) {
   const files = [];
   for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
@@ -71,6 +75,9 @@ function collectOwnership() {
   }
 
   for (const entry of moduleImports) {
+    // Test imports make stylesheet dependencies visible to Vitest's changed-test
+    // tracer, but they do not own styles in the running application.
+    if (isTestModule(entry.importer)) continue;
     const row = ownership.get(entry.filePath) ?? { manifest: false, importers: new Set() };
     row.importers.add(entry.importer);
     ownership.set(entry.filePath, row);

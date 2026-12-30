@@ -125,6 +125,7 @@ fn binary_runs(path: &std::path::Path, version_flag: &str) -> bool {
         version_flag,
         std::time::Duration::from_secs(BINARY_VALIDATION_TIMEOUT_SECS),
     )
+    .is_some_and(|(_, success)| success)
 }
 
 /// [`binary_runs`] with an explicit timeout. Polls the child on the calling
@@ -133,11 +134,15 @@ fn binary_runs(path: &std::path::Path, version_flag: &str) -> bool {
 /// the timeout fired, abandoning both the thread and the still-running probe —
 /// on every agent lookup (scheduled workflow runs, PR generation, MCP), for as
 /// long as a hung install stayed hung.
+///
+/// Returns the spawned PID and whether it exited successfully, or `None` if
+/// spawning failed. Returning the PID lets the timeout test verify cleanup of
+/// the same process this function launched.
 fn binary_runs_within(
     path: &std::path::Path,
     version_flag: &str,
     timeout: std::time::Duration,
-) -> bool {
+) -> Option<(u32, bool)> {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
@@ -151,17 +156,19 @@ fn binary_runs_within(
         .stderr(Stdio::null())
         .spawn()
     else {
-        return false;
+        return None;
     };
+
+    let pid = child.id();
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) => return Some((pid, status.success())),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return false;
+                return Some((pid, false));
             }
         }
     }
@@ -526,39 +533,23 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn binary_runs_kills_a_hung_probe_on_timeout() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let pid_file = dir.path().join("pid");
-        let script = dir.path().join("hangs");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
-                pid_file.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-
         let started = std::time::Instant::now();
-        assert!(!binary_runs_within(
-            &script,
-            "--version",
-            std::time::Duration::from_millis(500)
-        ));
+        let (pid, success) = binary_runs_within(
+            std::path::Path::new("/bin/sleep"),
+            "30",
+            std::time::Duration::ZERO,
+        )
+        .expect("/bin/sleep should spawn");
+        assert!(!success, "sleep unexpectedly exited successfully");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
-            "binary_runs waited {:?} — it did not honour its timeout",
+            "child wait took {:?} — it did not honour its timeout",
             started.elapsed()
         );
 
-        let pid = std::fs::read_to_string(&pid_file)
-            .unwrap()
-            .trim()
-            .to_string();
-        let still_running = std::process::Command::new("kill")
-            .args(["-0", &pid])
+        let still_running = std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
             .status()
             .unwrap()
             .success();

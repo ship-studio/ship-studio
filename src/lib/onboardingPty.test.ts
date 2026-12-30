@@ -54,6 +54,7 @@ function mockPtyIpc(script: PtyIpcScript) {
 afterEach(() => {
   clearMocks();
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 describe('spawnOnboardingPty', () => {
@@ -99,12 +100,13 @@ describe('spawnOnboardingPty', () => {
     mockPtyIpc({
       reads: [new Error('boom'), new Error('boom'), new Error('boom'), new Error('boom')],
     });
+    vi.useFakeTimers();
     const pty = await spawnOnboardingPty('gh', [], OPTS);
     const streamErrors: string[] = [];
     pty.onStreamError((message) => streamErrors.push(message));
-    // Retry backoff totals ~600ms before the error is declared persistent.
-    await flush(200);
-    expect(streamErrors).toHaveLength(1);
+    // The three retries wait 100 + 200 + 300ms before declaring failure.
+    await vi.advanceTimersByTimeAsync(600);
+    expect(streamErrors).toEqual(['Error: boom']);
   });
 
   it('fires onExit with the real exit code', async () => {

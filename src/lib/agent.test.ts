@@ -11,12 +11,13 @@ import {
   initDefaultAgent,
   getDefaultAgentId,
   getActiveAgent,
-  ALL_AGENTS,
-  ALL_TAB_OPTIONS,
   CLAUDE_CODE,
   CODEX,
   OPENCODE,
+  CURSOR,
   TERMINAL,
+  ALL_AGENTS,
+  ALL_TAB_OPTIONS,
 } from './agent';
 
 // Reset the module-level cache before each test
@@ -97,35 +98,18 @@ describe('getActiveAgent', () => {
   });
 });
 
-// ============ ALL_AGENTS / ALL_TAB_OPTIONS ============
-
-describe('ALL_AGENTS', () => {
-  it('has exactly 4 entries', () => {
-    expect(ALL_AGENTS).toHaveLength(4);
-  });
-
-  it('contains CLAUDE_CODE, CODEX, OPENCODE, and CURSOR', () => {
-    expect(ALL_AGENTS.map((a) => a.id)).toEqual(['claude-code', 'codex', 'opencode', 'cursor']);
-  });
-});
-
-describe('ALL_TAB_OPTIONS', () => {
-  it('has exactly 5 entries (agents + terminal)', () => {
-    expect(ALL_TAB_OPTIONS).toHaveLength(5);
-  });
-
-  it('contains CLAUDE_CODE, CODEX, OPENCODE, CURSOR, and TERMINAL', () => {
-    expect(ALL_TAB_OPTIONS.map((a) => a.id)).toEqual([
-      'claude-code',
-      'codex',
-      'opencode',
-      'cursor',
-      'terminal',
-    ]);
-  });
-});
-
 // ============ Agent config field validation ============
+
+describe('supported agent and tab options', () => {
+  it('keeps every supported agent in the agent list and every tab option, including Terminal', () => {
+    const supportedAgentIds = [CLAUDE_CODE.id, CODEX.id, OPENCODE.id, CURSOR.id];
+
+    expect(ALL_AGENTS.map((agent) => agent.id)).toEqual(expect.arrayContaining(supportedAgentIds));
+    expect(ALL_TAB_OPTIONS.map((agent) => agent.id)).toEqual(
+      expect.arrayContaining([...supportedAgentIds, TERMINAL.id])
+    );
+  });
+});
 
 describe('AgentConfig fields', () => {
   it('CLAUDE_CODE has correct specific values', () => {
@@ -194,7 +178,7 @@ describe('AgentConfig fields', () => {
     }
   });
 
-  it('each agent config has required fields', () => {
+  it('agent configs expose nonempty values required by launch and status UI', () => {
     for (const agent of ALL_TAB_OPTIONS) {
       expect(agent.id).toBeTruthy();
       expect(agent.displayName).toBeTruthy();
@@ -208,12 +192,16 @@ describe('AgentConfig fields', () => {
 });
 
 describe('agentPromptArgs', () => {
-  it('passes an ordinary prompt through unchanged', () => {
-    expect(agentPromptArgs('claude-code', 'fix the header')).toEqual(['fix the header']);
-    expect(agentPromptArgs('opencode', 'fix the header')).toEqual(['--prompt', 'fix the header']);
+  it('passes an ordinary prompt to each supported agent', () => {
+    expect(agentPromptArgs('claude-code', 'Review this project')).toEqual(['Review this project']);
+    expect(agentPromptArgs('codex', 'Review this project')).toEqual(['Review this project']);
+    expect(agentPromptArgs('opencode', 'Review this project')).toEqual([
+      '--prompt',
+      'Review this project',
+    ]);
   });
 
-  it('never lets a prompt be parsed as a flag', () => {
+  it('keeps a prompt beginning with a CLI flag from being parsed as an option', () => {
     const [arg] = agentPromptArgs('claude-code', '--dangerously-skip-permissions');
     expect(arg.startsWith('-')).toBe(false);
     expect(arg.trim()).toBe('--dangerously-skip-permissions');

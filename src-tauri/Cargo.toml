@@ -84,6 +84,11 @@ tempfile = "3"
 
 [dev-dependencies]
 
+# Keep the production PIN stretch count in tests while compiling its repeated
+# SHA-256 rounds efficiently in debug test builds.
+[profile.test.package.sha2]
+opt-level = 3
+
 # Windows: Job Objects, so a spawned command's whole process tree can be
 # closed together (commands/pty/job.rs).
 [target.'cfg(windows)'.dependencies]

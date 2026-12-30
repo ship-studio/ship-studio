@@ -238,14 +238,16 @@ mod tests {
     fn the_preview_copy_is_small_and_the_full_one_is_not() {
         let dir = tempfile::tempdir().unwrap();
         let png = dir.path().join("wide.png");
-        image::RgbImage::from_pixel(2560, 1600, image::Rgb([240, 240, 240]))
+        // Use an exact aspect ratio and a small fixture to check both resized
+        // axes without spending time filtering a multi-megapixel image.
+        image::RgbImage::from_pixel(1280, 40, image::Rgb([240, 240, 240]))
             .save(&png)
             .unwrap();
         let e = encode(&png).unwrap();
         let full = image::load_from_memory(&e.full).unwrap();
         let preview = image::load_from_memory(&e.preview).unwrap();
-        assert_eq!((full.width(), full.height()), (2560, 1600));
-        assert_eq!((preview.width(), preview.height()), (1024, 640));
+        assert_eq!((full.width(), full.height()), (1280, 40));
+        assert_eq!((preview.width(), preview.height()), (1024, 32));
     }
 
     #[test]

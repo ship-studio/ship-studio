@@ -1,16 +1,11 @@
 import { render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { KeyframesNameChip, keyframesName } from './KeyframesNameChip';
-
-// Read from disk: Vitest's default CSS handling empties a `?raw` CSS import,
-// and this project's tsconfig has no Node types, hence the narrow cast.
-const fsModule = 'node:fs';
-const { readFileSync } = (await import(/* @vite-ignore */ fsModule)) as {
-  readFileSync: (path: string, encoding: 'utf8') => string;
-};
-const cssOf = (file: string) => readFileSync(`src/styles/features/css-cascade/${file}`, 'utf8');
-const cardsCss = cssOf('cards.css');
-const chipsCss = cssOf('chips.css');
+// Keep plain CSS imports so Vitest's changed-test tracer can resolve the dependencies.
+import '../../styles/features/css-cascade/cards.css';
+import '../../styles/features/css-cascade/chips.css';
+import cardsCss from '../../styles/features/css-cascade/cards.css?raw';
+import chipsCss from '../../styles/features/css-cascade/chips.css?raw';
 
 describe('keyframesName', () => {
   it('strips the at-keyword, vendor prefix included', () => {
